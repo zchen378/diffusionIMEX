@@ -13,7 +13,8 @@
         --workers <n>    parallel C++ runs (default 3)
 
 Builds learned_dissipation/build/main_ldo1d (experiments/run_suite.build()), prints a table per part and exits with
-status 0 iff every check passes.
+status 0 iff every check passes. The compiled functions are released between the parts (release_compiled: the
+process would otherwise exceed the kernel's limit on memory mappings).
 
 1. Initial data: twin.init_test equals main_ldo1d (T=0 output) bit for bit, for every test used below.
 2. Cases (SPEC section 10): every dose on sod; lw and net on toro3, rpcontact, contact1e5, dblrare, smooth (cfl 0.95 and
@@ -208,6 +209,7 @@ status 0 iff every check passes.
    e. the refused map4 and gate8 key sets are refused by both implementations.
 """
 import argparse
+import gc
 import concurrent.futures as cf
 import contextlib
 import dataclasses
@@ -542,12 +544,16 @@ ROUND4_KEYS = ["map3=1", "fctrelax=0.25"]
 # SPEC section 15: the level as a dissipation floor (map4) and the gate on the deviation from the corner (gate8), the
 # mapping of the round-4 networks; the same tests, networks and host
 ROUND4B_KEYS = ["map4=1", "gate8=0.4", "fctrelax=0.25"]
+# SPEC section 16: the floor in units of the step's largest face Courant number (floornu), the mapping of the final
+# round-4 networks; the same tests, networks and host, and sod at cfl 0.1 (a small unit)
+ROUND4C_KEYS = ["map4=1", "gate8=0.4", "floornu=1", "fctrelax=0.25"]
+ROUND4C_TESTS = ROUND4_TESTS + (("sod", "sod", (), 0.1),)
 
 
 def round4_list(nets):
     cases = []
-    for keys in (ROUND4_KEYS, ROUND4B_KEYS):
-        for name, test, extra, cfl in ROUND4_TESTS:
+    for keys, tests in ((ROUND4_KEYS, ROUND4_TESTS), (ROUND4B_KEYS, ROUND4_TESTS), (ROUND4C_KEYS, ROUND4C_TESTS)):
+        for name, test, extra, cfl in tests:
             for net in (9, "corner9"):
                 if net == "corner9" and test not in ("sod", "smooth"):
                     continue
@@ -597,7 +603,7 @@ def round4_corner(rows):
         if r.get("round4") != "corner9":
             continue
         keys = [k for k in r["keys"].split()
-                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8="))] + S2MAX
+                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "floornu="))] + S2MAX
         test, N = r["test"], r["N"]
         ref = cpp_run(test, N, keys, "r4_s2max_" + r["label"].replace(" ", "_").replace("=", "").replace(".", "p"))
         d = max(relmax(r["_states"]["cpp"][f], ref[f]) for f in FIELDS)
@@ -656,7 +662,7 @@ def gate_resolved():
 
 
 def round4_refusals():
-    """Part 10e (SPEC section 15): the refused map4 and gate8 key sets are refused by both implementations (C++: exit
+    """Part 10e (SPEC sections 15 and 16): the refused map4, gate8 and floornu key sets are refused by both implementations (C++: exit
     status 2; twin: ValueError from parse_keys, or from the run where the refusal needs the network), and the same run
     without the refused keys is accepted by both."""
     nets = net_files()
@@ -669,7 +675,10 @@ def round4_refusals():
         (lw, ["map4=1"], "keys"), (lw, ["gate8=0.4"], "keys"), (lw + ["s2=0.75"], ["gate8=0.4"], "keys"),
         (["dose=net", w9, "ce=0", "picard=2"], ["map4=1"], "keys"),
         (["dose=net", w8] + FIX2 + ["map4=1"], ["gate8=0.4"], "run"),
-        (["dose=net", w8] + FIX2 + ["map2=1"], ["gate8=0.4"], "run"))
+        (["dose=net", w8] + FIX2 + ["map2=1"], ["gate8=0.4"], "run"),
+        # SPEC section 16: floornu without map4
+        (net, ["floornu=1"], "keys"), (net + ["map2=1"], ["floornu=1"], "keys"),
+        (net + ["map3=1"], ["floornu=1"], "keys"), (lw, ["floornu=1"], "keys"))
     out = f"out={os.path.join(OUT, 'refused4.bin')}"
     rows, ok = [], True
 
@@ -1865,7 +1874,9 @@ def floor_grad_check(N=50, steps=8):
     'exact' and 'pass' agree bit for bit; on a flow whose faces all move (smooth, nu about 0.2 and more, no gate) the
     derivative of a loss with respect to the level's output bias is zero with 'exact' at the levels -0.97 and -0.5
     (no floor is active), and with 'pass' it is zero at -0.5 and not at -0.97; on gas at rest (wave with u0 = 0)
-    the floor is active at every face and the two derivatives agree (1e-13 relative) and are not zero."""
+    the floor is active at every face and the two derivatives agree (1e-13 relative) and are not zero.
+    With the floor in units of the step's Courant number (SPEC section 16, Opts.floor_nu; twin.floor_pass_at): the
+    same on the moving gas, and the active floor on slow gas beside fast gas (the gas at rest has no unit there)."""
     m = jnp.array([0.0, 5e-4, 5e-4, 2e-3, 0.3, 0.3, 0.9])
     lo = jnp.array([0.1, 0.1, 1e-4, 0.1, 0.1, 0.5, 0.1])
     hi = jnp.full_like(m, 0.8)
@@ -1875,15 +1886,24 @@ def floor_grad_check(N=50, steps=8):
     unit = (vals and np.array_equal(g_up, [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
             and np.array_equal(g_dn, [-1.0, -1.0, -1.0, 0.0, -1.0, 0.0, 0.0])
             and abs(T.MU4_PASS - math.expm1(0.3) / math.expm1(6.0)) < 1e-18)
+    # floor_pass_at (SPEC section 16): floor_pass with the threshold as an argument
+    thr = jnp.full_like(m, T.MU4_PASS)
+    at_same = bool(np.array_equal(np.asarray(T.floor_pass_at(m, lo, hi, thr)), np.asarray(T.floor_pass(m, lo, hi)))
+                   and np.array_equal(np.asarray(jax.grad(lambda v: jnp.sum(T.floor_pass_at(v, lo, hi, thr)))(m)), g_up)
+                   and np.array_equal(np.asarray(jax.grad(lambda v: -jnp.sum(T.floor_pass_at(v, lo, hi, thr)))(m)), g_dn))
+    g_half = np.asarray(jax.grad(lambda v: -jnp.sum(T.floor_pass_at(v, lo, hi, 0.5 * thr)))(m))   # 5e-4 > thr / 2
+    g_thr = np.asarray(jax.grad(lambda t: -jnp.sum(T.floor_pass_at(m, lo, hi, t)))(thr))
+    unit = bool(unit and at_same and np.array_equal(g_half, [-1.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0])
+                and not np.any(g_thr))
     out = dict(unit=bool(unit))
     host = dict(T.HOST_FIX2, fct_relax=0.25)
 
-    def bias_grads(test, over, bias):
+    def bias_grads(test, over, bias, floor_nu=False):
         st, su = T.init_test(test, N, **over)
         params = T.as_params(netio.init_lw9(seed=0, out_bias=(bias, 0.3)))
         res = {}
         for mode in ("exact", "pass"):
-            opts = T.Opts(dose="net", map4=True, clamp_grad=mode, **host)
+            opts = T.Opts(dose="net", map4=True, floor_nu=floor_nu, clamp_grad=mode, **host)
 
             def loss(prm):
                 S = st
@@ -1907,6 +1927,17 @@ def floor_grad_check(N=50, steps=8):
                          and ml["exact"] == 0.0 and ml["passed_through"] != 0.0
                          and mh["exact"] == 0.0 and mh["passed_through"] == 0.0
                          and rs["exact"] != 0.0 and rs["rel_grad_diff"] <= 1e-13)
+    # SPEC section 16 (floor_nu): the same on the moving gas; the active floor on slow gas beside fast gas (two gases
+    # at speeds 0.2 and 1: numax = 0.25, the floor of the level 0 is 0.012, above the frontier of the slow faces)
+    two = dict(rL=1.0, uL=0.2, pL=1.0, rR=1.0, uR=1.0, pR=1.0, x0=0.5)
+    out["nu_moving_low"] = bias_grads("smooth", {}, -0.97, floor_nu=True)
+    out["nu_moving_high"] = bias_grads("smooth", {}, -0.5, floor_nu=True)
+    out["nu_slow"] = bias_grads("rp", two, 0.0, floor_nu=True)
+    nl, nh, ns = out["nu_moving_low"], out["nu_moving_high"], out["nu_slow"]
+    out["passed_nu"] = bool(nl["same_states"] and nh["same_states"] and ns["same_states"]
+                            and nl["exact"] == 0.0 and nl["passed_through"] != 0.0
+                            and nh["exact"] == 0.0 and nh["passed_through"] == 0.0
+                            and ns["exact"] != 0.0 and ns["rel_grad_diff"] <= 1e-13)
     print(f"\n== 5c. floor_pass (round 4, SPEC section 15): values and pass-through {'ok' if out['unit'] else 'WRONG'}; "
           f"map4 runs N={N}, states exact vs pass bit for bit: {ml['same_states']}, {mh['same_states']}, "
           f"{rs['same_states']}; d loss / d(level bias) over {steps} steps: moving gas, level -0.97: exact "
@@ -1914,6 +1945,13 @@ def floor_grad_check(N=50, steps=8):
           f"{mh['passed_through']:.2e}; gas at rest, level -0.5: exact {rs['exact']:+.2e}, pass "
           f"{rs['passed_through']:+.2e}, all gradients agree to {rs['rel_grad_diff']:.1e} (<= 1e-13): "
           f"{'PASS' if out['passed'] else 'FAIL'}")
+    print(f"   floor_nu (SPEC section 16): floor_pass_at {'ok' if out['unit'] else 'WRONG'}; states exact vs pass bit "
+          f"for bit: {nl['same_states']}, {nh['same_states']}, {ns['same_states']}; moving gas, level -0.97: exact "
+          f"{nl['exact']:.2e}, pass {nl['passed_through']:+.2e}; level -0.5: exact {nh['exact']:.2e}, pass "
+          f"{nh['passed_through']:.2e}; slow gas beside fast gas, level 0: exact {ns['exact']:+.2e}, pass "
+          f"{ns['passed_through']:+.2e}, all gradients agree to {ns['rel_grad_diff']:.1e} (<= 1e-13): "
+          f"{'PASS' if out['passed_nu'] else 'FAIL'}")
+    out["passed"] = bool(out["passed"] and out["passed_nu"])
     return out
 
 
@@ -2247,6 +2285,17 @@ def benchmark(n_steps=200):
 
 
 # ------------------------------------------------------------------------------------------------------------------
+def release_compiled():
+    """Free every compiled function (called between the parts). A compiled function holds a few hundred of the
+    process's memory mappings (measured: 40 small jitted gradients, 11000 mappings, released when the functions are
+    dropped), and a complete run compiles more of them than the kernel allows a process (vm.max_map_count, 65530 by
+    default): without this the round-4 test ended in part 5 with 'LLVM ERROR: Unable to allocate section memory'."""
+    T._rollout_jit.cache_clear()
+    jax.clear_caches()
+    gc.collect()
+
+
+# ------------------------------------------------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="")
@@ -2285,17 +2334,21 @@ def main():
     if cases:
         res["cases"] = run_cases(cases, "2. cases with the host fix", args.workers)
         ok &= all(r["passed"] for r in res["cases"])
+        release_compiled()
     if ups:
         res["upstream"] = run_cases(ups, "3. upstream path (no host fix)", args.workers)
         ok &= all(r["passed"] for r in res["upstream"])
+        release_compiled()
     if poss:
         res["positivity"] = run_cases(poss, "7. pressure positivity (SPEC section 11): round-2 host (host fix + pos=1 "
                                             "prelax=1) and, on the lw cases, the paper's method alone (prelax=0)",
                                       args.workers)
         ok &= all(r["passed"] for r in res["positivity"])
+        release_compiled()
     if leblanc:
         res["leblanc"] = leblanc_check(args.workers)
         ok &= res["leblanc"]["passed"]
+        release_compiled()
     if maps:
         rows = run_cases(maps, "8. output mapping on the exact joint set (SPEC section 12): map2=1 networks (random "
                                "net1, the corner network netcorner) and the constant control s2f=<c>, with S2MAX (lw "
@@ -2305,6 +2358,7 @@ def main():
             r.pop("_states", None)
         res["map2"] = dict(cases=rows, s2max=eq)
         ok &= all(r["passed"] for r in rows) and eq["passed"]
+        release_compiled()
     if relaxs:
         res["relax"] = run_cases(relaxs, "9. FCT bounds relaxed at smooth extrema (SPEC section 13): fctrelax=0.25, "
                                          "lw, S2MAX (lw s2=0.75) and the random net1 with map2=1, and three cases with "
@@ -2312,6 +2366,7 @@ def main():
         ok &= all(r["passed"] for r in res["relax"])
         res["relax_refusals"] = relax_refusals()
         ok &= res["relax_refusals"]["passed"]
+        release_compiled()
     if r4s:
         rows = run_cases(r4s, "10. round 4 (SPEC sections 2, 14 and 15): the 9-input network net9 (resolution "
                               "feature x8) and the 9-input corner network with map3=1, and with map4=1 gate8=0.4, on "
@@ -2329,19 +2384,25 @@ def main():
         res["round4"] = rows
         ok &= (all(r["passed"] for r in rows) and res["x8"]["passed"] and res["round4_corner"]["passed"]
                and res["gate"]["passed"] and res["round4_refused"]["passed"])
+        release_compiled()
     if "fourier" not in skip:
         res["fourier"] = fourier_test(args.workers)
         ok &= res["fourier"]["passed"]
+        release_compiled()
     if "matrix" not in skip:
         res["matrix"] = matrix_test()
         ok &= res["matrix"]["passed"]
+        release_compiled()
     if "grad" not in skip:
         res["gradient"] = gradient_check()
         ok &= res["gradient"]["passed"]
+        release_compiled()
         res["clamp_grad"] = clamp_grad_check()
         ok &= res["clamp_grad"]["passed"]
+        release_compiled()
         res["floor_grad"] = floor_grad_check()
         ok &= res["floor_grad"]["passed"]
+        release_compiled()
     if "bench" not in skip:
         print("\n== 6. benchmark: training rollout, dose net (8-32-32-2), host fix, FCT on, 200 steps ==")
         res["benchmark"] = benchmark()

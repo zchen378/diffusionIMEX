@@ -10,7 +10,8 @@ Round 2 adds pressure positivity with a floor relaxation (section 11) and the ou
 relaxation of the FCT bounds at smooth extrema (section 13). Round 4 gives the network a ninth input, the resolution
 feature `x8` (section 2), and a level mapping that acts at rest as well: first linear over the whole band (section 14),
 then, for the networks of the round, as a floor on the dissipation with a gate that removes the network's deviation
-from the corner where the density profile is resolved (section 15); its host includes the relaxed FCT bounds.
+from the corner where the density profile is resolved (section 15), the floor in units of the step's Courant number
+(section 16); its host includes the relaxed FCT bounds.
 Everything learned runs on the first-order host with the host fix
 (`ce=1 jacobi=1 warm=1 picard=3`) and its Mach guard (section 4), which is on by default with the host fix.
 
@@ -1093,8 +1094,8 @@ outputs:
 - **The dumped level** (field `a`, `Stats::sum_a`) is the gated one.
 - `x8` carries no derivative in the gate, as in the network input (the twin: `stop_gradient`).
 
-The round-4 networks are trained and run with `map4=1 gate8=0.4` (`train.py --round 4`; `evaluate.py --round 4`
-defaults; `--level-map`, `--gate8` for others).
+The round-4 networks are trained and run with `map4=1 gate8=0.4` and the floor of section 16, `floornu=1`
+(`train.py --round 4`; `evaluate.py --round 4` defaults; `--level-map`, `--gate8`, `--floor-nu` for others).
 
 Refused (`check_config`, `Opts.validate`):
 - `map4=1` with `picard=2`, with `closure=mk`, with any dose other than `net`, with `map2=1` or `map3=1`;
@@ -1127,8 +1128,8 @@ Refused (`check_config`, `Opts.validate`):
   - 10d: `net9` with `map4=1 gate8=0.4` on a wave of 200 cells per wavelength: `x8 = 0` at every face, the dumped
     level -1 and s2 the corner exactly, and the final state S2MAX's to 1e-9 in the C++ and in the twin; on a wave of 8
     cells per wavelength (`x8` about 0.9) the dose leaves the corner.
-  - 10e: the refusals above, in both implementations (13 configurations; the twin refuses the 8-input network when
-    the run starts).
+  - 10e: the refusals above and those of section 16, in both implementations (17 configurations; the twin refuses
+    the 8-input network when the run starts).
 - **Golden test (part 5c).** `floor_pass`: the derivative cases above on single values; three runs under map4 whose
   states with `clamp_grad = 'exact'` and `'pass'` agree bit for bit:
   - moving gas, level -0.97 (floor inactive, below `MU4_A_PASS`): the exact derivative of the loss with respect to the
@@ -1146,4 +1147,81 @@ Refused (`check_config`, `Opts.validate`):
     resolved wave equals S2MAX (converged solves, 1e-12) and differs on the unresolved one; `gate8=0` and `map4=0`
     write the same output file as no key;
   - S2MAX reproduced by the corner network under `map4=1 gate8=0.4` to 1e-12 (sod, smooth; converged solves);
+  - the refusals.
+
+## 16. The floor in units of the step's Courant number (round 4)
+
+The floor of section 15 is a dissipation per step: `mu >= MU4(a)` whatever the time step. A dissipation `mu` per step
+is the diffusion coefficient `D = mu dx^2 / (2 dt)`, so that floor diffuses like `1 / dt`. The frontier's own
+dissipation does not: at the corner `mu_lo = nu^2`, and `D` falls with the step.
+
+- A constant level on a contact in uniform flow (C++, N = 200, 20 cells crossed, no gate), `L1(rho)` relative to
+  S2MAX at cfl 0.4, 0.1, 0.025, 0.00625: `a = 0` (floor 0.047): 1.01, 2.20, 4.80, 9.64; `a = 0.5` (floor 0.22): 1.61,
+  5.17, 10.4, 20.9. The error doubles each time the step is cut by 4.
+- A network trained with that floor at cfl 0.3 to 0.99 (run `r4c`, `learned/ROUND4.md`) has 0.92 of S2MAX's error
+  on such a contact at cfl 0.6, and 1.2, 1.8, 2.3 and 3.0 times it at cfl 0.15, 0.08, 0.04 and 0.02.
+
+### Mapping (`floornu=1`)
+
+Key `floornu=1`: C++ `Params::floornu`, twin `Opts.floor_nu`; default 0. It applies to `dose=net` with `map4=1`, and
+changes the floor only:
+
+    numax = max over the faces f = 0 .. N of x0_f            (x0 = min(nu, 1), section 2)
+    mu    = min(mu_top, max(mu_lo, numax MU4(a))),            s_eff = mu / lam
+
+evaluated as `numax * (expm1((0.5 kappa) (a + 1.0)) / expm1(kappa))`.
+
+- **`numax` is the Courant number of the step.** The faces see every cell, so `numax = lam max |u|`. On a full step
+  `dt = cfl dx / max |u|` (`ldo1d::run`, section 4.1) it is `cfl` to round-off. It is smaller in the last step of a
+  run, which is cut to reach `T`, and where the Mach guard shortens the step. (The startup steps do not use the
+  mapped level.)
+- **The level is a viscosity.** The floor's diffusion coefficient is `numax MU4(a) dx^2 / (2 dt) = MU4(a) max|u| dx / 2`,
+  the fraction `MU4(a)` of the upwind dissipation of the fastest gas, whatever the step. `a = +1` asks for that
+  upwind dissipation at every face (the band allows it: `mu_top >= x0`), no longer for the top of the band.
+- **Where the floor acts.** A face whose gas moves at the fraction `r` of the fastest has `mu_lo = r^2 numax^2` at
+  the corner, so the floor is active where `MU4(a) > r^2 numax`: on gas at rest for every `a > -1`, on the fastest
+  gas only where `MU4(a) > numax`. At `numax = 1` the floor is section 15's.
+- **Nothing moves.** Then `numax = lam SMALL`, round-off (5e-15 measured), and so is the floor: the unit is the speed
+  of the fastest gas, and a state at rest everywhere has none.
+- **One number per step.** `numax` is not local: it is the maximum that sets the time step. The twin takes it under
+  `stop_gradient`, as the step itself (with `dt = cfl dx / max|u|` it is the constant `cfl`).
+- The corner (`a = -1`: `MU4 = 0`), the admissible set, the gate and the startup steps are those of section 15.
+
+The same measurement with `floornu=1`: `a = 0`: 1.00, 1.00, 1.08, 1.14; `a = 0.5`: 1.00, 1.42, 1.65, 1.71. The error
+tends to that of the scheme with the fraction `MU4(a)` of the upwind dissipation.
+
+Refused (`check_config`, `Opts.validate`): `floornu=1` without `map4=1` (no mapping, `map2`, `map3`, or a dose other
+than `net`).
+
+### Twin
+
+`Opts.floor_nu`; `numax = stop_gradient(max(x0))`, one per problem of a batch; the same operations in the same order.
+Under `Opts.clamp_grad = 'pass'` the floor is `floor_pass_at(numax MU4(a), mu_lo, mu_top, numax MU4(-0.9))`: the rule
+of `floor_pass` (section 15) with the threshold in the same units, so an inactive floor again passes a request for
+more dissipation only while `a < -0.9`. The threshold receives no derivative.
+
+### Tests
+
+- **Golden test (part 10).** The cases of section 15 with `floornu=1` as well, and sod at cfl 0.1 (`net9` on eight
+  runs, the corner network on sod at both cfl and on smooth): teacher forcing and the dump as in part 2; 10c (the
+  corner network against S2MAX) and 10e (the refusals) include them.
+- **Golden test (part 5c).** `floor_pass_at`: with the threshold `MU4(-0.9)` the values and derivatives of
+  `floor_pass`; with half of it a floor between the two no longer passes; no derivative to the threshold. Three runs
+  with `floor_nu` whose states with `clamp_grad = 'exact'` and `'pass'` agree bit for bit:
+  - moving gas, level -0.97: the exact derivative with respect to the level bias is 0, the passed one is not;
+  - moving gas, level -0.5: both are 0;
+  - two gases side by side at speeds 0.2 and 1, level 0 (the floor is active on the slow gas): both are the same
+    nonzero number.
+- **verify_prototype (check 13).** On the round-4 host:
+  - two random 9-input networks with `map4=1 gate8=0.4 floornu=1` on the cases of check 10: the checks of 11a;
+  - uniform states (every face has the largest Courant number): `mu = min(mu_top, max(mu_lo, x0 MU4(a)))` to 1e-15
+    at 36 states and 8 levels, the frontier's level bit for bit where the floor is below it; at rest `mu <= 1e-12`
+    for every level;
+  - two gases at speeds 0.2 and 1, one step: `mu = min(mu_top, max(mu_lo, numax MU4(a)))` to 1e-15 at every face
+    for 7 levels, with the band edges of each face from the runs at `a = -1` and `a = +1` without `floornu`; the
+    slow faces differ from section 15's floor;
+  - a constant level on a contact in uniform flow, the step cut by 4 (cfl 0.025 to 0.00625): the error relative to
+    S2MAX grows by less than 1.1 with `floornu=1` and by more than 1.8 without;
+  - S2MAX reproduced by the corner network to 1e-12 (sod, smooth; converged solves); `floornu=0` writes the same
+    output file as no key;
   - the refusals.

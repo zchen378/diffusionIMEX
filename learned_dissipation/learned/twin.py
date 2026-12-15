@@ -266,6 +266,10 @@ class Opts:
     gate8: float = 0.0            # gate8=<x8>: (SPEC section 15) the network's deviation from the corner is scaled by
                                   # min(1, x8 / gate8): none where the density profile is resolved (x8 = 0), all of
                                   # it from x8 = gate8 on. 0: no gate. Needs a 9-input network and map2, map3 or map4
+    floor_nu: bool = False        # floornu=0|1 (round 4; SPEC section 16): the floor of map4 in units of the step's
+                                  # largest face Courant number, mu = clamp(numax MU4(a), mu_lo, mu_top) with
+                                  # numax = max over the faces of x0, so that the level is a viscosity (a fraction
+                                  # of the upwind dissipation of the fastest gas) whatever the time step. Needs map4
     clamp_grad: str = "exact"     # training only, forward values identical (no C++ key; SPEC section 12): reverse-mode
                                   # derivative of the two clamps of the map2 mapping. exact: the clamp's own (0
                                   # outside); pass: straight-through toward the inside (a gradient that would move the
@@ -314,6 +318,8 @@ class Opts:
             raise ValueError(f"gate8 must be finite and >= 0 (got {self.gate8!r})")
         if float(self.gate8) > 0.0 and not (self.dose == "net" and mapped):
             raise ValueError("gate8 scales the outputs of the network dose under map2, map3 or map4")
+        if self.floor_nu and not (self.dose == "net" and self.map4):
+            raise ValueError("floornu scales the floor of map4 (dose='net' with map4=1)")
         if self.clamp_grad not in ("exact", "pass"):
             raise ValueError(f"clamp_grad must be 'exact' or 'pass' (got {self.clamp_grad!r})")
         if self.clamp_grad == "pass" and not (self.dose == "net" and mapped):
@@ -448,6 +454,8 @@ def parse_keys(keys):
         o["map4"] = kv.pop("map4") != "0"
     if "gate8" in kv:
         o["gate8"] = float(kv.pop("gate8"))
+    if "floornu" in kv:                               # SPEC section 16
+        o["floor_nu"] = kv.pop("floornu") != "0"
     if "s2f" in kv:
         v = _strtod("s2f", kv.pop("s2f"))
         if not math.isfinite(v):
@@ -734,6 +742,30 @@ def _floor_pass_bwd(res, g):
 floor_pass.defvjp(_floor_pass_fwd, _floor_pass_bwd)
 
 
+@jax.custom_vjp
+def floor_pass_at(m, lo, hi, thr):
+    """floor_pass with the threshold of the inactive floor as an argument: m < lo passes a request for more
+    dissipation only while m < thr (floor_pass: thr = MU4_PASS). For the floor in units of the step's Courant number
+    (Opts.floor_nu; SPEC section 16), where m = numax MU4(a) and thr = numax MU4_PASS: the level below -0.9 again.
+    thr receives no cotangent."""
+    return jnp.minimum(hi, jnp.maximum(lo, m))
+
+
+def _floor_pass_at_fwd(m, lo, hi, thr):
+    return jnp.minimum(hi, jnp.maximum(lo, m)), (m, lo, hi, thr)
+
+
+def _floor_pass_at_bwd(res, g):
+    m, lo, hi, thr = res
+    below, above = m < lo, m > hi
+    ask = jnp.where(m < thr, jnp.minimum(g, 0.0), 0.0)
+    gm = jnp.where(below, ask, jnp.where(above, jnp.maximum(g, 0.0), g))
+    return gm, jnp.where(below, g, 0.0), jnp.where(above, g, 0.0), jnp.zeros_like(thr)
+
+
+floor_pass_at.defvjp(_floor_pass_at_fwd, _floor_pass_at_bwd)
+
+
 def mlp(x, layers):
     """SPEC section 3: h_{l+1} = tanh(b_l + h_l W_l) (hidden), z = b_{L-1} + h_{L-1} W_{L-1}."""
     h = x
@@ -969,7 +1001,14 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
             mu = jnp.minimum(mu_top, lo + (0.5 * (a + 1.0)) * (mu_top - lo))
         elif opts.dose == "net" and opts.map4:   # SPEC section 15: the level is a floor on the dissipation
             m = jnp.expm1((0.5 * MU4_KAPPA) * (a + 1.0)) / MU4_NORM
-            if opts.clamp_grad == "pass":
+            if opts.floor_nu:   # SPEC section 16: the floor in units of the step's largest face Courant number
+                numax = lax.stop_gradient(jnp.max(x0))
+                m = numax * m
+                if opts.clamp_grad == "pass":
+                    mu = floor_pass_at(m, lo, mu_top, jnp.full_like(m, MU4_PASS) * numax)
+                else:
+                    mu = jnp.minimum(mu_top, jnp.maximum(lo, m))
+            elif opts.clamp_grad == "pass":
                 mu = floor_pass(m, lo, mu_top)
             else:
                 mu = jnp.minimum(mu_top, jnp.maximum(lo, m))

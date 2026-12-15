@@ -116,6 +116,21 @@
    f. the refused configurations exit with status 2: map4 with picard=2, with map2=1, with map3=1, with closure=mk,
       with dose=lw; gate8 negative, NaN, infinite or not a number; gate8 with a dose that is not a mapped network
       dose; gate8 with an 8-input network.
+13. Round 4 (learned/SPEC.md, section 16; C++ only): the map4 floor in units of the step's largest face Courant
+   number (floornu=1), on the round-4 host:
+   a. the two random 9-input networks with map4=1 gate8=0.4 floornu=1 on the cases of check 10: the checks of 11a;
+   b. on uniform states (constant-output networks without the gate, one step, fct=0), where every face has the
+      largest Courant number: mu(a) = min(mu_top, max(mu_lo, x0 MU4(a))) with the band edges of check 12c; where
+      nothing moves the unit is lam SMALL, round-off: mu <= 1e-12 whatever a;
+   c. two gases side by side at speeds 0.2 and 1 (one step, fct=0): at every face, of the slow gas too,
+      mu = min(mu_top, max(mu_lo, numax MU4(a))) with numax the largest x0 of the step and the band edges of the
+      face from the runs at a = -1 and a = +1 without floornu;
+   d. a constant level on a contact in uniform flow, the time step shortened 4 times (cfl 0.025 to 0.00625): with
+      floornu the error relative to S2MAX changes by less than 10 % (the dissipation per unit time does not depend
+      on the step), without it it grows by more than 1.8 (the dissipation per step does not);
+   e. S2MAX reproduced by the 9-input corner network (sod, smooth; converged solves, 1e-12); floornu=0 writes the
+      same output file as no key;
+   f. the refused configurations exit with status 2: floornu without map4 (no mapping, map2, map3, dose=lw).
 """
 import json
 import os
@@ -984,6 +999,141 @@ def check_round4b(check):
           " ".join(res))
 
 
+def check_floornu(check):
+    """Check 13 (learned/SPEC.md, section 16) on the round-4 host S.FIX2 + fctrelax=0.25: the map4 floor in units of
+    the step's largest face Courant number."""
+    host4 = S.FIX2 + RELAX
+    nets9 = random_nets9()
+    m5 = ["map4=1", f"gate8={GATE8}", "floornu=1"]
+    w = f"weights={nets9[0]}"
+    # 13a. joint set, band, relaxed FCT bounds, validated domain, conservation
+    round4_bounds(check, nets9, m5, "v13")
+    # 13b. uniform states: every face has the largest Courant number, mu = min(mu_top, max(mu_lo, x0 MU4(a)))
+    cfn = os.path.join(S.BUILD, "net_const9.txt")
+
+    def level(z0, z1, nu, M, u0=None, keys=("map4=1", "floornu=1")):
+        netio.save(cfn, const_net9(z0, z1))
+        return uniform_point(["dose=net", f"weights={cfn}", *keys], nu, M, u0)
+    D3 = DOMAINS[(3, 1, 1)]
+    levels = (-0.8, -0.5, -0.2, 0.0, 0.5, 0.9, 0.999, 1.0)
+    err, npts, n_floor, n_inactive, n_top, exact = 0.0, 0, 0, 0, 0, True
+    for z1 in (0.0, 0.5, -0.4):
+        for M in (0.1, 1.0, 5.0):
+            for frac in (1.0, 0.6, 0.3, 0.05):
+                nu = min(frac * nu_limit(D3, M), 0.9999)
+                x0, _, s2, mu_lo = level(-1.0, z1, nu, M, keys=("map4=1",))
+                mu_hi = level(1.0, z1, nu, M, keys=("map4=1",))[3]
+                for z0 in levels:
+                    x0f, a, s2f, mu = level(z0, z1, nu, M)
+                    assert x0f == x0 and a == z0 and s2f == s2
+                    m = x0 * float(mu4(z0))
+                    err = max(err, abs(mu - min(mu_hi, max(mu_lo, m))))
+                    if m <= mu_lo:
+                        n_inactive += 1
+                        exact &= bool(mu == mu_lo)
+                    elif m >= mu_hi:
+                        n_top += 1
+                        exact &= bool(mu == mu_hi)
+                    else:
+                        n_floor += 1
+                npts += 1
+    rest_a = (-1.0, -0.6, 0.0, 0.5, 1.0)
+    rest = [level(z0, 0.0, 0.5, 1.0, u0=0.0) for z0 in rest_a]
+    x0_rest = rest[0][0]   # lam SMALL: the unit of a state in which nothing moves
+    rest = [r[3] for r in rest]
+    check("floornu on uniform states: mu = min(mu_top, max(mu_lo, x0 MU4(a))); at rest no dissipation",
+          err < 1e-15 and exact and min(n_floor, n_inactive) > 0 and x0_rest < 1e-12
+          and all(m <= x0_rest for m in rest),
+          f"{npts} states (z1 = 0, 0.5, -0.4; M = 0.1, 1, 5; nu = 1, 0.6, 0.3, 0.05 x nu_limit(M)) x {len(levels)} "
+          f"levels: max |mu - formula| = {err:.1e}; the floor above the frontier and below the top at {n_floor} "
+          f"points, at or below the frontier at {n_inactive}, at or above the top at {n_top} (the edge's level bit "
+          f"for bit: {exact}); at rest (a = " + ", ".join(f"{z0:g}" for z0 in rest_a) + "): mu = "
+          + " ".join(f"{m:.3g}" for m in rest) + f" (numax = lam SMALL = {x0_rest:.3g})")
+    # 13c. two speeds: the unit is the largest Courant number of the step, at the faces of the slow gas too
+    N = 64
+
+    def two_speeds(z0, keys, nu=0.5):
+        netio.save(cfn, const_net9(z0, 0.0))
+        dfn = os.path.join(S.RUNS, "v13_two.dump")
+        subprocess.run([S.BIN, "rp", str(N), "ldo", "dose=net", f"weights={cfn}", *keys, *S.FIX2, "fct=0", "startup=0",
+                        "mguard=0", "cfl=1", f"T={nu * (1.0 / N)!r}", "rL=1.0", "uL=0.2", "pL=1.0", "rR=1.0", "uR=1.0",
+                        "pR=1.0", "x0=0.5", f"dump={dfn}", f"out={os.path.join(S.RUNS, 'v13_two.bin')}"],
+                       check=True, capture_output=True)
+        return np.fromfile(dfn).reshape(N + 1, -1)
+    lo, hi = two_speeds(-1.0, ["map4=1"]), two_speeds(1.0, ["map4=1"])
+    numax = float(lo[:, 1].max())
+    slow = lo[:, 1] < 0.5 * numax
+    err, err_slow_only, differs = 0.0, 0.0, False
+    for z0 in (-0.8, -0.5, -0.2, 0.0, 0.5, 0.9, 1.0):
+        D, D4 = two_speeds(z0, ["map4=1", "floornu=1"]), two_speeds(z0, ["map4=1"])
+        assert np.array_equal(D[:, 1], lo[:, 1]) and np.all(D[:, 11] == 1.0) and np.all(D[:, 9] == z0)
+        want = np.minimum(hi[:, 12], np.maximum(lo[:, 12], numax * float(mu4(z0))))
+        err = max(err, float(np.max(np.abs(D[:, 12] - want))))
+        err_slow_only = max(err_slow_only, float(np.max(np.abs(D[slow, 12] - want[slow]))))
+        differs |= bool(np.any(D[slow, 12] != D4[slow, 12]))
+    check("floornu with two speeds: mu = min(mu_top, max(mu_lo, numax MU4(a))) at every face",
+          err < 1e-15 and int(slow.sum()) > N // 4 and int((~slow).sum()) > N // 4 and differs
+          and abs(numax - 0.5) < 1e-12,
+          f"rp N={N}, u = 0.2 | 1, one step of 0.5 dx: numax = {numax:.6f}; {int(slow.sum())} faces of the slow gas "
+          f"(x0 = {float(lo[slow, 1].max()):.3f}), {int((~slow).sum())} others; 7 levels: max |mu - formula| = "
+          f"{err:.1e} (slow faces {err_slow_only:.1e}); differs from the floor per step there: {differs}")
+    # 13d. the dissipation per unit time does not depend on the time step
+    Nc, cells = 200, 20.0
+    Tc = cells / Nc
+    xc = (np.arange(Nc) + 0.5) / Nc
+    refc = np.where(xc < 0.3 + Tc, 1.0, 0.5)
+
+    def contact(dose, cfl):
+        d = S.run("rp", Nc, "ldo", dose + host4 + ["rL=1.0", "uL=1.0", "pL=1.0", "rR=0.5", "uR=1.0", "pR=1.0",
+                                                 "x0=0.3", f"T={Tc!r}", f"cfl={cfl!r}"], "v13_contact")
+        return float(np.mean(np.abs(d["rho"] - refc)))
+    res, good = [], True
+    for z0 in (0.0, 0.5):
+        netio.save(cfn, const_net9(z0, 0.0))
+        net = ["dose=net", f"weights={cfn}", "map4=1"]
+        r = {}
+        for cfl in (0.025, 0.00625):
+            e0 = contact(["dose=lw", "s2=0.75"], cfl)
+            r[cfl] = (contact(net + ["floornu=1"], cfl) / e0, contact(net, cfl) / e0)
+        g_nu, g_step = r[0.00625][0] / r[0.025][0], r[0.00625][1] / r[0.025][1]
+        good &= bool(g_nu < 1.1 and g_step > 1.8 and r[0.00625][0] < 2.0)
+        res.append(f"a = {z0:g}: floornu {r[0.025][0]:.3f} -> {r[0.00625][0]:.3f} (x{g_nu:.3f}), per step "
+                   f"{r[0.025][1]:.2f} -> {r[0.00625][1]:.2f} (x{g_step:.2f})")
+    check("floornu: the dissipation of a constant level does not grow as the time step shrinks", good,
+          f"contact in uniform flow, N={Nc}, {cells:g} cells crossed, L1(rho) / S2MAX at cfl 0.025 -> 0.00625: "
+          + "; ".join(res) + " (required: floornu x < 1.1 and below 2, per step x > 1.8)")
+    # 13e. S2MAX reproduced by the corner network; floornu=0 is no key
+    corner9 = os.path.join(S.BUILD, "net_corner9_map4.txt")
+    netio.save(corner9, const_net9(-1.0, 0.0))
+    res, good = [], True
+    for test, N_, extra in (("sod", 400, []), ("smooth", 100, ["cfl=0.4"]), ("smooth", 100, ["cfl=0.95"])):
+        keys = host4 + extra + CONVERGED + [f"grestart={N_ + 8}"]
+        ref = run_pos(test, N_, ["dose=lw", "s2=0.75"] + keys, "v13_s2max")
+        d = run_pos(test, N_, ["dose=net", f"weights={corner9}"] + m5 + keys, "v13_corner")
+        A, B = d["state"].reshape(3, -1), ref["state"].reshape(3, -1)
+        rr = float(np.max([np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300) for a, b in zip(A, B)]))
+        good &= rr <= 1e-12 and d["steps"] == ref["steps"]
+        res.append(f"{' '.join([test] + extra)} {rr:.1e}" + ("" if d["steps"] == ref["steps"] else " (steps differ)"))
+    outs = []
+    for j, keys in enumerate((["map4=1", "floornu=0"], ["map4=1"])):
+        fnj = os.path.join(S.RUNS, f"v13_same{j}.bin")
+        subprocess.run([S.BIN, "sod", "100", "ldo", "dose=net", w, *keys, *host4, f"out={fnj}"], check=True,
+                       capture_output=True)
+        outs.append(open(fnj, "rb").read())
+    check(f"S2MAX reproduced by the 9-input corner network under map4 gate8={GATE8} floornu=1 (converged solves); "
+          "floornu=0 writes the same output file as no key", good and outs[0] == outs[1],
+          "max over rho, u, p of max |state - S2MAX| / max |S2MAX|: " + "; ".join(res)
+          + f" (tolerance 1e-12, same steps); floornu=0: {'identical' if outs[0] == outs[1] else 'DIFFERENT'}")
+    # 13f. refused configurations
+    refused = (   # keys, the key whose removal makes the configuration valid, expected message (stderr), exit status
+        (["dose=net", w, "floornu=1"] + S.FIX2, "floornu=1", "floornu scales the floor of map4", 2),
+        (["dose=net", w, "map2=1", "floornu=1"] + S.FIX2, "floornu=1", "floornu scales the floor of map4", 2),
+        (["dose=net", w, "map3=1", "floornu=1"] + S.FIX2, "floornu=1", "floornu scales the floor of map4", 2),
+        (["dose=lw", "floornu=1"] + S.FIX2, "floornu=1", "floornu scales the floor of map4", 2))
+    good, res = run_refused(refused, w, tag="v13_ref")
+    check("round 4 (floornu): refused configurations exit with status 2 (the valid variant runs)", good, " ".join(res))
+
+
 def main():
     S.build()
     ok = True
@@ -1312,6 +1462,8 @@ def main():
     check_round4(check)
     # 12. round 4: the level as a dissipation floor (map4) and the gate (learned/SPEC.md, section 15)
     check_round4b(check)
+    # 13. round 4: the floor in units of the step's largest face Courant number (learned/SPEC.md, section 16)
+    check_floornu(check)
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 

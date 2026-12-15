@@ -28,13 +28,18 @@ run's configuration, which a resume must have, and a fingerprint of the training
 versions, whose change is reported, not refused; a resume.pkl written before these records is resumed unchecked, with
 a warning). A fresh run refuses a --out that holds a run (its config.json), unless --overwrite replaces it.
 
---round 4 (learned/ROUND4.md): round 3 with seven changes.
+--round 4 (learned/ROUND4.md): round 3 with eight changes.
   * A ninth input, the resolution feature x8 (SPEC section 2): the 9-32-32-2 network (--features 8: without it).
   * The level is a floor on the dissipation (map4, SPEC section 15): it acts at stagnation, where the round-3 level
     did nothing up to its midpoint, and it changes nothing where the frontier's own dissipation exceeds the floor.
     --level-map 3 is the first round-4 mapping (map3, SPEC section 14: linear over the whole band; run r4a), 2 is
     round 3's. In training an inactive floor asks for dissipation only below the level -0.9 (twin floor_pass; with
     round 3's clamp_pass in its place run r4b_pass diverged).
+  * The floor is in units of the step's Courant number (--floor-nu 1, SPEC section 16): mu >= numax MU4(a), the
+    fraction MU4(a) of the upwind dissipation of the fastest gas, whatever the time step. With the floor per step
+    (--floor-nu 0) the dissipation per unit time grows like 1/dt: run r4c (--floor-nu 0 --slow 0 --sel-set
+    disjoint4), trained at cfl 0.3-0.99, lost a factor 2 to 3 on a contact advected at cfl 0.02-0.08 and 9 % on the
+    suite's blast, and its own weights lose nothing there when run with floornu=1.
   * The network's deviation from the corner is scaled by min(1, x8 / 0.4) (--gate8, SPEC section 15): where the
     density profile is resolved the dose is S2MAX.
   * The FCT bounds relaxed at smooth extrema are part of the host (--fct-relax 0.25 by default; SPEC section 13).
@@ -46,11 +51,10 @@ a warning). A fresh run refuses a --out that holds a run (its config.json), unle
     disjoint4).
   * Clipping from the first iterations (--clip-early; --no-clip-early: as in round 3).
   * Slow problems (--slow, default 0.25): a quarter of the problems of every bucket draw their cfl log-uniformly from
-    [0.02, 0.3] (SLOW_CFL). The time step follows the fastest gas, so slower gas next to it has a small nu, and in
-    the data of rounds 2 and 3 a contact never does (it moves at nu = cfl >= 0.25). With a level that acts at small
-    nu the network then dissipates every unresolved density structure there: run r4c (--slow 0 --sel-set disjoint4)
-    lost a factor 2 to 3 on a contact advected at cfl 0.02-0.08, and 9 % on the suite's blast. The selection set has
-    a slow contact and a slow shock tube as well (--sel-set disjoint4s, 17 problems; its first 15 are disjoint4).
+    [0.02, 0.3] (SLOW_CFL): the data of rounds 2 and 3 has cfl >= 0.25, so a contact never moves at a small nu
+    there. The selection set has a slow contact and a slow shock tube as well (--sel-set disjoint4s, 17 problems;
+    its first 15 are disjoint4). Slow problems with the floor per step (run r4d: --floor-nu 0) kept the network from
+    learning any dissipation at rest.
 --in-scale, --in-spread, --hidden-bias and --feat-grad are training-only experiments on the first layer (per-input
 scales of its weights and of their Adam steps, initial hidden biases, no derivative through the inputs); no stored
 network uses them.
@@ -177,14 +181,14 @@ PERIODIC_MIX1 = (("fourier", "box", "pulse", "fourier+box", "fourier+pulse"), (0
 PERIODIC_MIX3 = (("fourier", "mode", "box", "pulse", "fourier+box", "fourier+pulse"), (0.25, 0.25, 0.15, 0.1, 0.15, 0.1))
 
 
-# round 4: slow problems. The time step follows the fastest gas (dt = cfl dx / max|u|), so a face of slower gas has
-# nu = cfl |u| / max|u|: small for a contact or a thin shell next to a much faster stream (the two blast waves of the
-# Woodward-Colella problem), and at every face of a run at low cfl. In the data of rounds 2 and 3 a contact always
-# moves at nu = cfl >= 0.25 (uniform flow, or the fastest gas of a shock tube), and gas at small nu is the plateau of a
-# collision or gas at rest ahead of a shock. A network whose level acts at small nu (map4) then learns to dissipate at
-# every unresolved density structure there: run r4c lost a factor 2 to 3 on a contact advected at cfl 0.02-0.08 and 9 %
-# on the blast (learned/ROUND4.md). With probability `slow` a problem of either kind draws its cfl log-uniformly from
-# SLOW_CFL instead (capped by the bound that keeps the waves of a Riemann problem inside the domain).
+# round 4: slow problems. A face has nu = cfl |u| / max|u|: small for gas next to a much faster stream (the two blast
+# waves of the Woodward-Colella problem), and at every face of a run at low cfl. In the data of rounds 2 and 3
+# cfl >= 0.25 and a contact always moves at nu = cfl (uniform flow, or the fastest gas of a shock tube), so the only
+# gas at small nu is the plateau of a collision or gas at rest ahead of a shock. Run r4c, trained on that data with
+# the floor per step, lost a factor 2 to 3 on a contact advected at cfl 0.02-0.08 and 9 % on the blast
+# (learned/ROUND4.md): the cause was the floor per step (SPEC section 16), and no problem of the data could show it.
+# With probability `slow` a problem of either kind draws its cfl log-uniformly from SLOW_CFL instead (capped by the
+# bound that keeps the waves of a Riemann problem inside the domain).
 SLOW_CFL = (0.02, 0.3)
 
 
@@ -807,6 +811,10 @@ def main():
                     help="rounds 2-4, with --features 9: the deviation of the network outputs from the corner is "
                          "scaled by min(1, x8 / this) (twin Opts.gate8; 0: no gate; default 0.4 with map4 in round "
                          "4, 0 otherwise)")
+    ap.add_argument("--floor-nu", type=int, choices=(0, 1), default=None,
+                    help="with --level-map 4: 1 (the round-4 default): the floor in units of the step's largest face "
+                         "Courant number, mu >= numax MU4(a) (twin Opts.floor_nu, SPEC section 16); 0: the floor "
+                         "per step, mu >= MU4(a) (runs r4c and r4d)")
     ap.add_argument("--no-clip-early", action="store_true", help="round 4: without --clip-early, its default there")
     ap.add_argument("--in-scale", default=None,
                     help="rounds 2-4: scales of the network inputs, one per feature, comma separated (e.g. "
@@ -907,6 +915,9 @@ def main():
     n_feat = args.features if args.features is not None else (9 if rnd >= 4 else 8)
     level_map = args.level_map if args.level_map is not None else (4 if rnd >= 4 else 2)
     gate8 = args.gate8 if args.gate8 is not None else (0.4 if (rnd >= 4 and level_map == 4 and n_feat == 9) else 0.0)
+    if args.floor_nu is not None and (rnd == 1 or (args.floor_nu and level_map != 4)):
+        ap.error("--floor-nu scales the floor of --level-map 4 (rounds 2 to 4)")
+    floor_nu = bool(args.floor_nu) if args.floor_nu is not None else (rnd >= 4 and level_map == 4)
     if not (math.isfinite(gate8) and gate8 >= 0.0):
         ap.error("--gate8 must be finite and >= 0")
     if gate8 > 0.0 and n_feat != 9:
@@ -1028,7 +1039,7 @@ def main():
     def host(o):   # the run's host: the round-2 host, with the relaxed FCT bounds if asked (SPEC section 13)
         return dataclasses.replace(o, **relax) if relax else o
     opts_net = OPTS_NET if rnd == 1 else host(T.Opts(dose="net", map2=(level_map == 2), map3=(level_map == 3),
-                                                     map4=(level_map == 4), gate8=gate8,
+                                                     map4=(level_map == 4), gate8=gate8, floor_nu=floor_nu,
                                                      clamp_grad=args.clamp_grad, feat_grad=args.feat_grad,
                                                      **T.HOST_FIX2))
     opts_lw = OPTS_LW if rnd == 1 else host(OPTS_LW2)
@@ -1048,6 +1059,8 @@ def main():
             d.pop("map4", None)
         if not o.gate8:
             d.pop("gate8", None)
+        if not o.floor_nu:
+            d.pop("floor_nu", None)
         return d
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
                opts_net=opts_dict(opts_net), opts_base=opts_dict(base_opts), sizes=sizes_net)
@@ -1073,6 +1086,7 @@ def main():
         # run may have been started from.
         defaults = {a.dest: a.default for a in ap._actions}
         defaults["sel_set"] = "disjoint"   # (its default before round 4, where None now stands for the round's own)
+        defaults["floor_nu"] = 0           # (runs before the option: the floor per step; resume them with --floor-nu 0)
 
         def start_dirs():   # the current directory and every directory above --out, as given and with its links
             # resolved (build/ may be a link to another disk; the run directory may have been renamed)

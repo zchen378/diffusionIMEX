@@ -25,6 +25,9 @@
 //       gate8=<x8>      (section 15) dose=net with map2|map3|map4 and a 9-input network: the deviation of the outputs
 //                       from the corner (a, z1) = (-1, 0) is scaled by min(1, x8 / gate8), so that the dose is S2MAX
 //                       where the density profile is resolved (x8 = 0); default 0 (no gate)
+//       floornu=0|1     (section 16) dose=net with map4: the floor in units of the step's largest face Courant number,
+//                       mu = clamp(numax MU4(a), mu_lo, mu_top), numax = max over the faces of x0 (= cfl on a full
+//                       step), so that the level is a viscosity whatever the time step; default 0; refused without map4
 //       s2f=<c>         constant control on the exact set for the doses host|lw|lxf|const: s2 = c (1 - x0^2) clamped to
 //                       [-3, 1.45 (1 - x0^2)], mu raised to mu_min(x0, s2) where the dose lies below it (dose=lw s2f=0.75 is
 //                       S2MAX to round-off per step); refused with dose=net|ev, with s2=, with picard=2 and with closure=mk
@@ -130,7 +133,7 @@ int main(int argc, char** argv)
     static const std::set<std::string> known = {
         "M", "T", "a", "amp", "bc", "ce", "cev", "cfl", "closure", "dose", "dump", "evmax", "fct", "gmaxit",
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
-        "map2", "map3", "map4", "gate8", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
+        "map2", "map3", "map4", "gate8", "floornu", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
         "x0", "fctrelax", "fctratio"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
@@ -338,6 +341,7 @@ int main(int argc, char** argv)
         P.map3 = get("map3", "0") != "0";   // round 4 (section 14)
         P.map4 = get("map4", "0") != "0";   // round 4 (section 15)
         if (kv.count("gate8") && !num("gate8", 0.0, P.gate8)) return 2;
+        P.floornu = get("floornu", "0") != "0";   // round 4 (section 16)
         if (kv.count("s2f")) {   // NaN is Params' "off" value, so check_config cannot refuse s2f=nan: refused here
             if (!num("s2f", 0.0, P.s2_frontier)) return 2;
             if (std::isnan(P.s2_frontier)) { std::fprintf(stderr, "ldo1d: s2f must be finite\n"); return 2; }
