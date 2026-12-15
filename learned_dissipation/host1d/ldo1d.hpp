@@ -65,7 +65,11 @@ using imex1d::SMALL;
 enum class Dose { host, lw, lxf, constant, ev, net };
 
 constexpr int kFeatures = 8;     // face features x0..x7 (learned/SPEC.md, section 2), the input of Dose::net
-constexpr int kDumpFields = 15;  // per-face dump record: f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu
+constexpr int kFeaturesMax = 9;  // with x8, the resolution feature (round 4): the input of a 9-input network
+constexpr int kDumpFields = 15;  // per-face dump record: f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu; with a 9-input
+                                 // network x8 is appended (kDumpFields + 1 doubles per face, Ctx::dump_fields)
+constexpr double kX8Octaves = 10.0;          // x8 falls from 1 to 0 over this many octaves of sin^2(k dx / 2)
+constexpr double kX8Floor = 1.0 / 1024.0;    // 2^-kX8Octaves: x8 = 0 at and below it (100 cells per wavelength)
 
 struct Params {
     imex1d::Params host;        // dx, eps, cfl, bc, closure, picard, gmres settings (host.mec must stay false)
@@ -79,7 +83,7 @@ struct Params {
     bool warm = false;          // warm-start GMRES from the current pressure iterate (upstream starts from 0)
     int startup = 5;            // first steps: acoustic CFL and host dose (as in the upstream run())
     bool picard2_cap = true;    // host.picard == 2: cap the upper band edge at mu_cap_picard2_1d(nu) (s2 = 0)
-    const Net* net = nullptr;   // Dose::net: the network (8 inputs, 2 outputs; not owned)
+    const Net* net = nullptr;   // Dose::net: the network (8 inputs, or 9 with x8; 2 outputs; not owned)
     double s2_const = 0.0;      // s2 of the non-network doses, clamped into [s2_lo, s2_hi] per face (0: no dispersion term)
     int mach_guard = -1;        // run(): limit dt to the validated (M, nu) domain; -1: on iff cons_energy, 0: off, 1: on
     // pressure positivity (learned/SPEC.md, section 11; needs cons_energy)
@@ -91,6 +95,9 @@ struct Params {
     bool pos_relax = false;               // floor relaxation of cells with negative internal energy (needs positivity)
     // output mapping on the exact joint set (learned/SPEC.md, section 12)
     bool map2 = false;                    // dose=net: the round-2 mapping (corner interior, frontier mu_min(x0, s2))
+    bool map3 = false;                    // dose=net: the round-4 mapping (section 14): map2 with the level linear
+                                          // over the whole exact band, mu = mu_lo + (a + 1)/2 (mu_top - mu_lo), so that
+                                          // it acts from the frontier on also at stagnation (nu = 0); excludes map2
     double s2_frontier = std::numeric_limits<double>::quiet_NaN();   // doses host|lw|lxf|const: s2 = c (1 - x0^2)
                                           // on the exact set, mu raised to mu_min(x0, s2) (NaN: off)
     // FCT bounds at smooth extrema (learned/SPEC.md, section 13)
@@ -137,7 +144,9 @@ inline ldo::bands1::Band band_capped(double nu, double s2) {
 
 // True if the dose uses the round-2 mapping on the exact joint set (section 12; the twin's _exact_map): the network
 // dose with map2, or the constant control s2f.
-inline bool exact_map(const Params& P) { return (P.dose == Dose::net && P.map2) || !std::isnan(P.s2_frontier); }
+inline bool exact_map(const Params& P) {
+    return (P.dose == Dose::net && (P.map2 || P.map3)) || !std::isnan(P.s2_frontier);
+}
 
 // Upper edge of the admissible band for the coupled step: 1, or the 2-Picard cap (derived for ce=0, s2 in [-2, 0],
 // local Mach numbers M <= 1).
@@ -214,6 +223,9 @@ inline void check_config(const Params& P) {
                                     "off-diagonal entries of T sign-indefinite, so Theorem 1 does not hold");
     if (P.map2 && H.picard == 2)
         throw std::invalid_argument("ldo1d: map2 needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)");
+    if (P.map3 && H.picard == 2)
+        throw std::invalid_argument("ldo1d: map3 needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)");
+    if (P.map2 && P.map3) throw std::invalid_argument("ldo1d: map2 and map3 exclude each other");
     const bool s2f_on = !std::isnan(P.s2_frontier);
     if (s2f_on && !std::isfinite(P.s2_frontier)) throw std::invalid_argument("ldo1d: s2f must be finite");
     if (s2f_on && (P.dose == Dose::net || P.dose == Dose::ev))
@@ -221,11 +233,11 @@ inline void check_config(const Params& P) {
     if (s2f_on && P.s2_const != 0.0) throw std::invalid_argument("ldo1d: s2f and s2 exclude each other");
     if (s2f_on && H.picard == 2)
         throw std::invalid_argument("ldo1d: s2f needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)");
-    if ((P.map2 || s2f_on) && H.closure == Closure::mk)
-        throw std::invalid_argument("ldo1d: map2 and s2f need the DK closure");
-    if (P.map2 && P.dose != Dose::net)
-        throw std::invalid_argument("ldo1d: map2 is the output mapping of the network dose (dose=net); the constant "
-                                    "control on the exact joint set is s2f");
+    if ((P.map2 || P.map3 || s2f_on) && H.closure == Closure::mk)
+        throw std::invalid_argument("ldo1d: map2, map3 and s2f need the DK closure");
+    if ((P.map2 || P.map3) && P.dose != Dose::net)
+        throw std::invalid_argument("ldo1d: map2 and map3 are output mappings of the network dose (dose=net); the "
+                                    "constant control on the exact joint set is s2f");
     if (P.pos_relax && !P.positivity)
         throw std::invalid_argument("ldo1d: the floor relaxation (prelax=1) needs pressure positivity (pos=1)");
     if (!(P.p_eps > 0.0 && std::isfinite(P.p_eps)))
@@ -293,12 +305,31 @@ inline double smooth_phi(double a, double b, double ref) {
     return 2.0 * a * b / (a * a + b * b + e * e);
 }
 
+// Resolution feature x8 of face f (learned/SPEC.md, section 2; round 4) from the density rho_c on the six cells
+// f-3..f+2. With D_C = v_2 - v_1 and the mean second difference S at the face, their own second differences T and Q
+// satisfy (T, Q) = -4 sin^2(k dx / 2) (D_C, S) on a single Fourier mode at any phase, so R4 = |(T, Q)| / (4 |(D_C, S)|)
+// is sin^2(k dx / 2) there; x8 = clamp(1 + log2(R4) / 10, 0, 1): 0 for a flat profile or one with 100 cells per
+// wavelength or more, 0.2 more per halving of the cells per wavelength, 0.9 at a jump on the face, 1 at grid scale.
+// Mirror symmetric bit for bit (x -> -x maps D_L <-> -D_R, D_C -> -D_C, e_0 <-> e_3, e_1 <-> e_2).
+inline double face_resolution(const Ext& rc, int f) {
+    const double vm = rc(f - 3), v0 = rc(f - 2), v1 = rc(f - 1), v2 = rc(f), v3 = rc(f + 1), v4 = rc(f + 2);
+    const double DL = v1 - v0, DC = v2 - v1, DR = v3 - v2;
+    const double T = (DR + DL) - 2.0 * DC;
+    const double S = 0.5 * (DR - DL);
+    const double e0 = (vm + v1) - 2.0 * v0, e1 = (v0 + v2) - 2.0 * v1;
+    const double e2 = (v1 + v3) - 2.0 * v2, e3 = (v2 + v4) - 2.0 * v3;
+    const double Q = 0.5 * ((e3 + e0) - (e2 + e1));
+    const double t = 1e-6 * (0.5 * (v1 + v2));
+    const double R4 = 0.25 * std::sqrt((T * T + Q * Q) / (DC * DC + S * S + t * t));
+    return (R4 > kX8Floor) ? std::min(1.0, 1.0 + std::log2(R4) / kX8Octaves) : 0.0;
+}
+
 // Face features x[0..7] of face f (learned/SPEC.md, section 2) from the per-cell primitive values
 // rho_c = max(rho, RHO_MIN), u_c = q / rho_c, p_c = cell_pressure(S, c, P) (imex1d::pres without positivity; learned/
 // SPEC.md, section 11), read through Ext on the stencil
-// c_k = f-2+k, k = 0..3. nu = lam * max(|u_1|, |u_2|, SMALL).
+// c_k = f-2+k, k = 0..3. nu = lam * max(|u_1|, |u_2|, SMALL). With nf = 9 also x[8] = face_resolution(rc, f).
 inline void face_features(const Ext& rc, const Ext& uc, const Ext& pc, int f, double lam, double nu,
-                          double x[kFeatures])
+                          double x[kFeaturesMax], int nf = kFeatures)
 {
     const double r0 = rc(f - 2), r1 = rc(f - 1), r2 = rc(f), r3 = rc(f + 1);
     const double p0 = pc(f - 2), p1 = pc(f - 1), p2 = pc(f), p3 = pc(f + 1);
@@ -321,6 +352,7 @@ inline void face_features(const Ext& rc, const Ext& uc, const Ext& pc, int f, do
     };
     up_dn(r0, r1, r2, r3, x[4], x[5]);
     up_dn(p0, p1, p2, p3, x[6], x[7]);
+    if (nf == kFeaturesMax) x[8] = face_resolution(rc, f);
 }
 
 // Violation of the explicit joint admissible set at one face: max(lo - mu_eff, mu_eff - min(hi, mu_upper), 0) with
@@ -406,7 +438,9 @@ struct Ctx {
     int steps = 0;
     Stats st;
     bool want_dump = false;   // keep the per-face records of the latest step in `dump`
-    Vec dump;                 // (N+1) records of kDumpFields doubles: f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu
+    Vec dump;                 // (N+1) records of dump_fields doubles: f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu
+                              // and, with a 9-input network, x8
+    int dump_fields = kDumpFields;   // kDumpFields, or kDumpFields + 1 with a 9-input network (set by advective_flux)
     // optional observer (main_ldo1d trace=): run() calls it with the state, t and dt before every step, and once
     // with dt = 0 after the last step; it only reads the state, so it changes no result
     std::function<void(const State&, double t, double dt)> on_step;
@@ -453,8 +487,9 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
 
     const bool startup = cx.steps < P.startup;
     const bool use_net = (P.dose == Dose::net);
-    if (use_net && (!P.net || P.net->n_in != kFeatures || P.net->n_out != 2))
-        throw std::invalid_argument("ldo1d: Dose::net needs a network with 8 inputs and 2 outputs");
+    if (use_net && (!P.net || (P.net->n_in != kFeatures && P.net->n_in != kFeaturesMax) || P.net->n_out != 2))
+        throw std::invalid_argument("ldo1d: Dose::net needs a network with 8 or 9 inputs and 2 outputs");
+    const int nf = use_net ? P.net->n_in : kFeatures;   // 9: with the resolution feature x8
 
     // local Mach number per cell, M_c = |u_c| / c_c with c_c = sqrt(gamma p_c / (eps rho_c)) (as in run()), for the
     // stability-domain diagnostic (Stats::dom_faces, max_mach); a separate computation, so it changes no result
@@ -484,7 +519,8 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
         }
     }
     const Ext rce{rc, N, H.bc}, uce{uc, N, H.bc}, pce{pc, N, H.bc}, gme{gm, N, H.bc}, gee{ge, N, H.bc};
-    if (cx.want_dump) cx.dump.assign((size_t)(N + 1) * kDumpFields, 0.0);
+    cx.dump_fields = kDumpFields + (nf == kFeaturesMax ? 1 : 0);
+    if (cx.want_dump) cx.dump.assign((size_t)(N + 1) * cx.dump_fields, 0.0);
 
     // entropy-viscosity residual per cell (needs the previous step)
     Vec nuE;
@@ -519,8 +555,8 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
         const double mu_hi = mu_upper(P, nu);
 
         // --- features and s2 range ---
-        double x[kFeatures] = {std::min(nu, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        if (feats) face_features(rce, uce, pce, f, lam, nu, x);
+        double x[kFeaturesMax] = {std::min(nu, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        if (feats) face_features(rce, uce, pce, f, lam, nu, x, nf);
         double s2_lo = 0.0, s2_hi = 0.0;
         s2_range(P, x[0], s2_lo, s2_hi);
 
@@ -535,7 +571,7 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
                 case Dose::net: {
                     double z[2];
                     P.net->eval(x, z);
-                    if (P.map2) {   // section 12: hard clamp of the level (below), the corner at z1 = 0
+                    if (P.map2 || P.map3) {   // section 12: hard clamp of the level (below), the corner at z1 = 0
                         a = z[0];
                         const double n = 1.0 - x[0] * x[0], sc = 0.75 * n, cap = kS2CapFactor * n;
                         s2 = (z[1] >= 0.0) ? sc + n * z[1] : sc + (sc - kS2Lo) * z[1];
@@ -579,7 +615,9 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
             const double mu_lo = bd.lo, mu_top = std::min(mu_hi, bd.hi);
             const double mu_mid = std::min(mu_top, std::max(mu_lo, x0));
             double mu;
-            if (use_net) mu = (a <= 0.0) ? mu_lo + (a + 1.0) * (mu_mid - mu_lo) : mu_mid + a * (mu_top - mu_mid);
+            if (use_net && P.map3)   // section 14: linear over the whole band, so the level acts at nu = 0 as well
+                mu = std::min(mu_top, mu_lo + (0.5 * (a + 1.0)) * (mu_top - mu_lo));
+            else if (use_net) mu = (a <= 0.0) ? mu_lo + (a + 1.0) * (mu_mid - mu_lo) : mu_mid + a * (mu_top - mu_mid);
             else mu = std::min(mu_top, std::max(mu_lo, lam * s_of_level(a, smax, lam, mu_hi)));
             s_eff = mu / lam;
         } else {
@@ -608,10 +646,11 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
         sL[f] = s_low; sE[f] = s_eff; s2f[f] = s2;
         cx.st.sum_a += a;
         if (cx.want_dump) {
-            double* D = &cx.dump[(size_t)f * kDumpFields];
+            double* D = &cx.dump[(size_t)f * cx.dump_fields];
             D[0] = f;
             for (int k = 0; k < kFeatures; ++k) D[1 + k] = x[k];
             D[9] = a; D[10] = s2;
+            if (nf == kFeaturesMax) D[kDumpFields] = x[8];
         }
     }
 
@@ -701,7 +740,7 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
         cx.st.faces++;
         if (sE[f] < sL[f]) { cx.st.below_host++; if (al < 1.0) cx.st.limited++; }
         if (cx.want_dump) {
-            double* D = &cx.dump[(size_t)f * kDumpFields];
+            double* D = &cx.dump[(size_t)f * cx.dump_fields];
             D[11] = al; D[12] = mu_eff; D[13] = s2_eff; D[14] = nu;
         }
     }

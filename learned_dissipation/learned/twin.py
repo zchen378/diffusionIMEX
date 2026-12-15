@@ -157,6 +157,7 @@ RP_KEYS = ("rL", "uL", "pL", "rR", "uR", "pR")
 RP_DEFAULTS = (1.0, 0.0, 1.0, 0.125, 0.0, 0.1)     # test 'rp' (SPEC section 11): Sod by default, x0 = 0.5, T = 0.2
 DOSES = ("host", "lw", "lxf", "const", "net")
 DUMP_FIELDS = ("f", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "a", "s2", "alpha", "mu_eff", "s2_eff", "nu")
+DUMP_FIELDS9 = DUMP_FIELDS + ("x8",)   # with a 9-input network (round 4): the resolution feature appended
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -254,6 +255,10 @@ class Opts:
                                   # the other doses)
     s2_frontier: Any = None       # s2f=<c>: doses host|lw|lxf|const with s2 = c (1 - x0^2) on the exact set, mu
                                   # raised to mu_min (None: off; the C++ uses NaN for off)
+    map3: bool = False            # map3=0|1 (round 4; SPEC section 14): the map2 mapping with the level linear over
+                                  # the whole exact band, mu = mu_lo + (a + 1)/2 (mu_top - mu_lo), so that it acts
+                                  # from the frontier on also at stagnation (nu = 0), where map2's level does nothing
+                                  # up to a = 0; excludes map2
     clamp_grad: str = "exact"     # training only, forward values identical (no C++ key; SPEC section 12): reverse-mode
                                   # derivative of the two clamps of the map2 mapping. exact: the clamp's own (0
                                   # outside); pass: straight-through toward the inside (a gradient that would move the
@@ -290,15 +295,17 @@ class Opts:
         # SPEC section 11 (the parameters are checked whether or not positivity is on; non-finite p_eps and M0 are
         # refused as well)
         # SPEC section 12 (refused whether or not the option would act)
-        if self.map2 and int(self.picard) == 2:
-            raise ValueError("map2 needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)")
-        if self.map2 and self.dose != "net":
-            raise ValueError("map2 is the output mapping of the network dose (dose='net'); the constant control on the "
-                             "exact joint set is s2_frontier")
+        if (self.map2 or self.map3) and int(self.picard) == 2:
+            raise ValueError("map2 and map3 need picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)")
+        if (self.map2 or self.map3) and self.dose != "net":
+            raise ValueError("map2 and map3 are output mappings of the network dose (dose='net'); the constant "
+                             "control on the exact joint set is s2_frontier")
+        if self.map2 and self.map3:
+            raise ValueError("map2 and map3 exclude each other")
         if self.clamp_grad not in ("exact", "pass"):
             raise ValueError(f"clamp_grad must be 'exact' or 'pass' (got {self.clamp_grad!r})")
-        if self.clamp_grad == "pass" and not (self.dose == "net" and self.map2):
-            raise ValueError("clamp_grad='pass' applies to the clamps of the map2 mapping (dose='net', map2=True)")
+        if self.clamp_grad == "pass" and not (self.dose == "net" and (self.map2 or self.map3)):
+            raise ValueError("clamp_grad='pass' applies to the clamps of the map2 / map3 mapping (dose='net')")
         if self.s2_frontier is not None:
             c = float(self.s2_frontier)
             if not math.isfinite(c):
@@ -423,6 +430,8 @@ def parse_keys(keys):
         o["pos_relax"] = kv.pop("prelax") != "0"
     if "map2" in kv:                                  # SPEC section 12
         o["map2"] = kv.pop("map2") != "0"
+    if "map3" in kv:                                  # SPEC section 14
+        o["map3"] = kv.pop("map3") != "0"
     if "s2f" in kv:
         v = _strtod("s2f", kv.pop("s2f"))
         if not math.isfinite(v):
@@ -619,16 +628,22 @@ def as_params(layers):
     return params
 
 
+N_FEATURES = (8, 9)   # x0..x7 (SPEC section 2), and with x8, the resolution feature of round 4
+
+
 def check_net(params):
-    """The network of Dose::net: 8 inputs, 2 outputs, W_l of shape (n_in, n_out) with b_l of shape (n_out,) and each
-    layer's input size equal to the previous output size (ldo1d::Net::load and advective_flux check the same)."""
+    """The network of Dose::net: 8 or 9 inputs (N_FEATURES: 9 adds the resolution feature x8), 2 outputs, W_l of shape
+    (n_in, n_out) with b_l of shape (n_out,) and each layer's input size equal to the previous output size
+    (ldo1d::Net::load and advective_flux check the same)."""
     if not params:
         raise ValueError("network without layers")
-    n_prev = 8
+    n_prev = None
     for l, (W, b) in enumerate(params):
         if W.ndim != 2 or b.ndim != 1 or W.shape[1] != b.shape[0]:
             raise ValueError(f"layer {l}: W {W.shape} and b {b.shape} do not form a dense layer")
-        if W.shape[0] != n_prev:
+        if l == 0 and W.shape[0] not in N_FEATURES:
+            raise ValueError(f"layer 0: {W.shape[0]} inputs, expected 8 or 9")
+        if l > 0 and W.shape[0] != n_prev:
             raise ValueError(f"layer {l}: {W.shape[0]} inputs, expected {n_prev}")
         n_prev = W.shape[1]
     if n_prev != 2:
@@ -693,7 +708,7 @@ def _indices(N, bc):
         raise ValueError(f"unknown bc {bc!r}")
     f = np.arange(N + 1)
     i = np.arange(N)
-    return dict(c0=ext(f - 2), c1=ext(f - 1), c2=ext(f), c3=ext(f + 1),
+    return dict(c0=ext(f - 2), c1=ext(f - 1), c2=ext(f), c3=ext(f + 1), cm1=ext(f - 3), c4=ext(f + 2),
                 im1=ext(i - 1), ip1=ext(i + 1), im2=ext(i - 2), ip2=ext(i + 2))
 
 
@@ -748,8 +763,34 @@ def _ratio_reg_jvp(primals, tangents):
     return r, dn / dr - r * dd / dr
 
 
-def features(rc, uc, pc, lam, ix):
-    """SPEC section 2: per-face features x0..x7, shape (N+1, 8).  rc = max(rho, RHO_MIN), uc = q / rc,
+X8_OCTAVES = 10.0               # x8 falls from 1 to 0 over this many octaves of sin^2(k dx / 2)
+X8_FLOOR = 2.0 ** -X8_OCTAVES   # x8 = 0 at and below sin^2(k dx / 2) = 2^-10: 100 cells per wavelength or more
+
+
+def resolution(v, ix):
+    """SPEC section 2, x8 (round 4): the resolution of the density profile at each face, from the six cells
+    f-3..f+2.  With D_C = v2 - v1 and the mean second difference S at the face, their own second differences
+    T = D_R - 2 D_C + D_L and Q satisfy (T, Q) = -4 sin^2(k dx / 2) (D_C, S) on a single Fourier mode, at any phase:
+    R4 = |(T, Q)| / (4 |(D_C, S)|) = sin^2(k dx / 2), and x8 = clamp(1 + log2(R4) / 10, 0, 1): 0 for a flat profile or
+    one with 100 cells per wavelength or more, 0.2 more per halving of the cells per wavelength, 0.9 at a jump on the
+    face, 1 at grid scale.  Under stop_gradient: its derivative (third and fourth differences over a small
+    denominator) is not used in training."""
+    vm, v0, v1, v2, v3, v4 = v[ix["cm1"]], v[ix["c0"]], v[ix["c1"]], v[ix["c2"]], v[ix["c3"]], v[ix["c4"]]
+    DL, DC, DR = v1 - v0, v2 - v1, v3 - v2
+    T = (DR + DL) - 2.0 * DC
+    S = 0.5 * (DR - DL)
+    e0, e1 = (vm + v1) - 2.0 * v0, (v0 + v2) - 2.0 * v1
+    e2, e3 = (v1 + v3) - 2.0 * v2, (v2 + v4) - 2.0 * v3
+    Q = 0.5 * ((e3 + e0) - (e2 + e1))
+    t = 1e-6 * (0.5 * (v1 + v2))
+    R4 = 0.25 * jnp.sqrt((T * T + Q * Q) / (DC * DC + S * S + t * t))
+    x8 = jnp.where(R4 > X8_FLOOR, jnp.minimum(1.0, 1.0 + jnp.log2(jnp.maximum(R4, X8_FLOOR)) / X8_OCTAVES), 0.0)
+    return lax.stop_gradient(x8)
+
+
+def features(rc, uc, pc, lam, ix, n_feat=8):
+    """SPEC section 2: per-face features x0..x7, shape (N+1, 8), and with n_feat = 9 also x8 (resolution(rc)).
+    rc = max(rho, RHO_MIN), uc = q / rc,
     pc = pres_state(S, eps, opts) per cell (pres() without positivity).  x4..x7 weight the two smoothness values with
     the upwind weight wu = (1 + r)/2, wd = (1 - r)/2, r = u_f / smax (continuous, mirror symmetric)."""
     c0, c1, c2, c3 = ix["c0"], ix["c1"], ix["c2"], ix["c3"]
@@ -769,6 +810,8 @@ def features(rc, uc, pc, lam, ix):
         ref = 0.5 * (v1 + v2)
         pL, pR = _phi(DL, DC, ref), _phi(DR, DC, ref)
         sm += [wu * pL + wd * pR, wu * pR + wd * pL]
+    if n_feat == 9:
+        sm.append(resolution(rc, ix))
     return jnp.stack(out + sm, axis=-1)
 
 
@@ -778,7 +821,7 @@ S2_CAP = BJ.S2_CAP_FACTOR        # ldo1d kS2CapFactor = 1.45: s2 <= 1.45 (1 - x0
 
 def _exact_map(opts):
     """True if the dose uses the round-2 mapping on the exact joint set (SPEC section 12)."""
-    return (opts.dose == "net" and opts.map2) or opts.s2_frontier is not None
+    return (opts.dose == "net" and (opts.map2 or opts.map3)) or opts.s2_frontier is not None
 
 
 def _s2_range(x0, opts):
@@ -813,8 +856,11 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
     s2_lo, s2_hi = _s2_range(x0, opts)
 
     feats = None
+    if opts.dose == "net" and params is not None:
+        check_net(params)
     if opts.dose == "net" or want == "diag":
-        feats = features(rc, uc, pres_state(S, eps, opts), lam, ix)     # pc (SPEC sections 1 and 11)
+        n_feat = int(params[0][0].shape[0]) if (opts.dose == "net" and params is not None) else 8
+        feats = features(rc, uc, pres_state(S, eps, opts), lam, ix, n_feat)     # pc (SPEC sections 1 and 11)
         if opts.feat_grad == "frozen":
             feats = lax.stop_gradient(feats)
 
@@ -823,9 +869,8 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
     if opts.dose == "net":
         if params is None:
             raise ValueError("dose 'net' needs the network parameters (params = as_params(layers))")
-        check_net(params)
         z = mlp(feats, params)
-        if opts.map2:   # SPEC section 12: the level clamped below, s2 piecewise linear with the corner at z1 = 0
+        if opts.map2 or opts.map3:   # SPEC section 12: the level clamped below, s2 piecewise linear, corner at z1 = 0
             a = z[:, 0]
             n = 1.0 - x0 * x0
             sc = 0.75 * n
@@ -856,7 +901,9 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
         lo, hi = BJ.band_capped(x0, s2)
         mu_top = jnp.minimum(mu_hi, hi)
         mu_mid = jnp.minimum(mu_top, jnp.maximum(lo, x0))
-        if opts.dose == "net":
+        if opts.dose == "net" and opts.map3:   # SPEC section 14: linear over the whole band, live at stagnation
+            mu = jnp.minimum(mu_top, lo + (0.5 * (a + 1.0)) * (mu_top - lo))
+        elif opts.dose == "net":
             mu = jnp.where(a <= 0.0, lo + (a + 1.0) * (mu_mid - lo), mu_mid + a * (mu_top - mu_mid))
         else:
             mu = jnp.minimum(mu_top, jnp.maximum(lo, lam * s_of_level(a, smax, lam, mu_hi)))
@@ -1354,6 +1401,8 @@ def step(state, dt, consts, grid, opts, params=None, steps=0, diag=False):
 def _dump(info, N):
     f = jnp.arange(N + 1, dtype=jnp.float64)
     cols = [f] + [info["feats"][:, k] for k in range(8)] + [info[k] for k in DUMP_FIELDS[9:]]
+    if info["feats"].shape[1] == 9:   # DUMP_FIELDS9
+        cols.append(info["feats"][:, 8])
     return jnp.stack(cols, axis=-1)
 
 
@@ -1483,7 +1532,8 @@ def _run_jit(S, consts, params, dv, grid, opts, want_diag, max_steps):
                dom_faces=_I0(), dom_excess=_F0(), max_mach=_F0(), guard_steps=_I0())
     if opts.positivity:
         st0.update(_pos_stats0())
-    dump0 = jnp.zeros((N + 1, len(DUMP_FIELDS))) if want_diag else jnp.zeros(())
+    nine = opts.dose == "net" and params is not None and params[0][0].shape[0] == 9
+    dump0 = jnp.zeros((N + 1, len(DUMP_FIELDS9 if nine else DUMP_FIELDS))) if want_diag else jnp.zeros(())
     want = "diag" if want_diag else "stats"
 
     def cond(c):

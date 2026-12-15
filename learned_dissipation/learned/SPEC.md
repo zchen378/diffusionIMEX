@@ -1,4 +1,4 @@
-# Learned dose, rounds 1-3: specification
+# Learned dose, rounds 1-4: specification
 
 This file is the contract between the C++ operator (`host1d/ldo1d.hpp`, `host1d/ldo_net.hpp`, `host1d/main_ldo1d.cpp`)
 and the differentiable JAX twin (`learned/twin.py`). Both must implement exactly what is written here; the golden test
@@ -7,7 +7,9 @@ and the differentiable JAX twin (`learned/twin.py`). Both must implement exactly
 Round 1 learns two channels per face: the dissipation level `a` and the dispersion coefficient `s2` (sigma_2).
 Round 2 adds pressure positivity with a floor relaxation (section 11) and the output mapping on the exact joint set
 (section 12). Round 3 changes the training (one training-only derivative of the twin, section 12) and adds an optional
-relaxation of the FCT bounds at smooth extrema (section 13). Everything learned runs on the first-order host with the host fix
+relaxation of the FCT bounds at smooth extrema (section 13). Round 4 gives the network a ninth input, the resolution
+feature `x8` (section 2), and a level mapping that acts over the whole band (section 14); its host includes the relaxed
+FCT bounds. Everything learned runs on the first-order host with the host fix
 (`ce=1 jacobi=1 warm=1 picard=3`) and its Mach guard (section 4), which is on by default with the host fix.
 
 ## 1. Face stencil and primitive values
@@ -26,7 +28,7 @@ Face quantities (identical to the existing operator):
 
     smax = max(|u_1|, |u_2|, SMALL),   lam = dt/dx,   nu = lam * smax
 
-## 2. Features `x[0..7]`
+## 2. Features `x[0..7]`, and `x[8]` (round 4)
 
     x0 = min(nu, 1)
     x1 = clamp(lam * (u_2 - u_1), -1, 1)                 compression (< 0) / expansion (> 0) per step
@@ -56,13 +58,54 @@ All features are dimensionless, invariant under rho -> c rho, p -> c p, independ
 stays asymptotic-preserving) and mirror symmetric (x -> -x, u -> -u maps the features of a face to those of the
 mirrored face; bit for bit in the C++, since `r -> -r` swaps `wu` and `wd` exactly).
 
+### Resolution feature `x8` (round 4)
+
+Evaluated only for a network with 9 inputs (section 3). `x2` and `x4..x7` compare neighbouring first differences; they
+do not say how many cells a profile spans, so a smooth wave over 8 cells and one over 200 look alike. `x8` measures the
+local wavelength of the density in octaves. With `v = rho_c` on the six cells `f-3 .. f+2` (through `Ext`; `v_0..v_3`
+the stencil cells of section 1, `v_m = v(f-3)`, `v_4 = v(f+2)`):
+
+    D_L = v_1 - v_0,   D_C = v_2 - v_1,   D_R = v_3 - v_2
+    T  = (D_R + D_L) - 2 D_C                            third difference at the face
+    S  = 0.5 (D_R - D_L)                                centred second difference
+    e_0 = (v_m + v_1) - 2 v_0,   e_1 = (v_0 + v_2) - 2 v_1,   e_2 = (v_1 + v_3) - 2 v_2,   e_3 = (v_2 + v_4) - 2 v_3
+    Q  = 0.5 ((e_3 + e_0) - (e_2 + e_1))                centred fourth difference
+    t  = 1e-6 * (0.5 (v_1 + v_2))
+    R4 = 0.25 sqrt((T^2 + Q^2) / (D_C^2 + S^2 + t^2))
+    x8 = R4 > 2^-10 ? min(1, 1 + log2(R4) / 10) : 0     (C++: kX8Octaves = 10, kX8Floor = 1 / 1024)
+
+- **Single Fourier mode.** For `v = c + A cos(k x + phase)` with `theta = k dx`, `(T, Q) = -4 sin^2(theta / 2) (D_C, S)`
+  and `(D_C, S)` are in quadrature, so `R4 = sin^2(theta / 2)` at every face, whatever the phase and the amplitude (as
+  long as `t` is negligible): with `m` cells per wavelength `x8 = 1 + log2(sin^2(pi / m)) / 10`,
+
+  | m | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 25 | 50 | 100 | >= 101 |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | x8 | 1 | 0.958 | 0.9 | 0.8 | 0.723 | 0.610 | 0.528 | 0.401 | 0.201 | 0.0015 | 0 |
+
+  The floor `R4 <= 2^-10` is reached at 100.5 cells per wavelength; from there on `x8 = 0` exactly, so every finer
+  grid gives the network the same input.
+- **Other profiles.** A flat or linear profile gives `T = Q = 0` and `x8 = 0` (`t` keeps the quotient finite on a flat
+  one). A jump between two cells gives (0, 1, 0.95, 0.9, 0.95, 1, 0) on the faces from three before it to three after it.
+  A `tanh` profile over 1, 2, 4, 8 cells gives about 0.81, 0.65-0.67, 0.44-0.49, 0.27-0.30 at its centre. Sawtooth
+  noise on a constant gives 1 for a relative amplitude well above 1e-6 (0.98 at 1e-6, 0.77 at 1e-7, as `t` takes over).
+- **Along runs** (S2MAX on the round-4 host, final state, faces with a density difference above 1e-4 of the range;
+  10 %, 50 % and 90 % quantiles): smooth N = 400: 0, 0, 0.21; smooth N = 100: 0.20, 0.32, 0.68; contact N = 400: 0.50,
+  0.72, 0.85; Sod N = 400: 0.03, 0.60, 0.89; rptwoshocks N = 400: 0.88, 0.96, 1.
+- **Invariances.** Dimensionless, invariant under `rho -> c rho`, independent of `u`, `p` and `eps`, and mirror
+  symmetric bit for bit: the mirror image swaps `D_L <-> -D_R`, `e_0 <-> e_3`, `e_1 <-> e_2` and changes the sign of
+  `D_C` and `T` only (every sum above is evaluated in an order that the swap leaves unchanged).
+- **No derivative.** The twin evaluates `x8` under `stop_gradient` (it is a classifier of the local scale, and the
+  derivative of the quotient is unbounded where both differences vanish).
+
 ## 3. Network
 
 Layers `(W_l, b_l)`, `l = 0..L-1`, `W_l` of shape `(n_in, n_out)`:
 
     h_0 = x,   h_{l+1}[k] = tanh(b_l[k] + sum_m h_l[m] W_l[m][k])  (l < L-1),   z = b_{L-1} + h_{L-1} W_{L-1}
 
-Default sizes 8-32-32-2 (1410 parameters). C++ accumulates `b[k]` first, then `m = 0, 1, ...` in order (as in
+Default sizes 8-32-32-2 (1410 parameters); round 4: 9-32-32-2 (1442 parameters, `netio.SIZES9`). The number of
+inputs of the network decides whether `x8` is evaluated (8: never; 9: at every face), in the C++ and in the twin; any
+other number of inputs is refused. C++ accumulates `b[k]` first, then `m = 0, 1, ...` in order (as in
 `mec_correction.hpp`). The twin may use `jnp.dot` (round-off level differences are expected and allowed).
 
 ## 4. Output mapping (always inside the admissible set)
@@ -184,7 +227,9 @@ anything but blank lines after the last layer.
 * `main_ldo1d` keys: `dose=net weights=<file>`; `s2=<value>` (constant s2 of the doses host, lw, lxf, const, ev, as in
   section 4; ignored with a warning for `dose=net`); `dump=<file>`: per-face records of the LAST step, `N+1` records
   of 15 doubles: `f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu` (raw native float64, no header; N = number of cells,
-  `2 N` for blast; `a` clamped to [-1, 1]); `mguard=0|1` (Mach guard, section 4.1). Refused configurations: section 4.1.
+  `2 N` for blast; `a` clamped to [-1, 1]); with a 9-input network 16 doubles, `x8` appended;
+  `mguard=0|1` (Mach guard, section 4.1). Refused configurations: section 4.1. A weights file whose network does not
+  have 8 or 9 inputs and 2 outputs is refused with exit status 1, like an unreadable or malformed file.
 * Keys of the golden test (they change no result): `startup=<n>` (startup steps, default 5); `trace=<file>`: the
   state before every step and after the last one, records of `3 + 4 N` doubles `steps t dt rho q E p` (the last
   record holds the final state and `dt = 0`); test `wave` (entropy wave on [0, 1], periodic, eps = 1:
@@ -216,7 +261,8 @@ anything but blank lines after the last layer.
   used as the first Picard iterate, exactly as `State::p`).
 * `run`: replicates `ldo1d::run` (acoustic CFL for the first `startup` steps, `dt = min(cfl dx / spd, T - t)`, the
   Mach guard of section 4.1, loop while `t < T - 1e-13`) and the `Stats` of section 6; refuses what section 4.1
-  refuses (`Opts` validation; `cfl` outside (0, 1]); checks the network shapes (8 inputs, 2 outputs, consistent layers).
+  refuses (`Opts` validation; `cfl` outside (0, 1]); checks the network shapes (8 or 9 inputs, 2 outputs, consistent
+  layers).
 * Training rollout: `lax.scan` over a fixed maximum number of steps (static; a rollout stops there even if t < T:
   check `reached(t, consts)`, size it with `steps_needed()`, bucket problems by step count, since masked steps cost as
   much as active ones), steps with `t >= T` masked (identity, with the safe dummy `dt = min(cfl dx / max(|u| + c),
@@ -913,4 +959,71 @@ ratios, so with `fct_grad = 'reg'` the pad `fct_grad_delta * mx` uses the relaxe
   - the relaxed FCT bounds, the band, the joint set, the domain, finite states, conservation on the periodic tests;
   - on smooth at cfl 0.4 a changed result (LW-FCT and S2MAX) and S2MAX's gain (L1 at most 0.95 of the plain run's);
   - `fctrelax=0` and `kappa = 1e-300` writing the plain run's output file;
+  - the refusals.
+
+## 14. Level over the whole band (round 4)
+
+Under the round-2 mapping (section 12) the level is piecewise linear with the host level `mu_mid = clamp(x0, mu_lo,
+mu_top)` at `a = 0`. Where the flow is at rest, `x0 = nu = 0`, so `mu_lo = mu_mid = 0` and every `a` in [-1, 0] gives
+`mu = 0`: the level has no effect up to its midpoint, and no derivative there either. That is where dissipation is
+missing: behind the shocks of a symmetric collision the gas is at rest, the frontier has no dissipation at all, and the
+grid-scale noise that the shocks leave stays where it is (`learned/ROUND3.md`, section 5; `learned/ROUND4.md`).
+
+### Mapping
+
+Key `map3=1`: C++ `Params::map3`, twin `Opts.map3`; default 0. It applies to `dose=net` and replaces `map2`. Everything
+of section 12 holds unchanged (the s2 range and mapping with the corner at `z1 = 0`, the hard clamp
+`a = clamp(z0, -1, 1)`, the band `[mu_lo, mu_top]` from `band_capped`, the startup steps) except the level:
+
+    mu = min(mu_top, mu_lo + (0.5 (a + 1)) (mu_top - mu_lo)),     s_eff = mu / lam
+
+(evaluated in this order; the `min` keeps round-off from exceeding `mu_top` at `a = 1`). So `a = -1` is the frontier,
+`a = +1` the top of the band, and the level is linear between them at every face, with slope `(mu_top - mu_lo) / 2`:
+at rest `mu = (a + 1) / 2`, where map2 gives 0 up to `a = 0` (measured in the C++ on a uniform state at rest, a = -1,
+-0.5, 0, 0.5, 1: map3 `mu` = 2.5e-29, 0.25, 0.5, 0.75, 1; map2 2.5e-29, 2.5e-15, 5e-15, 0.5, 1).
+
+- **The corner is unchanged.** `z = (-1, 0)` gives `(mu, s2) = (mu_lo, s2_c)` as under map2, so the 9-input network
+  `netio.init_lw9` with output biases `(-1, 0)` and zero output weights is S2MAX to round-off per step (final states
+  within 6e-14 on sod and smooth with converged pressure solves).
+- **The same admissible set.** The pairs `(mu, s2)` that map3 can reach are those of map2: for every `s2` of the
+  mapped range, `mu` in `[mu_lo, mu_top]`. So admissibility (section 12, "Why it stays admissible"), `viol_joint`, the
+  validated stability domain and the Mach guard carry over unchanged; only the parametrisation of the band differs.
+- **A level of the same `a` means more dissipation than under map2** wherever `mu_mid < (mu_lo + mu_top) / 2`, i.e. for
+  `a` in (-1, 1) at small `nu`. A network trained under one mapping must be run under it (`evaluate.py --level-map`).
+
+Refused (`check_config`, `Opts.validate`): `picard=2`; `closure=mk`; any dose other than `net`; `map2=1` and `map3=1`
+together.
+
+### Round-4 host
+
+`run_suite.FIX2 + fctrelax=0.25` (twin: `HOST_FIX2` with `fct_relax=0.25`): the round-2 host with the relaxed FCT
+bounds of section 13 (sigma 1/2). Round-4 networks are trained and evaluated on it, and so are their baselines.
+
+### Twin
+
+`Opts.map3`; the level formula with the same operations in the same order. `Opts.clamp_grad = 'pass'` (section 12)
+applies with `map2` or `map3`. The number of features follows the network (`twin.features(..., n_feat)`), and the dump
+of `step(..., diag=True)` has 16 fields with a 9-input network (`DUMP_FIELDS9`).
+
+### Tests
+
+- **Golden test (part 10).** The random 9-input network `net9` (`init_random(sizes=SIZES9, seed=1)`) and the 9-input
+  corner network with `map3=1` on the round-4 host, N = 200: sod, lax, toro3, smooth at cfl 0.4 and 0.95, contact, and
+  rptwoshocks at cfl 0.25 (the pressure floor and the floor relaxation under map3: 717 floored cells).
+  - Teacher forcing against the C++ as in part 2, and the dump with `x8`.
+  - `x8` on single Fourier modes (4 to 200 cells per wavelength) in the C++ and the twin against
+    `1 + log2(sin^2(pi k / N)) / 10`, and bit-for-bit mirror symmetry on a random periodic density.
+  - The corner network's final state against S2MAX on the same host (C++).
+  - Not in the part: the periodic rp of part 7 with `net9`. There the steep slopes of the pressure relation reach
+    1.6e17 (4e7 with `net1` under map2), too ill-conditioned for the GMRES of the C++ at `gtol = 1e-14`: the one-step
+    difference to the twin's direct solve is 5e-9 in `q` and 3e-8 in `E` and `p` (2e-16 in `rho`), above the
+    tolerance 1e-11. Every other check of that case passes (final state, bounds, floors, conservation).
+- **verify_prototype (check 11).** Two random 9-input networks with `map3=1` on the round-4 host:
+  - on the cases of check 10: the relaxed FCT bounds, the band, the joint set, the domain, finite states, conservation
+    on the periodic tests;
+  - the dumped `x8` of initial states against an independent numpy implementation of section 2; the dumped `(a, s2)`
+    against `netio.forward` on `x0..x8` and the mapping above;
+  - the level on uniform states with constant-output networks: the band's lower edge at `a = -1` (Psi = 0), its upper
+    end at `a = +1`, linear between (27 states; to 2e-16), and `mu = (a + 1) / 2` at rest;
+  - S2MAX reproduced by the corner network to 1e-12 (sod, smooth; converged solves);
   - the refusals.

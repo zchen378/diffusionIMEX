@@ -6,7 +6,8 @@
 //       jacobi=0|1  warm=0|1  p2cap=0|1  picard=<n>  cfl=<C>  T=<t_end>  gtol=  grestart=  gmaxit=  out=<file>
 // keys of the learned dose (method ldo; learned/SPEC.md):
 //       weights=<file>  dose=net (required): network weights in the text format of learned/netio.py
-//                       (8 inputs, 2 outputs); the network gives the level a and the dispersion coefficient s2
+//                       (8 inputs, or 9 with the resolution feature x8; 2 outputs); the network gives the level a and
+//                       the dispersion coefficient s2
 //       s2=<value>      constant dispersion coefficient of the doses host|lw|lxf|const|ev, clamped per face into
 //                       [s2_lo, s2_hi] ([-3, 0.75 (1 - min(nu,1)^2)], or [-2, 0] with picard=2 and p2cap=1);
 //                       default 0 (no dispersion term, the results of the operator without the channel bit for bit);
@@ -15,11 +16,15 @@
 //                       a = clamp(z0, -1, 1), s2 piecewise linear in z1 with the corner 0.75 (1 - x0^2) at z1 = 0 and the
 //                       range [-3, 1.45 (1 - x0^2)], mu on the exact band [mu_min(x0, s2), mu_max(x0, s2)]; default 0;
 //                       refused with a dose other than net, with picard=2 and with closure=mk
+//       map3=0|1        round-4 output mapping of dose=net (learned/SPEC.md, section 14): map2 with the level linear over
+//                       the whole exact band, mu = mu_lo + (a + 1)/2 (mu_top - mu_lo), so that the level acts from the
+//                       frontier on also at stagnation; default 0; refused as map2 is, and together with map2
 //       s2f=<c>         constant control on the exact set for the doses host|lw|lxf|const: s2 = c (1 - x0^2) clamped to
 //                       [-3, 1.45 (1 - x0^2)], mu raised to mu_min(x0, s2) where the dose lies below it (dose=lw s2f=0.75 is
 //                       S2MAX to round-off per step); refused with dose=net|ev, with s2=, with picard=2 and with closure=mk
 //       dump=<file>     per-face records of the last step: N+1 records of 15 doubles (raw native float64, no header),
-//                       f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu  (a = s2 = 0 if the last step is a startup step)
+//                       f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu  (a = s2 = 0 if the last step is a startup step);
+//                       with a 9-input network 16 doubles, x8 appended
 // keys of the golden test (method ldo; learned/golden_test.py), none of them changes a result:
 //       startup=<n>     number of startup steps (acoustic CFL and host dose; default 5, as upstream)
 //       trace=<file>    the state before every step and after the last one (raw native float64, no header):
@@ -119,7 +124,7 @@ int main(int argc, char** argv)
     static const std::set<std::string> known = {
         "M", "T", "a", "amp", "bc", "ce", "cev", "cfl", "closure", "dose", "dump", "evmax", "fct", "gmaxit",
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
-        "map2", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
+        "map2", "map3", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
         "x0", "fctrelax", "fctratio"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
@@ -303,9 +308,9 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "%s\n", e.what());
                 return 1;
             }
-            if (net.n_in != ldo1d::kFeatures || net.n_out != 2) {
-                std::fprintf(stderr, "%s: the network must have %d inputs and 2 outputs (has %d and %d)\n",
-                             kv["weights"].c_str(), ldo1d::kFeatures, net.n_in, net.n_out);
+            if ((net.n_in != ldo1d::kFeatures && net.n_in != ldo1d::kFeaturesMax) || net.n_out != 2) {
+                std::fprintf(stderr, "%s: the network must have %d or %d inputs and 2 outputs (has %d and %d)\n",
+                             kv["weights"].c_str(), ldo1d::kFeatures, ldo1d::kFeaturesMax, net.n_in, net.n_out);
                 return 1;
             }
             P.net = &net;
@@ -324,6 +329,7 @@ int main(int argc, char** argv)
         if (kv.count("mguard")) P.mach_guard = get("mguard", "0") != "0" ? 1 : 0;
         // round-2 output mapping (learned/SPEC.md, section 12)
         P.map2 = get("map2", "0") != "0";
+        P.map3 = get("map3", "0") != "0";   // round 4 (section 14)
         if (kv.count("s2f")) {   // NaN is Params' "off" value, so check_config cannot refuse s2f=nan: refused here
             if (!num("s2f", 0.0, P.s2_frontier)) return 2;
             if (std::isnan(P.s2_frontier)) { std::fprintf(stderr, "ldo1d: s2f must be finite\n"); return 2; }

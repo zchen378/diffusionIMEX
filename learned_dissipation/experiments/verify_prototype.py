@@ -84,6 +84,21 @@
    1e-6 from the plain run's) and gains there (S2MAX, cfl 0.4: L1 at most 0.95 of the plain bounds' run); fctrelax=0 writes the same output file as no key; with kappa = 1e-300 (cells selected, no
    bound moved) the output file is the plain run's bit for bit (sod, lax, smooth, blast; each dose); the refused
    configurations exit with status 2.
+11. Round 4 (learned/SPEC.md, sections 2 and 14; C++ only): 9-input networks (resolution feature x8) and the level
+   mapping map3=1 on the round-4 host (run_suite.FIX2 + fctrelax=0.25):
+   a. two random 9-input networks (netio.init_random, sizes 9-32-32-2, seeds 1 and 2) with map3=1 on the cases of
+      check 10: relaxed FCT bounds < 1e-12, band and joint set < 1e-14, no face outside the validated domain, finite
+      states, conservation on the periodic tests;
+   b. the dump: x8 of an initial state against an independent numpy implementation of SPEC section 2 (16 fields per
+      face with a 9-input network); (a, s2) of the last step of full runs = netio.forward on the dumped x0..x8 and the
+      mapping of section 14;
+   c. the level of map3 on uniform states (constant-output networks, one step, fct=0): mu(a = -1) is the lower edge of
+      the exact band (Psi = 0, and Psi(mu - 1e-9) > 0), mu(a = +1) its upper end (mu = 1 with Psi(1) <= 0, or Psi = 0
+      and Psi(mu + 1e-9) > 0), and mu is linear in a between them (a = -0.5, 0, 0.5); at rest (nu = 0) mu = (a + 1) / 2,
+      where map2 gives mu = 0 up to a = 0;
+   d. S2MAX reproduced by the 9-input corner network under map3 (sod, smooth; converged solves, 1e-12);
+   e. the refused configurations exit with status 2: map3 with picard=2, with map2=1, with closure=mk, with dose=lw
+      and dose=host; a network with 10 inputs is refused like any unusable weights file (status 1).
 """
 import json
 import os
@@ -441,10 +456,10 @@ def check_map2(check, nets):
         (lw2 + ["s2f=0.85x"], "s2f=0.85x", "bad value s2f=0.85x"),
         (lw2 + ["s2f="], "s2f=", "bad value s2f="),
         (["dose=net", w, "map2=1", "closure=mk", "picard=3"], "closure=mk", "need the DK closure"),
-        (["dose=lw", "map2=1", "closure=mk", "picard=3"], "map2=1", "map2 and s2f need the DK closure"),
-        (["dose=lw", "s2f=1", "closure=mk", "picard=3"], "s2f=1", "map2 and s2f need the DK closure"),
-        (lw2 + ["map2=1"], "map2=1", "map2 is the output mapping of the network dose"),
-        (["dose=host", "map2=1"] + S.FIX2, "map2=1", "map2 is the output mapping of the network dose"))
+        (["dose=lw", "map2=1", "closure=mk", "picard=3"], "map2=1", "map2, map3 and s2f need the DK closure"),
+        (["dose=lw", "s2f=1", "closure=mk", "picard=3"], "s2f=1", "map2, map3 and s2f need the DK closure"),
+        (lw2 + ["map2=1"], "map2=1", "map2 and map3 are output mappings of the network dose"),
+        (["dose=host", "map2=1"] + S.FIX2, "map2=1", "map2 and map3 are output mappings of the network dose"))
     res, good = [], True
     for keys, drop, msg in refused9:
         args = [S.BIN, "sod", "50", "ldo"]
@@ -547,6 +562,208 @@ def check_relax(check, nets):
         res.append(f"[{drop}]:{r.returncode}{note}")
     check("FCT relaxation: refused configurations exit with status 2 (their rule's message; without the key they run)",
           good, " ".join(res))
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# round 4: the resolution feature x8 and the level mapping map3 (learned/SPEC.md, sections 2 and 14)
+# ------------------------------------------------------------------------------------------------------------------
+X8_OCTAVES = 10.0   # ldo1d::kX8Octaves: x8 = 0 from 100 cells per wavelength up (R4 <= 2^-10)
+
+
+def spec_x8(rho, periodic):
+    """The resolution feature x8 of SPEC section 2 at every face (numpy), from the stored density: the cells f-3..f+2
+    of rho_c = max(rho, RHO_MIN) through the boundary condition."""
+    N = len(rho)
+    rc = np.maximum(rho, RHO_MIN)
+    f = np.arange(N + 1)
+
+    def at(k):   # cell f + k
+        i = f + k
+        return rc[i % N] if periodic else rc[np.clip(i, 0, N - 1)]
+    vm, v0, v1, v2, v3, v4 = (at(k) for k in (-3, -2, -1, 0, 1, 2))
+    DL, DC, DR = v1 - v0, v2 - v1, v3 - v2
+    T = (DR + DL) - 2.0 * DC                      # third difference at the face
+    Sd = 0.5 * (DR - DL)                          # centred second difference
+    e0, e1, e2, e3 = (vm + v1) - 2.0 * v0, (v0 + v2) - 2.0 * v1, (v1 + v3) - 2.0 * v2, (v2 + v4) - 2.0 * v3
+    Q = 0.5 * ((e3 + e0) - (e2 + e1))             # centred fourth difference
+    t = 1e-6 * (0.5 * (v1 + v2))
+    R4 = 0.25 * np.sqrt((T * T + Q * Q) / (DC * DC + Sd * Sd + t * t))
+    return np.where(R4 > 2.0 ** -X8_OCTAVES, np.minimum(1.0, 1.0 + np.log2(np.maximum(R4, 1e-300)) / X8_OCTAVES), 0.0)
+
+
+def spec_mapping3(x, layers):
+    """(a, s2) of SPEC section 14 (map3; the s2 of section 12) from the features x (numpy forward pass)."""
+    z = netio.forward(x, layers)
+    n = 1.0 - x[:, 0] * x[:, 0]
+    sc = 0.75 * n
+    s2 = np.where(z[:, 1] >= 0.0, sc + n * z[:, 1], sc + (sc + 3.0) * z[:, 1])
+    return np.clip(z[:, 0], -1.0, 1.0), np.minimum(S2_CAP * n, np.maximum(-3.0, s2))
+
+
+def const_net9(z0, z1):
+    """A 9-input network with the outputs (z0, z1) at every face (zero output weights)."""
+    layers = netio.init_lw9(out_bias=(float(z0), float(z1)))
+    layers[-1] = (np.zeros_like(layers[-1][0]), layers[-1][1])
+    return layers
+
+
+def uniform_point(dose, nu, M, u0=None, N=32):
+    """(x0, a, s2, mu) of a dose on the round-2 host at a uniform state: the dump of one step of length nu dx (test
+    wave with amp=0 and fct=0, so alpha = 1 and mu_eff is the mapped level; every face alike). u0=0: the state at
+    rest."""
+    fn = os.path.join(S.RUNS, "v11_pt.dump")
+    keys = [f"M={M!r}"] + ([] if u0 is None else [f"u0={u0!r}"])
+    subprocess.run([S.BIN, "wave", str(N), "ldo", *dose, *S.FIX2, "fct=0", "startup=0", "mguard=0", "cfl=1",
+                    f"T={nu * (1.0 / N)!r}", *keys, "amp=0", f"dump={fn}",
+                    f"out={os.path.join(S.RUNS, 'v11_pt.bin')}"], check=True, capture_output=True)
+    D = np.fromfile(fn).reshape(N + 1, -1)
+    assert all(np.ptp(D[:, j]) == 0.0 for j in (1, 9, 10, 11, 12)) and D[0, 11] == 1.0, "uniform faces, alpha = 1"
+    return D[0, 1], D[0, 9], D[0, 10], D[0, 12]
+
+
+def check_round4(check):
+    """Check 11 (learned/SPEC.md, sections 2 and 14) on the round-4 host S.FIX2 + fctrelax=0.25."""
+    host4 = S.FIX2 + RELAX
+    nets9 = []
+    for seed in (1, 2):
+        fn = os.path.join(S.BUILD, f"net_random9_{seed}.txt")
+        netio.save(fn, netio.init_random(sizes=netio.SIZES9, seed=seed))
+        nets9.append(fn)
+    # 11a. joint set, band, relaxed FCT bounds, validated domain, conservation
+    cases = list(CASES9) + [("smooth", 200, []), ("colliding", 1000, []), ("blast", 200, [])]
+    periodic = {"smooth", "colliding", "blast"}
+    for fn in nets9:
+        rows, fails = [], []
+        for test, N, extra in cases:
+            name = " ".join([test, str(N)] + extra)
+            d = run_relax(test, N, ["dose=net", f"weights={fn}", "map3=1"] + host4 + extra, "v11")
+            h = d["h"]
+            good = (h[16] < 1e-12 and max(h[12], h[13]) < 1e-14 and h[19] < 1e-14 and d["outside"] == 0
+                    and bool(np.all(np.isfinite(d["state"]))) and d["relax"] is not None)
+            if test in periodic:   # mass, momentum, energy at t = 0 and t = T (header slots 5-10)
+                rel = np.abs(h[8:11] - h[5:8]) / np.maximum(np.abs(h[5:8]), 1.0)
+                good &= bool(rel.max() < 1e-12)
+            if not good:
+                fails.append(name)
+            rows.append((h[16], h[19], max(h[12], h[13]), h[14]))
+        info = (f"{len(rows)} cases: max FCT violation {max(r[0] for r in rows):.1e}, viol_joint "
+                f"{max(r[1] for r in rows):.1e}, band {max(r[2] for r in rows):.1e}, mean level a "
+                f"{min(r[3] for r in rows):+.2f} .. {max(r[3] for r in rows):+.2f}"
+                + (f"; FAILED: {fails}" if fails else ""))
+        check(f"round 4 (map3=1, 9 inputs, FIX2 fctrelax=0.25): bounds, joint set, domain, conservation: "
+              f"{os.path.basename(fn)}", not fails, info)
+    # 11b. the dump: x8 of an initial state (one step of length T1); 16 fields per face with a 9-input network
+    T1 = 1e-7
+    for test, N, per in (("colliding", 400, True), ("blast", 100, True), ("toromod", 200, False),
+                         ("rpcontact", 100, False), ("smooth", 100, True)):
+        d0 = S.run(test, N, "ldo", ["dose=host", "T=0"], "v11_f0")   # the initial state, no step
+        fn = os.path.join(S.RUNS, "v11_f1.dump")
+        S.run(test, N, "ldo", ["dose=net", f"weights={nets9[0]}", "map3=1"] + host4 + [f"T={T1}", f"dump={fn}"],
+              "v11_f1")
+        n = len(d0["rho"])                                           # (2 N cells for blast)
+        raw = np.fromfile(fn)
+        good = raw.size == (n + 1) * (NREC + 1)
+        x8 = spec_x8(d0["rho"], per)
+        err = float(np.max(np.abs(raw.reshape(n + 1, NREC + 1)[:, NREC] - x8))) if good else np.inf
+        check(f"dump x8 = numpy SPEC section 2: {test} N={N}", good and err < 1e-12,
+              f"max|dx8| = {err:.1e}; x8 in [{x8.min():.3f}, {x8.max():.3f}], {int(np.sum(x8 > 0))} of {n + 1} faces > 0")
+    # 11b. the dump: (a, s2) of the last step of full runs = netio.forward on x0..x8 and the mapping of section 14
+    for fn in nets9:
+        layers = netio.load(fn)
+        for test, N in (("smooth", 200), ("colliding", 1000), ("sod", 400)):
+            dfn = os.path.join(S.RUNS, "v11_net.dump")
+            d = S.run(test, N, "ldo", ["dose=net", f"weights={fn}", "map3=1"] + host4 + [f"dump={dfn}"], "v11_net")
+            D = np.fromfile(dfn).reshape(-1, NREC + 1)
+            a, s2 = spec_mapping3(np.concatenate([D[:, 1:9], D[:, NREC:NREC + 1]], axis=1), layers)
+            ea, es = float(np.max(np.abs(D[:, 9] - a))), float(np.max(np.abs(D[:, 10] - s2)))
+            al = D[:, 11]
+            check(f"dump (a, s2) = netio.forward + map3: {test} {os.path.basename(fn)}",
+                  ea < 1e-13 and es < 1e-13 and al.min() >= 0.0 and al.max() <= 1.0
+                  and np.array_equal(D[:, 13], al * D[:, 10]),
+                  f"max|da|={ea:.1e} max|ds2|={es:.1e} a in [{D[:, 9].min():+.2f}, {D[:, 9].max():+.2f}] s2 in "
+                  f"[{D[:, 10].min():+.2f}, {D[:, 10].max():+.2f}] viol_joint={d['viol_joint']:.1e}")
+    # 11c. the level of map3 on uniform states: the band's lower edge at a = -1, its upper end at a = +1, linear between
+    cfn = os.path.join(S.BUILD, "net_const9.txt")
+
+    def level(z0, z1, nu, M, u0=None, m="map3=1"):
+        netio.save(cfn, const_net9(z0, z1))
+        return uniform_point(["dose=net", f"weights={cfn}", m], nu, M, u0)
+    D3 = DOMAINS[(3, 1, 1)]
+    lo_at, lo_below, top_ok, lin, s2_err, npts = 0.0, np.inf, True, 0.0, 0.0, 0
+    for z1 in (0.0, 0.5, -0.4):
+        for M in (0.1, 1.0, 5.0):
+            for frac in (1.0, 0.6, 0.3):
+                nu = min(frac * nu_limit(D3, M), 0.9999)
+                pts = {z0: level(z0, z1, nu, M) for z0 in (-1.0, -0.5, 0.0, 0.5, 1.0)}
+                x0, _, s2, mu_lo = pts[-1.0]
+                mu_hi = pts[1.0][3]
+                n = 1.0 - x0 * x0
+                want = min(S2_CAP * n, max(-3.0, 0.75 * n + (n if z1 >= 0 else 0.75 * n + 3.0) * z1))
+                s2_err = max(s2_err, abs(s2 - want))
+                lo_at = max(lo_at, abs(psi_grid(mu_lo, x0, s2)))
+                lo_below = min(lo_below, psi_grid(mu_lo - 1e-9, x0, s2))
+                top_ok &= bool((mu_hi == 1.0 and psi_grid(1.0, x0, s2) <= 1e-10)
+                               or (abs(psi_grid(mu_hi, x0, s2)) <= 1e-10 and psi_grid(mu_hi + 1e-9, x0, s2) > 0.0))
+                for z0 in (-0.5, 0.0, 0.5):
+                    lin = max(lin, abs(pts[z0][3] - (mu_lo + 0.5 * (z0 + 1.0) * (mu_hi - mu_lo))))
+                    assert pts[z0][1] == z0 and pts[z0][2] == s2
+                npts += 1
+    check("map3 level on uniform states: band edges at a = -1, +1, linear between",
+          s2_err < 1e-15 and lo_at <= 1e-10 and lo_below > 0.0 and top_ok and lin < 1e-14,
+          f"{npts} states (z1 = 0, 0.5, -0.4; M = 0.1, 1, 5; nu = 1, 0.6, 0.3 x nu_limit(M)): max |Psi(mu(-1))| = "
+          f"{lo_at:.1e}, min Psi(mu(-1) - 1e-9) = {lo_below:+.1e}, upper end {'ok' if top_ok else 'WRONG'}, max "
+          f"deviation from the line at a = -0.5, 0, 0.5: {lin:.1e}, max |s2 - section 12| = {s2_err:.1e}")
+    rest3 = [level(z0, 0.0, 0.5, 1.0, u0=0.0)[3] for z0 in (-1.0, -0.5, 0.0, 0.5, 1.0)]
+    rest2 = [level(z0, 0.0, 0.5, 1.0, u0=0.0, m="map2=1")[3] for z0 in (-1.0, -0.5, 0.0, 0.5, 1.0)]
+    check("map3 level at rest (nu = 0): mu = (a + 1) / 2; map2: mu = 0 up to a = 0",
+          max(abs(m - 0.5 * (z0 + 1.0)) for m, z0 in zip(rest3, (-1.0, -0.5, 0.0, 0.5, 1.0))) < 1e-12
+          and max(rest2[:3]) < 1e-12 and abs(rest2[3] - 0.5) < 1e-12 and abs(rest2[4] - 1.0) < 1e-12,
+          "a = -1, -0.5, 0, 0.5, 1: map3 mu = " + " ".join(f"{m:.3g}" for m in rest3) + "; map2 mu = "
+          + " ".join(f"{m:.3g}" for m in rest2))
+    # 11d. S2MAX reproduced by the 9-input corner network under map3 (converged solves, as check 9b)
+    corner9 = os.path.join(S.BUILD, "net_corner9_map3.txt")
+    netio.save(corner9, const_net9(-1.0, 0.0))
+    res, good = [], True
+    for test, N, extra in (("sod", 400, []), ("smooth", 100, ["cfl=0.4"]), ("smooth", 100, ["cfl=0.95"])):
+        keys = host4 + extra + CONVERGED + [f"grestart={N + 8}"]
+        ref = run_pos(test, N, ["dose=lw", "s2=0.75"] + keys, "v11_s2max")
+        d = run_pos(test, N, ["dose=net", f"weights={corner9}", "map3=1"] + keys, "v11_corner")
+        A, B = d["state"].reshape(3, -1), ref["state"].reshape(3, -1)
+        r = float(np.max([np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300) for a, b in zip(A, B)]))
+        good &= r <= 1e-12 and d["steps"] == ref["steps"]
+        res.append(f"{' '.join([test] + extra)} {r:.1e}" + ("" if d["steps"] == ref["steps"] else " (steps differ)"))
+    check("S2MAX reproduced by the 9-input corner network under map3 (FIX2 fctrelax=0.25, converged solves)", good,
+          "max over rho, u, p of max |state - S2MAX| / max |S2MAX|: " + "; ".join(res) + " (tolerance 1e-12, same steps)")
+    # 11e. refused configurations
+    w = f"weights={nets9[0]}"
+    net10 = os.path.join(S.BUILD, "net_random10.txt")
+    netio.save(net10, netio.init_random(sizes=(10, 32, 32, 2), seed=1))
+    refused = (   # keys, the key whose removal makes the configuration valid, expected message (stderr), exit status
+        (["dose=net", w, "map3=1", "ce=0", "picard=2"], "map3=1", "map3 needs picard = 3", 2),
+        (["dose=net", w, "map2=1", "map3=1"] + S.FIX2, "map2=1", "map2 and map3 exclude each other", 2),
+        (["dose=net", w, "map3=1", "closure=mk", "picard=3"], "closure=mk", "need the DK closure", 2),
+        (["dose=lw", "map3=1", "closure=mk", "picard=3"], "map3=1", "map2, map3 and s2f need the DK closure", 2),
+        (["dose=lw", "map3=1"] + S.FIX2, "map3=1", "map2 and map3 are output mappings of the network dose", 2),
+        (["dose=host", "map3=1"] + S.FIX2, "map3=1", "map2 and map3 are output mappings of the network dose", 2),
+        # a weights file the binary cannot use: status 1, as an unreadable or malformed file (replaced, not dropped)
+        (["dose=net", f"weights={net10}", "map3=1"] + S.FIX2, f"weights={net10}",
+         "the network must have 8 or 9 inputs", 1))
+    res, good = [], True
+    for keys, drop, msg, status in refused:
+        args = [S.BIN, "sod", "50", "ldo"]
+        out = f"out={os.path.join(S.RUNS, 'v11_ref.bin')}"
+        r = subprocess.run(args + keys + [out], capture_output=True, text=True)
+        kept = ([k if k != drop else w for k in keys] if drop.startswith("weights=")
+                else [k for k in keys if k != drop])
+        r0 = subprocess.run(args + kept + [out], capture_output=True, text=True)
+        ok_ = r.returncode == status and msg in r.stderr and r0.returncode == 0
+        good &= ok_
+        shown = " ".join([("10 inputs" if k == f"weights={net10}" else k) for k in keys
+                          if k != w and k not in S.FIX2] + (["FIX2"] if all(k in keys for k in S.FIX2) else []))
+        note = '' if ok_ else ' (' + r.stderr.strip() + f'; valid variant: {r0.returncode})'
+        res.append(f"[{shown}]:{r.returncode}{note}")
+    check("round 4: refused configurations exit with status 2, a 10-input network with 1 (the valid variant runs)", good,
+          " ".join(res))
 
 
 def main():
@@ -873,6 +1090,8 @@ def main():
     check_map2(check, nets)
     # 10. FCT bounds relaxed at smooth extrema, round 3 (learned/SPEC.md, section 13)
     check_relax(check, nets)
+    # 11. round 4: the resolution feature x8 and the level mapping map3 (learned/SPEC.md, sections 2 and 14)
+    check_round4(check)
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 

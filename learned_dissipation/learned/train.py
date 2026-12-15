@@ -28,6 +28,19 @@ run's configuration, which a resume must have, and a fingerprint of the training
 versions, whose change is reported, not refused; a resume.pkl written before these records is resumed unchecked, with
 a warning). A fresh run refuses a --out that holds a run (its config.json), unless --overwrite replaces it.
 
+--round 4 (learned/ROUND4.md): round 3 with five changes.
+  * A ninth input, the resolution feature x8 (SPEC section 2): the 9-32-32-2 network (--features 8: without it).
+  * The level acts over the whole exact band (map3, SPEC section 14; --level-map 2: round 3's mapping), so that the
+    network can add dissipation at stagnation, where the round-3 level did nothing up to its midpoint.
+  * The FCT bounds relaxed at smooth extrema are part of the host (--fct-relax 0.25 by default; SPEC section 13).
+  * A fifth bucket, long200: collisions run for 360 steps (the others: 60 to 120), with half the batch, pool and
+    validation set (LONG_MIX: stagnation problems, near-stagnation problems, general collisions, and a few general
+    states and tubes). The gain from dissipation behind the shocks of a stagnation problem grows with the plateau
+    between them, and so does the damage it does behind those of an asymmetric collision: over the 60-120 steps of
+    the Riemann buckets the loss shows little of either. The selection set has two stagnation problems (--sel-set
+    disjoint4).
+  * Clipping from the first iterations (--clip-early; --no-clip-early: as in round 3).
+
 --round 2 reproduces round 2 (learned/ROUND2.md); --round 1 reproduces round 1 (learned/ROUND1.md), as described below.
 
 Every problem runs the host fix (ce=1 picard=3, Mach guard on) with the network dose for a fixed number of steps S
@@ -114,6 +127,21 @@ BASELINES = {"lw": OPTS_LW, "s2max": OPTS_S2MAX}
 # round 2: the round-2 host (SPEC section 11) and the round-2 mapping (SPEC section 12)
 BUCKETS2 = (Bucket("per100", "periodic", 100, 80, 40), Bucket("per200", "periodic", 200, 120, 40),
             Bucket("rp100", "riemann", 100, 60, 30), Bucket("rp200", "riemann", 200, 120, 40))
+# round 4: a fifth bucket of collisions over 360 steps, 9 windows of 40 (LONG_MIX below). Behind the shocks of a
+# stagnation problem the flow is at rest, the frontier has no dissipation there (nu = 0), and the grid-scale noise the
+# shocks leave stays where it is; the plateau, and with it the gain from damping that noise, grows with time. Behind
+# the shocks of an asymmetric collision the plateau moves (nu > 0 damps the noise) and carries a contact, which more
+# dissipation smears: a run with stagnation problems only in this bucket (r4_stagonly) learned to dissipate behind
+# every collision, and its selection problems collide and collide_strong got 8-11 % worse
+BUCKETS4 = BUCKETS2 + (Bucket("long200", "riemann", 200, 360, 40),)
+LONG_SHARE = 2   # the long bucket's batch, pool and validation set: this fraction of the other buckets'
+
+
+def bucket_size(b, n, n_dev=1):
+    """Batch (with n_dev: a multiple of the devices), pool or validation size n of bucket b."""
+    if not b.name.startswith("long"):
+        return n
+    return max(n_dev, (n // LONG_SHARE) // n_dev * n_dev)
 OPTS_NET2 = T.Opts(dose="net", map2=True, **T.HOST_FIX2)
 OPTS_NET3 = T.Opts(dose="net", map2=True, clamp_grad="pass", **T.HOST_FIX2)   # round 3: the level channel stays live
 OPTS_LW2 = T.Opts(dose="lw", **T.HOST_FIX2)
@@ -263,6 +291,11 @@ RIEMANN_MIX2 = (("tube", "general", "collide", "expand", "contact"), (0.3, 0.2, 
 # dissipation behind the shocks; on stagnation problems it does (learned/ROUND3.md)
 RIEMANN_MIX3 = (("tube", "general", "collide", "expand", "contact", "stagnation"),
                 (0.27, 0.18, 0.18, 0.135, 0.135, 0.1))
+# round 4, the long bucket (BUCKETS4): collisions of every asymmetry. nearstag lies between stagnation and collide:
+# opposite streams whose speeds, densities and pressures differ by up to a factor 2, so that the plateau behind the
+# shocks moves at 0 to ~0.4 of the faster stream (with two strong shocks u* = (sqrt(rL) uL + sqrt(rR) uR) / (sqrt(rL) +
+# sqrt(rR))); general states and tubes keep the long horizon from being a collision-only objective
+LONG_MIX = (("stagnation", "nearstag", "collide", "general", "tube"), (0.3, 0.3, 0.2, 0.1, 0.1))
 
 
 def gen_riemann2(rng, N, S, mix=RIEMANN_MIX2):
@@ -281,11 +314,17 @@ def gen_riemann2(rng, N, S, mix=RIEMANN_MIX2):
     if fam == "stagnation":
         pR = pL
         rR = rL if rng.uniform() < 0.5 else rL * 10 ** rng.uniform(-0.1, 0.1)
+    if fam == "nearstag":   # (round 4, LONG_MIX; the families above draw as before)
+        pR = pL * 10 ** rng.uniform(-0.3, 0.3)
+        rR = rL * 10 ** rng.uniform(-0.3, 0.3)
     am = 0.5 * (np.sqrt(G * pL / rL) + np.sqrt(G * pR / rR))
     uL = uR = 0.0
     if fam == "stagnation":
         uL = am * 10 ** rng.uniform(-0.5, 1.0)
         uR = -uL
+    elif fam == "nearstag":
+        uL = am * 10 ** rng.uniform(-0.5, 1.0)
+        uR = -uL * 10 ** rng.uniform(-0.3, 0.3)
     elif fam == "general":
         uL, uR = am * rng.uniform(-2.0, 2.0, size=2)
     elif fam == "collide":
@@ -339,11 +378,18 @@ def gen_riemann3(rng, N, S):
     return gen_riemann2(rng, N, S, RIEMANN_MIX3)
 
 
-GENERATORS = {1: (gen_periodic, gen_riemann), 2: (gen_periodic2, gen_riemann2), 3: (gen_periodic3, gen_riemann3)}
+def gen_long(rng, N, S):
+    """The long bucket of round 4 (BUCKETS4): LONG_MIX."""
+    return gen_riemann2(rng, N, S, LONG_MIX)
+
+
+GENERATORS = {1: (gen_periodic, gen_riemann), 2: (gen_periodic2, gen_riemann2), 3: (gen_periodic3, gen_riemann3),
+              4: (gen_periodic3, gen_riemann3)}   # round 4: round 3's data in the four buckets it shares with it
 
 
 def make_pool(bucket, n, seed, rnd=1, periodic=None, riemann=None):
-    """periodic, riemann: the round (2 or 3) of the periodic / Riemann generator when it differs from rnd (ablations)."""
+    """periodic, riemann: the round (2 or 3) of the periodic / Riemann generator when it differs from rnd
+    (ablations). A long bucket (name long...) draws from gen_long."""
     rng = np.random.default_rng(seed)
     rows, probs, cfls = [], [], []
     gp, gr = GENERATORS[rnd]
@@ -351,6 +397,8 @@ def make_pool(bucket, n, seed, rnd=1, periodic=None, riemann=None):
         gp = GENERATORS[periodic][0]
     if riemann is not None:
         gr = GENERATORS[riemann][1]
+    if bucket.name.startswith("long"):
+        gr = gen_long
     while len(rows) < n:
         out = gp(rng, bucket.N) if bucket.kind == "periodic" else gr(rng, bucket.N, bucket.S)
         if out is None:
@@ -520,7 +568,15 @@ SELECTION_DISJOINT = (
     ("contact_lowmach", "rp", dict(rL=0.5, uL=0.5, pL=1e4, rR=2, uR=0.5, pR=1e4, x0=0.3, T=0.8)),
     ("wave_k3", "wave", dict(var="rho", k=3, amp=0.4, u0=-0.7, T=1.0, cfl=0.9)),
     ("wave_M0.05", "wave", dict(var="rho", k=1, amp=0.3, u0=1.0, M=0.05, T=1.0, cfl=0.5)))
-SELECTION_SETS = {"disjoint": SELECTION_DISJOINT, "suite": SELECTION_SUITE}
+# SELECTION_DISJOINT4 (--sel-set disjoint4, round 4): SELECTION_DISJOINT and two stagnation problems, equal and
+# opposite streams at Mach 1.27 (u* = 0) and at Mach 4.0 / 4.4 with a density ratio 1.2 (u* = -0.14). The suite's
+# CollidingStreams is of this family (Mach 5.35, other states). End times: 0.78 of the time at which the first shock
+# reaches 0.05 from a boundary.
+SELECTION_DISJOINT4 = SELECTION_DISJOINT + (
+    ("stagnation", "rp", dict(rL=1, uL=1.5, pL=1, rR=1, uR=-1.5, pR=1, x0=0.5, T=0.40)),
+    ("stagnation_strong", "rp", dict(rL=0.5, uL=3, pL=0.2, rR=0.6, uR=-3, pR=0.2, x0=0.5, T=0.39)))
+SELECTION_SETS = {"disjoint": SELECTION_DISJOINT, "suite": SELECTION_SUITE, "disjoint4": SELECTION_DISJOINT4}
+SELECTION_ALT = {"disjoint": "suite", "suite": "disjoint", "disjoint4": "disjoint"}   # the set scored by --sel-alt
 _SUITE_RP = {"sod": ((1, 0, 1), (0.125, 0, 0.1), 0.5), "lax": ((0.445, 0.698, 3.528), (0.5, 0, 0.571), 0.5),
              "toro3": ((1, 0, 1000), (1, 0, 0.01), 0.5), "toro4": ((1, 0, 0.01), (1, 0, 100), 0.5),
              "toromod": ((1, 0.75, 1), (0.125, 0, 0.1), 0.3), "dblrare": ((1, -2, 0.4), (1, 2, 0.4), 0.5),
@@ -658,33 +714,42 @@ def main():
     ap.add_argument("--val-every", type=int, default=50)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--round", type=int, choices=(1, 2, 3), default=3,
-                    help="3: round 2 with clamp_grad=pass, the periodic mix with 1-3 low modes and the Riemann mix "
-                         "with stagnation problems; 2: round-2 host, map2, round-2 data and loss, selection set; 1: "
-                         "reproduces round 1")
+    ap.add_argument("--round", type=int, choices=(1, 2, 3, 4), default=3,
+                    help="4: round 3 with the resolution feature x8, the level over the whole band (map3), the relaxed "
+                         "FCT bounds, more stagnation problems and early clipping; 3: round 2 with clamp_grad=pass, the "
+                         "periodic mix with 1-3 low modes and the Riemann mix with stagnation problems; 2: round-2 "
+                         "host, map2, round-2 data and loss, selection set; 1: reproduces round 1")
     ap.add_argument("--clamp-grad", choices=("exact", "pass"), default=None,
-                    help="rounds 2-3: gradient of the map2 clamps (twin Opts.clamp_grad; default pass in round 3, exact "
-                         "in round 2)")
+                    help="rounds 2-4: gradient of the map2 clamps (twin Opts.clamp_grad; default pass from round 3 on, "
+                         "exact in round 2)")
     ap.add_argument("--periodic", type=int, choices=(2, 3), default=None,
-                    help="rounds 2-3: the periodic data of round 2 or 3 (default: the round's own)")
+                    help="rounds 2-4: the periodic data of round 2 or 3 (default: the round's own; round 4 uses 3's)")
     ap.add_argument("--riemann", type=int, choices=(2, 3), default=None,
-                    help="rounds 2-3: the Riemann data of round 2 or 3 (round 3 adds stagnation problems)")
+                    help="rounds 2-4: the Riemann data of round 2 or 3 (round 3 adds stagnation problems; round 4 "
+                         "uses 3's)")
+    ap.add_argument("--features", type=int, choices=(8, 9), default=None,
+                    help="rounds 2-4: the network's inputs: 8 (x0..x7), or 9 with the resolution feature x8 (default "
+                         "9 in round 4, 8 before)")
+    ap.add_argument("--level-map", type=int, choices=(2, 3), default=None,
+                    help="rounds 2-4: the level mapping: 2 (map2: the host level at a = 0) or 3 (map3: linear over the "
+                         "whole band, live at stagnation; default in round 4)")
+    ap.add_argument("--no-clip-early", action="store_true", help="round 4: without --clip-early, its default there")
     ap.add_argument("--init-from", default=None,
                     help="start from these weights (netio format, read as host1d/ldo_net.hpp reads it, the sizes "
                          "of netio.SIZES; not a file this run or a --resume of it overwrites or deletes in --out, nor "
                          "one linked to such a file) instead of netio.init_lw; "
                          "with --init-s2-corner the s2 channel's output weights and bias are set to 0, i.e. s2 = s2_c "
-                         "under map2 (rounds 2-3; e.g. round 1's R2: its level channel, which adds dissipation behind "
+                         "under map2 (rounds 2-4; e.g. round 1's R2: its level channel, which adds dissipation behind "
                          "strong shocks, with the corner). --init-bias, --init-bias-s2 and --init-gain do not apply "
                          "(refused; config.json records them as null)")
-    ap.add_argument("--init-s2-corner", action="store_true", help="see --init-from (rounds 2-3)")
+    ap.add_argument("--init-s2-corner", action="store_true", help="see --init-from (rounds 2-4)")
     ap.add_argument("--clip-early", action="store_true",
-                    help="rounds 2-3: clip from the first iterations: per-problem clipping from iteration 1 (its cap "
+                    help="rounds 2-4: clip from the first iterations: per-problem clipping from iteration 1 (its cap "
                          "from the batch's own median there, then from >= 16 norms), global clipping from iteration 2, "
                          "with the clipped norms in the history (an outlier cannot raise the cap). Without it, as in "
                          "runs r2b-r3: per-problem clipping after 64 norms, global after 20, so an outlier gradient in "
                          "the first iterations reaches Adam unclipped (run r3w_poisoned: a batch gradient of 1.2e21 at "
-                         "iteration 3 stopped its learning)")
+                         "iteration 3 stopped its learning). On by default in round 4 (--no-clip-early)")
     ap.add_argument("--resume", action="store_true",
                     help="continue the run in --out from its last validation (resume.pkl), with the run's own "
                          "arguments except --overwrite (and XLA_FLAGS: the number of devices is part of the "
@@ -695,37 +760,53 @@ def main():
                          "resume.pkl, ckpt/itNNNNN.txt) are deleted first, config.json last. Without it a fresh run "
                          "refuses a --out that holds a run's config.json")
     ap.add_argument("--init-bias", type=float, default=None,
-                    help="output bias of the level channel (default: -4 in round 1 (a = tanh), -1 in rounds 2-3 "
+                    help="output bias of the level channel (default: -4 in round 1 (a = tanh), -1 in rounds 2-4 "
                          "(a = z0))")
     ap.add_argument("--init-bias-s2", type=float, default=None, help="output bias of the s2 channel (default 0)")
     ap.add_argument("--init-gain", type=float, default=None,
-                    help="scale of the initial output weights (default 0.05 in round 1; 0 in rounds 2-3: the initial "
+                    help="scale of the initial output weights (default 0.05 in round 1; 0 in rounds 2-4: the initial "
                          "network outputs the corner at every face, so each step is S2MAX's to round-off)")
     ap.add_argument("--baseline", choices=sorted(BASELINES2), default=None,
                     help="normalisation of the loss: lw (LW-FCT), s2max (LW-FCT with s2 at the corner at every face) or "
-                         "front085 (rounds 2-3: s2f = 0.85 on the exact set); default lw in round 1, s2max in rounds "
-                         "2-3")
-    ap.add_argument("--buckets", default=",".join(b.name for b in BUCKETS))
-    ap.add_argument("--sel-N", type=int, default=200, help="rounds 2-3: resolution of the selection set")
-    ap.add_argument("--sel-set", choices=sorted(SELECTION_SETS), default="disjoint",
-                    help="rounds 2-3: the selection set that chooses best.txt: disjoint (no problem of the evaluation "
-                         "suite) or suite (run r2b: suite problems, not held out)")
+                         "front085 (rounds 2-4: s2f = 0.85 on the exact set); default lw in round 1, s2max in rounds "
+                         "2-4")
+    ap.add_argument("--buckets", default=None,
+                    help="the buckets, comma separated (default: all of the round's; round 4 adds long200)")
+    ap.add_argument("--sel-N", type=int, default=200, help="rounds 2-4: resolution of the selection set")
+    ap.add_argument("--sel-set", choices=sorted(SELECTION_SETS), default=None,
+                    help="rounds 2-4: the selection set that chooses best.txt: disjoint (no problem of the evaluation "
+                         "suite; the default up to round 3), disjoint4 (disjoint and two stagnation problems; the "
+                         "default in round 4) or suite (run r2b: suite problems, not held out)")
     ap.add_argument("--sel-alt", action="store_true",
-                    help="rounds 2-3: also score every checkpoint on the other selection set (diagnostic, logged as "
+                    help="rounds 2-4: also score every checkpoint on the other selection set (diagnostic, logged as "
                          "sel_alt)")
     ap.add_argument("--save-ckpts", action="store_true", help="save the weights at every validation (ckpt/itNNNNN.txt)")
-    ap.add_argument("--fct-relax", type=float, default=0.0,
-                    help="rounds 2-3: relax the FCT bounds at smooth extrema by this kappa (SPEC section 13; twin "
+    ap.add_argument("--fct-relax", type=float, default=None,
+                    help="rounds 2-4: relax the FCT bounds at smooth extrema by this kappa (SPEC section 13; twin "
                          "Opts.fct_relax) for every method of the run: the network, the loss normalisation, LW-FCT and "
-                         "the selection baselines (0: off, the runs of r2b-r3)")
+                         "the selection baselines (0: off, the runs of r2b-r3 and the default up to round 3; default "
+                         "0.25 in round 4)")
     ap.add_argument("--fct-ratio", type=float, default=0.5,
                     help="with --fct-relax: the curvature ratio sigma of the relaxation (Opts.fct_relax_ratio)")
     args = ap.parse_args()
     rnd = args.round
-    if rnd == 1 and (args.clamp_grad is not None or args.periodic is not None or args.riemann is not None):
-        ap.error("--clamp-grad, --periodic and --riemann apply to rounds 2 and 3")
+    if rnd == 1 and (args.clamp_grad is not None or args.periodic is not None or args.riemann is not None
+                     or args.features is not None or args.level_map is not None):
+        ap.error("--clamp-grad, --periodic, --riemann, --features and --level-map apply to rounds 2 to 4")
     if args.clamp_grad is None:
-        args.clamp_grad = "pass" if rnd == 3 else "exact"
+        args.clamp_grad = "pass" if rnd >= 3 else "exact"
+    if args.no_clip_early and (rnd < 4 or args.clip_early):
+        ap.error("--no-clip-early turns off round 4's default --clip-early")
+    if rnd >= 4 and not args.no_clip_early:
+        args.clip_early = True
+    if args.fct_relax is None:
+        args.fct_relax = 0.25 if rnd >= 4 else 0.0
+    if args.sel_set is None:
+        args.sel_set = "disjoint4" if rnd >= 4 else "disjoint"
+    # (not written back into args: the configurations of the runs before these options have no such keys)
+    n_feat = args.features if args.features is not None else (9 if rnd >= 4 else 8)
+    level_map = args.level_map if args.level_map is not None else (3 if rnd >= 4 else 2)
+    sizes_net = netio.SIZES9 if n_feat == 9 else netio.SIZES
     if args.resume and args.overwrite:
         ap.error("--overwrite and --resume exclude each other (resume a run started with --overwrite without it)")
     if not args.resume and not args.overwrite and os.path.exists(os.path.join(args.out, "config.json")):
@@ -745,7 +826,7 @@ def main():
             if not os.path.exists(os.path.join(args.out, name)):
                 raise SystemExit(f"--resume: no {os.path.join(args.out, name)}, which a resume needs")
     if rnd == 1 and (args.clip_early or args.init_s2_corner):
-        ap.error("--clip-early and --init-s2-corner apply to rounds 2 and 3")
+        ap.error("--clip-early and --init-s2-corner apply to rounds 2 to 4")
     if args.init_s2_corner and not args.init_from:
         ap.error("--init-s2-corner needs --init-from")
     if args.init_from:   # the output layer comes from the file: the init_lw options do not apply
@@ -761,16 +842,19 @@ def main():
     if args.baseline is None:
         args.baseline = "lw" if rnd == 1 else "s2max"
     if rnd == 1 and args.baseline not in BASELINES:
-        ap.error("--baseline front085 needs --round 2 or 3")
+        ap.error("--baseline front085 needs --round 2, 3 or 4")
     if rnd == 1 and args.fct_relax != 0.0:
-        ap.error("--fct-relax applies to rounds 2 and 3")
+        ap.error("--fct-relax applies to rounds 2 to 4")
     if not (args.fct_relax >= 0.0 and math.isfinite(args.fct_relax)) or not (0.0 <= args.fct_ratio <= 1.0):
         ap.error("--fct-relax must be finite and >= 0, --fct-ratio in [0, 1]")
     if args.fct_relax == 0.0 and args.fct_ratio != 0.5:
         ap.error("--fct-ratio needs --fct-relax")
     relax = dict(fct_relax=args.fct_relax, fct_relax_ratio=args.fct_ratio) if args.fct_relax != 0.0 else {}
     n_dev = len(jax.devices())
-    known = [b.name for b in (BUCKETS if rnd == 1 else BUCKETS2)]
+    round_buckets = BUCKETS if rnd == 1 else BUCKETS4 if rnd >= 4 else BUCKETS2
+    known = [b.name for b in round_buckets]
+    if args.buckets is None:
+        args.buckets = ",".join(known)
     init_values = [v for v in (args.init_bias, args.init_bias_s2, args.init_gain) if v is not None]
     for bad, msg in (   # invalid values, refused before anything is written (most would fail only later)
             (args.batch % n_dev, f"--batch must be a multiple of the number of devices, {n_dev} (XLA_FLAGS)"),
@@ -811,25 +895,29 @@ def main():
         except (OSError, ValueError) as e:   # (the messages name the file)
             ap.error(f"--init-from: {e}")
         sizes = [init_layers[0][0].shape[0]] + [W.shape[1] for W, _ in init_layers]
-        if sizes != list(netio.SIZES):
-            ap.error(f"--init-from {args.init_from}: layer sizes {sizes}, the training needs {list(netio.SIZES)}")
+        if sizes != list(sizes_net):
+            ap.error(f"--init-from {args.init_from}: layer sizes {sizes}, the training needs {list(sizes_net)}")
 
     def host(o):   # the run's host: the round-2 host, with the relaxed FCT bounds if asked (SPEC section 13)
         return dataclasses.replace(o, **relax) if relax else o
-    opts_net = OPTS_NET if rnd == 1 else host(T.Opts(dose="net", map2=True, clamp_grad=args.clamp_grad, **T.HOST_FIX2))
+    opts_net = OPTS_NET if rnd == 1 else host(T.Opts(dose="net", map2=(level_map == 2), map3=(level_map == 3),
+                                                     clamp_grad=args.clamp_grad, **T.HOST_FIX2))
     opts_lw = OPTS_LW if rnd == 1 else host(OPTS_LW2)
     base_opts = (BASELINES if rnd == 1 else {k: host(v) for k, v in BASELINES2.items()})[args.baseline]
     rho_w = (rnd >= 2)
     os.makedirs(args.out, exist_ok=True)
-    buckets = [b for b in (BUCKETS if rnd == 1 else BUCKETS2) if b.name in args.buckets.split(",")]
+    buckets = [b for b in round_buckets if b.name in args.buckets.split(",")]
+    bsize = {b.name: bucket_size(b, args.batch, n_dev) for b in buckets}   # the batch of each bucket
 
-    def opts_dict(o):   # without the relaxation fields when it is off: the configurations of runs before it existed
+    def opts_dict(o):   # without the fields of options that are off: the configurations of runs before they existed
         d = dataclasses.asdict(o)
         if not relax:
             d.pop("fct_relax", None), d.pop("fct_relax_ratio", None)
+        if not o.map3:
+            d.pop("map3", None)
         return d
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
-               opts_net=opts_dict(opts_net), opts_base=opts_dict(base_opts), sizes=netio.SIZES)
+               opts_net=opts_dict(opts_net), opts_base=opts_dict(base_opts), sizes=sizes_net)
     if not relax:
         cfg.pop("fct_relax"), cfg.pop("fct_ratio")
     code_fp = code_fingerprint()
@@ -849,6 +937,7 @@ def main():
         # spelled as recorded or be another path to the same file, a relative recorded one taken from a directory the
         # run may have been started from.
         defaults = {a.dest: a.default for a in ap._actions}
+        defaults["sel_set"] = "disjoint"   # (its default before round 4, where None now stands for the round's own)
 
         def start_dirs():   # the current directory and every directory above --out, as given and with its links
             # resolved (build/ may be a link to another disk; the run directory may have been renamed)
@@ -936,10 +1025,11 @@ def main():
         emit(dict(event="resume", it=resume["it"], time=round(time.time() - t0, 1),
                   **{k: True for k in ("code_changed", "unchecked") if resume.get(k)}))
     for i, b in enumerate(buckets if not resume else ()):
-        pools[b.name], dropped = lw_baseline(b, make_pool(b, args.pool, 1000 * args.seed + 10 * i + 1, rnd,
+        n_pool, n_val = bucket_size(b, args.pool), bucket_size(b, args.val)
+        pools[b.name], dropped = lw_baseline(b, make_pool(b, n_pool, 1000 * args.seed + 10 * i + 1, rnd,
                                                           args.periodic, args.riemann), n_dev,
                                              opts=opts_lw, rho_weighted=rho_w)
-        vals[b.name], dropped_v = lw_baseline(b, make_pool(b, args.val, 1000 * args.seed + 10 * i + 2, rnd,
+        vals[b.name], dropped_v = lw_baseline(b, make_pool(b, n_val, 1000 * args.seed + 10 * i + 2, rnd,
                                                            args.periodic, args.riemann), n_dev,
                                               opts=opts_lw, rho_weighted=rho_w)
         for P_, nm in ((pools, "pool"), (vals, "val")):   # the training baseline (--baseline)
@@ -953,9 +1043,9 @@ def main():
         emit(dict(event="pool", bucket=b.name, n=len(pools[b.name]["cfl"]), dropped=dropped, n_val=len(vals[b.name]["cfl"]),
                   dropped_val=dropped_v, time=round(time.time() - t0, 1)))
         n_p, n_v = len(pools[b.name]["cfl"]), len(vals[b.name]["cfl"])
-        if n_p < args.batch or not n_v:   # (a batch draws its problems without replacement)
-            raise SystemExit(f"bucket {b.name}: after the dropped problems, {n_p} of the pool are left (--batch "
-                             f"{args.batch}) and {n_v} of the validation set: use a larger --pool or --val")
+        if n_p < bsize[b.name] or not n_v:   # (a batch draws its problems without replacement)
+            raise SystemExit(f"bucket {b.name}: after the dropped problems, {n_p} of the pool are left (its batch: "
+                             f"{bsize[b.name]}) and {n_v} of the validation set: use a larger --pool or --val")
     if not resume:
         np.savez_compressed(os.path.join(args.out, "pools.npz"),
                             **{f"{b}_{k}": v for b, p in pools.items() for k, v in p.items()},
@@ -969,8 +1059,9 @@ def main():
     elif args.init_from:
         params = T.as_params(resume["params"])   # set again below with the rest of the state
     else:
-        params = T.as_params(netio.init_lw(seed=args.seed, out_bias=(args.init_bias, args.init_bias_s2),
-                                           out_gain=args.init_gain))
+        init = netio.init_lw9 if n_feat == 9 else netio.init_lw
+        params = T.as_params(init(seed=args.seed, out_bias=(args.init_bias, args.init_bias_s2),
+                                  out_gain=args.init_gain))
     st = adam_init(params)
     rng = np.random.default_rng(12345 + args.seed)
     if resume:
@@ -982,7 +1073,7 @@ def main():
     if rnd >= 2:   # selection set: L1(rho) at the final time relative to S2MAX, geometric mean
         sets = [("sel", args.sel_set)]
         if args.sel_alt:
-            sets.append(("alt", [k for k in sorted(SELECTION_SETS) if k != args.sel_set][0]))
+            sets.append(("alt", SELECTION_ALT[args.sel_set]))
         for role, which in sets:
             probs = selection_problems(args.sel_N, which)
             if resume:   # the baselines the run scored with (recomputing them gives the same values with the same code)
@@ -1067,7 +1158,7 @@ def main():
         losses = []
         for b in buckets:
             P = pools[b.name]
-            idx = rng.choice(len(P["cfl"]), size=args.batch, replace=False)
+            idx = rng.choice(len(P["cfl"]), size=bsize[b.name], replace=False)
             if rnd == 1:
                 s, nv, g, L, ok, es = steps[b.name](params, jnp.asarray(P["state"][idx]), jnp.asarray(P["cfl"][idx]),
                                                     jnp.asarray(P["prob"][idx]), jnp.asarray(P["es_base"][idx]))

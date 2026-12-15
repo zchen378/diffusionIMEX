@@ -6,6 +6,7 @@ Hidden layers use tanh, the last layer is linear: h_{l+1} = tanh(h_l @ W_l + b_l
     save(path, layers)            write the text format read by host1d/ldo_net.hpp
     load(path) -> layers          read it back (numpy float64), as host1d/ldo_net.hpp reads it
     init_lw(sizes, seed)          small random weights, output biases (-2.5, 0): a ~ -0.99, s2 ~ 0 (close to LW-FCT)
+    init_lw9(seed)                the same for the 9-input network of round 4 (SIZES9)
     init_random(sizes, seed, ...) larger random weights for tests (outputs spread over their whole range)
     forward(x, layers)            numpy reference forward pass, x of shape (..., n_in)
 """
@@ -157,6 +158,19 @@ def init_lw(sizes=SIZES, seed=0, gain=0.5, out_bias=(-2.5, 0.0), out_gain=0.05):
         W = _glorot(rng, n_in, n_out, out_gain if last else gain)
         b = np.array(out_bias, dtype=np.float64) if last else np.zeros(n_out)
         layers.append((W, b))
+    return layers
+
+
+SIZES9 = (9, 32, 32, 2)   # round 4: the network with the resolution feature x8 (SPEC section 2)
+
+
+def init_lw9(seed=0, gain=0.5, out_bias=(-2.5, 0.0), out_gain=0.05):
+    """init_lw for the 9-input network: the 8-input network of the same seed with one more row of W_0, the weights of
+    x8, drawn from a stream of its own, so that the weights the two networks share start equal."""
+    layers = init_lw(SIZES, seed, gain, out_bias, out_gain)
+    W0, b0 = layers[0]
+    row = np.random.default_rng([seed, 9]).normal(0.0, gain / np.sqrt(SIZES[0]), size=(1, W0.shape[1]))
+    layers[0] = (np.vstack([W0, row]), b0)
     return layers
 
 
