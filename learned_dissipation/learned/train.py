@@ -28,12 +28,13 @@ run's configuration, which a resume must have, and a fingerprint of the training
 versions, whose change is reported, not refused; a resume.pkl written before these records is resumed unchecked, with
 a warning). A fresh run refuses a --out that holds a run (its config.json), unless --overwrite replaces it.
 
---round 4 (learned/ROUND4.md): round 3 with six changes.
+--round 4 (learned/ROUND4.md): round 3 with seven changes.
   * A ninth input, the resolution feature x8 (SPEC section 2): the 9-32-32-2 network (--features 8: without it).
   * The level is a floor on the dissipation (map4, SPEC section 15): it acts at stagnation, where the round-3 level
     did nothing up to its midpoint, and it changes nothing where the frontier's own dissipation exceeds the floor.
     --level-map 3 is the first round-4 mapping (map3, SPEC section 14: linear over the whole band; run r4a), 2 is
-    round 3's.
+    round 3's. In training an inactive floor asks for dissipation only below the level -0.9 (twin floor_pass; with
+    round 3's clamp_pass in its place run r4b_pass diverged).
   * The network's deviation from the corner is scaled by min(1, x8 / 0.4) (--gate8, SPEC section 15): where the
     density profile is resolved the dose is S2MAX.
   * The FCT bounds relaxed at smooth extrema are part of the host (--fct-relax 0.25 by default; SPEC section 13).
@@ -44,6 +45,15 @@ a warning). A fresh run refuses a --out that holds a run (its config.json), unle
     the Riemann buckets the loss shows little of either. The selection set has two stagnation problems (--sel-set
     disjoint4).
   * Clipping from the first iterations (--clip-early; --no-clip-early: as in round 3).
+  * Slow problems (--slow, default 0.25): a quarter of the problems of every bucket draw their cfl log-uniformly from
+    [0.02, 0.3] (SLOW_CFL). The time step follows the fastest gas, so slower gas next to it has a small nu, and in
+    the data of rounds 2 and 3 a contact never does (it moves at nu = cfl >= 0.25). With a level that acts at small
+    nu the network then dissipates every unresolved density structure there: run r4c (--slow 0 --sel-set disjoint4)
+    lost a factor 2 to 3 on a contact advected at cfl 0.02-0.08, and 9 % on the suite's blast. The selection set has
+    a slow contact and a slow shock tube as well (--sel-set disjoint4s, 17 problems; its first 15 are disjoint4).
+--in-scale, --in-spread, --hidden-bias and --feat-grad are training-only experiments on the first layer (per-input
+scales of its weights and of their Adam steps, initial hidden biases, no derivative through the inputs); no stored
+network uses them.
 
 --round 2 reproduces round 2 (learned/ROUND2.md); --round 1 reproduces round 1 (learned/ROUND1.md), as described below.
 
@@ -167,9 +177,25 @@ PERIODIC_MIX1 = (("fourier", "box", "pulse", "fourier+box", "fourier+pulse"), (0
 PERIODIC_MIX3 = (("fourier", "mode", "box", "pulse", "fourier+box", "fourier+pulse"), (0.25, 0.25, 0.15, 0.1, 0.15, 0.1))
 
 
-def gen_periodic(rng, N, mix=PERIODIC_MIX1):
+# round 4: slow problems. The time step follows the fastest gas (dt = cfl dx / max|u|), so a face of slower gas has
+# nu = cfl |u| / max|u|: small for a contact or a thin shell next to a much faster stream (the two blast waves of the
+# Woodward-Colella problem), and at every face of a run at low cfl. In the data of rounds 2 and 3 a contact always
+# moves at nu = cfl >= 0.25 (uniform flow, or the fastest gas of a shock tube), and gas at small nu is the plateau of a
+# collision or gas at rest ahead of a shock. A network whose level acts at small nu (map4) then learns to dissipate at
+# every unresolved density structure there: run r4c lost a factor 2 to 3 on a contact advected at cfl 0.02-0.08 and 9 %
+# on the blast (learned/ROUND4.md). With probability `slow` a problem of either kind draws its cfl log-uniformly from
+# SLOW_CFL instead (capped by the bound that keeps the waves of a Riemann problem inside the domain).
+SLOW_CFL = (0.02, 0.3)
+
+
+def _slow_cfl(rng, cfl_max=1.0):
+    return 10 ** rng.uniform(np.log10(SLOW_CFL[0]), np.log10(min(SLOW_CFL[1], cfl_max)))
+
+
+def gen_periodic(rng, N, mix=PERIODIC_MIX1, slow=0.0):
     """Entropy wave on [0, 1): returns (rho0, u0, p0 arrays, cfl, packed problem).  mix: (kinds, probabilities);
-    'mode' (round 3) is 1-3 Fourier modes with the decay exponent in [1.5, 3]."""
+    'mode' (round 3) is 1-3 Fourier modes with the decay exponent in [1.5, 3]. slow (round 4): the probability of a
+    cfl from SLOW_CFL (0: no draw is made, the problems of rounds 1 to 3)."""
     pp = np.zeros(X.NPP)
     rmax = 10 ** rng.uniform(-0.5, 0.5)
     rmin = rmax * 10 ** rng.uniform(-1.0, -0.005)
@@ -205,6 +231,8 @@ def gen_periodic(rng, N, mix=PERIODIC_MIX1):
     x = _cells(N)
     rho = X.profile_np(x, pp)
     cfl = rng.uniform(0.3, 0.99)
+    if slow > 0.0 and rng.uniform() < slow:
+        cfl = _slow_cfl(rng)
     D = (rmax - rmin, 1e-3 * abs(u0), 1e-3 * p0)
     return rho, np.full(N, u0), np.full(N, p0), cfl, np.concatenate([pp, D])
 
@@ -260,10 +288,10 @@ def gen_riemann(rng, N, S):
     return rho, u, p, cfl, np.concatenate([X.pack_rp(L, R, ps, us, x0), [s_min, s_max], D])
 
 
-def gen_periodic2(rng, N, mix=PERIODIC_MIX1):
+def gen_periodic2(rng, N, mix=PERIODIC_MIX1, slow=0.0):
     """Round 2: the entropy waves of round 1 with the box edges on faces (no sub-cell offset between the discrete
-    initial data and the exact profile).  Round 3 (gen_periodic3): the same with PERIODIC_MIX3."""
-    out = gen_periodic(rng, N, mix)
+    initial data and the exact profile).  Round 3 (gen_periodic3): the same with PERIODIC_MIX3; slow: gen_periodic."""
+    out = gen_periodic(rng, N, mix, slow)
     if out is None:
         return None
     rho, u, p, cfl, prob = out
@@ -302,7 +330,7 @@ RIEMANN_MIX3 = (("tube", "general", "collide", "expand", "contact", "stagnation"
 LONG_MIX = (("stagnation", "nearstag", "collide", "general", "tube"), (0.3, 0.3, 0.2, 0.1, 0.1))
 
 
-def gen_riemann2(rng, N, S, mix=RIEMANN_MIX2):
+def gen_riemann2(rng, N, S, mix=RIEMANN_MIX2, slow=0.0):
     """Round 2: stronger Riemann problems on [0, 1] (transmissive), the jump on a face.  Families: shock tubes with
     pressure ratios up to 1e6, general states, collisions (each side up to 10 times the mean sound speed), expansions
     drawn up to 98 % of the vacuum limit, contacts (density jumps up to 1e4); draws with a star pressure below 1e-6 of
@@ -361,6 +389,8 @@ def gen_riemann2(rng, N, S, mix=RIEMANN_MIX2):
         return None
     lo = 0.1 if (cfl_max < 0.25 or rng.uniform() < 0.2) else 0.25
     cfl = rng.uniform(lo, cfl_max)
+    if slow > 0.0 and rng.uniform() < slow:   # (round 4; slow = 0 makes no draw: the problems of rounds 2 and 3)
+        cfl = _slow_cfl(rng, cfl_max)
     t_est = S * cfl / (N * umax)
     x0 = float(np.clip(0.5 - 0.5 * (s_min + s_max) * t_est, 0.1, 0.9)) + rng.uniform(-0.02, 0.02)
     x0 = float(np.round(x0 * N)) / N                    # the jump on a face
@@ -374,26 +404,28 @@ def gen_riemann2(rng, N, S, mix=RIEMANN_MIX2):
     return rho, u, p, cfl, np.concatenate([X.pack_rp(L, R, ps, us, x0), [s_min, s_max], D])
 
 
-def gen_periodic3(rng, N):
-    return gen_periodic2(rng, N, PERIODIC_MIX3)
+def gen_periodic3(rng, N, slow=0.0):
+    return gen_periodic2(rng, N, PERIODIC_MIX3, slow)
 
 
-def gen_riemann3(rng, N, S):
-    return gen_riemann2(rng, N, S, RIEMANN_MIX3)
+def gen_riemann3(rng, N, S, slow=0.0):
+    return gen_riemann2(rng, N, S, RIEMANN_MIX3, slow)
 
 
-def gen_long(rng, N, S):
+def gen_long(rng, N, S, slow=0.0):
     """The long bucket of round 4 (BUCKETS4): LONG_MIX."""
-    return gen_riemann2(rng, N, S, LONG_MIX)
+    return gen_riemann2(rng, N, S, LONG_MIX, slow)
 
 
 GENERATORS = {1: (gen_periodic, gen_riemann), 2: (gen_periodic2, gen_riemann2), 3: (gen_periodic3, gen_riemann3),
-              4: (gen_periodic3, gen_riemann3)}   # round 4: round 3's data in the four buckets it shares with it
+              4: (gen_periodic3, gen_riemann3)}   # round 4: round 3's families in the four buckets it shares with
+#                                                     it, and slow problems in every bucket (make_pool's slow)
 
 
-def make_pool(bucket, n, seed, rnd=1, periodic=None, riemann=None):
+def make_pool(bucket, n, seed, rnd=1, periodic=None, riemann=None, slow=0.0):
     """periodic, riemann: the round (2 or 3) of the periodic / Riemann generator when it differs from rnd
-    (ablations). A long bucket (name long...) draws from gen_long."""
+    (ablations). A long bucket (name long...) draws from gen_long. slow (rounds 3 and 4 generators): the probability
+    of a slow problem (SLOW_CFL)."""
     rng = np.random.default_rng(seed)
     rows, probs, cfls = [], [], []
     gp, gr = GENERATORS[rnd]
@@ -403,6 +435,11 @@ def make_pool(bucket, n, seed, rnd=1, periodic=None, riemann=None):
         gr = GENERATORS[riemann][1]
     if bucket.name.startswith("long"):
         gr = gen_long
+    if slow > 0.0:
+        if gp is not gen_periodic3 or gr not in (gen_riemann3, gen_long):
+            raise ValueError("slow problems need the generators of round 3 or 4")
+        gp0, gr0 = gp, gr
+        gp, gr = (lambda rng, N: gp0(rng, N, slow)), (lambda rng, N, S: gr0(rng, N, S, slow))
     while len(rows) < n:
         out = gp(rng, bucket.N) if bucket.kind == "periodic" else gr(rng, bucket.N, bucket.S)
         if out is None:
@@ -579,8 +616,17 @@ SELECTION_DISJOINT = (
 SELECTION_DISJOINT4 = SELECTION_DISJOINT + (
     ("stagnation", "rp", dict(rL=1, uL=1.5, pL=1, rR=1, uR=-1.5, pR=1, x0=0.5, T=0.40)),
     ("stagnation_strong", "rp", dict(rL=0.5, uL=3, pL=0.2, rR=0.6, uR=-3, pR=0.2, x0=0.5, T=0.39)))
-SELECTION_SETS = {"disjoint": SELECTION_DISJOINT, "suite": SELECTION_SUITE, "disjoint4": SELECTION_DISJOINT4}
-SELECTION_ALT = {"disjoint": "suite", "suite": "disjoint", "disjoint4": "disjoint"}   # the set scored by --sel-alt
+# SELECTION_DISJOINT4S (--sel-set disjoint4s, the round-4 default): SELECTION_DISJOINT4 and two slow problems (SLOW_CFL
+# above), which run r4c, selected on disjoint4, failed unseen: a contact (density ratio 3.75) advected over 12 cells at
+# cfl 0.06 (200 steps), and a shock tube of pressure ratio 1e3 at cfl 0.1 (about 320 steps; end time as for the other
+# tubes). Neither is an initial-value problem of the evaluation suite. The first 15 ratios are those of disjoint4.
+SELECTION_DISJOINT4S = SELECTION_DISJOINT4 + (
+    ("contact_slow", "rp", dict(rL=1.5, uL=0.8, pL=2, rR=0.4, uR=0.8, pR=2, x0=0.4, T=0.075, cfl=0.06)),
+    ("tube_slow", "rp", dict(rL=1, uL=0, pL=100, rR=1, uR=0, pR=0.1, x0=0.45, T=0.026, cfl=0.1)))
+SELECTION_SETS = {"disjoint": SELECTION_DISJOINT, "suite": SELECTION_SUITE, "disjoint4": SELECTION_DISJOINT4,
+                  "disjoint4s": SELECTION_DISJOINT4S}
+SELECTION_ALT = {"disjoint": "suite", "suite": "disjoint", "disjoint4": "disjoint",
+                 "disjoint4s": "disjoint"}   # the set scored by --sel-alt
 _SUITE_RP = {"sod": ((1, 0, 1), (0.125, 0, 0.1), 0.5), "lax": ((0.445, 0.698, 3.528), (0.5, 0, 0.571), 0.5),
              "toro3": ((1, 0, 1000), (1, 0, 0.01), 0.5), "toro4": ((1, 0, 0.01), (1, 0, 100), 0.5),
              "toromod": ((1, 0.75, 1), (0.125, 0, 0.1), 0.3), "dblrare": ((1, -2, 0.4), (1, 2, 0.4), 0.5),
@@ -746,6 +792,10 @@ def main():
     ap.add_argument("--riemann", type=int, choices=(2, 3), default=None,
                     help="rounds 2-4: the Riemann data of round 2 or 3 (round 3 adds stagnation problems; round 4 "
                          "uses 3's)")
+    ap.add_argument("--slow", type=float, default=None,
+                    help="rounds 3-4: the probability that a problem of any bucket draws its cfl log-uniformly from "
+                         "[0.02, 0.3] (SLOW_CFL) instead of its family's range (default 0.25 in round 4, 0 before; "
+                         "0 is the data of run r4c)")
     ap.add_argument("--features", type=int, choices=(8, 9), default=None,
                     help="rounds 2-4: the network's inputs: 8 (x0..x7), or 9 with the resolution feature x8 (default "
                          "9 in round 4, 8 before)")
@@ -819,8 +869,9 @@ def main():
     ap.add_argument("--sel-N", type=int, default=200, help="rounds 2-4: resolution of the selection set")
     ap.add_argument("--sel-set", choices=sorted(SELECTION_SETS), default=None,
                     help="rounds 2-4: the selection set that chooses best.txt: disjoint (no problem of the evaluation "
-                         "suite; the default up to round 3), disjoint4 (disjoint and two stagnation problems; the "
-                         "default in round 4) or suite (run r2b: suite problems, not held out)")
+                         "suite; the default up to round 3), disjoint4 (disjoint and two stagnation problems; run "
+                         "r4c), disjoint4s (disjoint4 and two slow problems; the default in round 4) or suite (run "
+                         "r2b: suite problems, not held out)")
     ap.add_argument("--sel-alt", action="store_true",
                     help="rounds 2-4: also score every checkpoint on the other selection set (diagnostic, logged as "
                          "sel_alt)")
@@ -846,7 +897,12 @@ def main():
     if args.fct_relax is None:
         args.fct_relax = 0.25 if rnd >= 4 else 0.0
     if args.sel_set is None:
-        args.sel_set = "disjoint4" if rnd >= 4 else "disjoint"
+        args.sel_set = "disjoint4s" if rnd >= 4 else "disjoint"
+    if args.slow is not None and (rnd < 3 or not (0.0 <= args.slow <= 1.0)):
+        ap.error("--slow is a probability and applies to rounds 3 and 4")
+    slow = args.slow if args.slow is not None else (0.25 if rnd >= 4 else 0.0)   # (not written back, as below)
+    if slow > 0.0 and (args.periodic == 2 or args.riemann == 2):
+        ap.error("slow problems need the round-3 generators: add --slow 0 to --periodic 2 or --riemann 2")
     # (not written back into args: the configurations of the runs before these options have no such keys)
     n_feat = args.features if args.features is not None else (9 if rnd >= 4 else 8)
     level_map = args.level_map if args.level_map is not None else (4 if rnd >= 4 else 2)
@@ -995,6 +1051,8 @@ def main():
         return d
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
                opts_net=opts_dict(opts_net), opts_base=opts_dict(base_opts), sizes=sizes_net)
+    if slow > 0.0:   # (the configurations of the runs without slow problems have no such key)
+        cfg["slow_problems"] = dict(p=slow, cfl=list(SLOW_CFL))
     if not relax:
         cfg.pop("fct_relax"), cfg.pop("fct_ratio")
     code_fp = code_fingerprint()
@@ -1104,10 +1162,10 @@ def main():
     for i, b in enumerate(buckets if not resume else ()):
         n_pool, n_val = bucket_size(b, args.pool), bucket_size(b, args.val)
         pools[b.name], dropped = lw_baseline(b, make_pool(b, n_pool, 1000 * args.seed + 10 * i + 1, rnd,
-                                                          args.periodic, args.riemann), n_dev,
+                                                          args.periodic, args.riemann, slow), n_dev,
                                              opts=opts_lw, rho_weighted=rho_w)
         vals[b.name], dropped_v = lw_baseline(b, make_pool(b, n_val, 1000 * args.seed + 10 * i + 2, rnd,
-                                                           args.periodic, args.riemann), n_dev,
+                                                           args.periodic, args.riemann, slow), n_dev,
                                               opts=opts_lw, rho_weighted=rho_w)
         for P_, nm in ((pools, "pool"), (vals, "val")):   # the training baseline (--baseline)
             P_[b.name], d_ = lw_baseline(b, P_[b.name], n_dev, opts=base_opts, key="es_base", rho_weighted=rho_w)

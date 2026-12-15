@@ -1127,6 +1127,14 @@ Refused (`check_config`, `Opts.validate`):
   - 10d: `net9` with `map4=1 gate8=0.4` on a wave of 200 cells per wavelength: `x8 = 0` at every face, the dumped
     level -1 and s2 the corner exactly, and the final state S2MAX's to 1e-9 in the C++ and in the twin; on a wave of 8
     cells per wavelength (`x8` about 0.9) the dose leaves the corner.
+  - 10e: the refusals above, in both implementations (13 configurations; the twin refuses the 8-input network when
+    the run starts).
+- **Golden test (part 5c).** `floor_pass`: the derivative cases above on single values; three runs under map4 whose
+  states with `clamp_grad = 'exact'` and `'pass'` agree bit for bit:
+  - moving gas, level -0.97 (floor inactive, below `MU4_A_PASS`): the exact derivative of the loss with respect to the
+    level bias is 0, the passed one is not;
+  - moving gas, level -0.5 (floor inactive, above `MU4_A_PASS`): both are 0;
+  - gas at rest, level -0.5 (floor active): both are the same nonzero number.
 - **verify_prototype (check 12).** On the round-4 host:
   - two random 9-input networks with `map4=1 gate8=0.4` on the cases of check 10: the checks of 11a;
   - the dumped `(a, s2)` of full runs against `netio.forward` on `x0..x8`, the gate and the mapping above (faces with
