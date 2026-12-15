@@ -9,8 +9,10 @@ positivity with the floor relaxation, learned/SPEC.md section 11) for every meth
 the round-2 mapping (map2=1, section 12), and the further control LW+s2f0.85 (the best constant on the exact joint
 set); --round 3 is --round 2 (round 3 changed only the training); --round 4: the round-2 host with the FCT bounds
 relaxed at smooth extrema (--fct-relax 0.25 by default, section 13) for every method of the operator, and the network
-with the round-4 mapping (map3=1, section 14; --level-map 2 for a network trained with map2).  The round must match
-the weights: the mappings read the network outputs differently (a 9-input network gets the feature x8 by itself).
+with the round-4 mapping (map4=1 and gate8=0.4, section 15; --level-map 3 for a network trained with map3, section
+14, and --level-map 2 for one trained with map2, both without the gate unless --gate8 is given).  The round must
+match the weights: the mappings read the network outputs differently (a 9-input network gets the feature x8 by
+itself).
 
 Runs every case of experiments/run_suite.py (the same references: exact Riemann solutions, the exact smooth and
 contact solutions, the MUSCL references of the colliding pulses and the blast) with the host fix and the Mach guard
@@ -199,7 +201,8 @@ def evaluate(args):
     W = os.path.abspath(args.weights)
     methods = base_methods(args.round)
     methods[args.label] = ("ldo", ["dose=net", f"weights={W}"]
-                           + (RS.FIX if args.round == 1 else [f"map{args.level_map}=1"] + RS.FIX2))
+                           + (RS.FIX if args.round == 1 else [f"map{args.level_map}=1"]
+                              + ([f"gate8={args.gate8!r}"] if args.gate8 else []) + RS.FIX2))
     if args.fct_relax:   # SPEC section 13: every method of the operator on the host with the relaxed FCT bounds
         rk = [f"fctrelax={args.fct_relax!r}", f"fctratio={args.fct_ratio!r}"]
         methods = {k: (m, o + rk if m == "ldo" else o) for k, (m, o) in methods.items()}
@@ -292,7 +295,8 @@ def from_json(args):
     ok_all = all(r["ok"] for row in res.values() for m, r in row.items() if not m.startswith("_"))
     W = stored.get("summary", {}).get("weights", "?")
     args.stored_relax = stored.get("summary", {}).get("fct_relax")   # SPEC section 13: kept with the recomputed summary
-    args.stored_map = stored.get("summary", {}).get("level_map")      # SPEC section 14
+    args.stored_map = stored.get("summary", {}).get("level_map")      # SPEC sections 14 and 15
+    args.stored_gate = stored.get("summary", {}).get("gate8")
     return res, ok_all, len(names), W
 
 
@@ -304,10 +308,14 @@ def main():
     ap.add_argument("--md", default=None)
     ap.add_argument("--round", type=int, choices=(1, 2, 3, 4), default=None,
                     help="host and mapping of the weights (required unless --from-json): 1 = round 1, 2 = round 2, "
-                         "3 = round 3 (the operator of round 2: round 3 changed only the training), 4 = round 4 (map3 "
-                         "and the relaxed FCT bounds)")
-    ap.add_argument("--level-map", type=int, choices=(2, 3), default=None,
-                    help="rounds 2-4: the network's level mapping, map2 or map3 (default: 3 in round 4, 2 before)")
+                         "3 = round 3 (the operator of round 2: round 3 changed only the training), 4 = round 4 (map4 "
+                         "with the gate, and the relaxed FCT bounds)")
+    ap.add_argument("--level-map", type=int, choices=(2, 3, 4), default=None,
+                    help="rounds 2-4: the network's level mapping, map2, map3 or map4 (default: 4 in round 4, 2 "
+                         "before)")
+    ap.add_argument("--gate8", type=float, default=None,
+                    help="rounds 2-4, 9-input networks: the gate on the deviation from the corner, gate8=<x8> (SPEC "
+                         "section 15; default 0.4 with map4 in round 4, 0 = no gate otherwise)")
     ap.add_argument("--extra-N", default="100,200,800")
     ap.add_argument("--extra-cfl", default="", help="the Riemann problems again at N = 400 with these cfl numbers")
     ap.add_argument("--from-json", default=None, help="recompute summary and table from stored results")
@@ -321,10 +329,14 @@ def main():
         ap.error("give either the weights or --from-json")
     if args.from_json is None and args.round is None:
         ap.error("--round 1|2|3|4 is required: rounds 1, 2-3 and 4 map the network outputs differently")
-    if args.level_map is not None and (args.from_json or args.round == 1):
-        ap.error("--level-map applies to rounds 2-4 (not with --from-json)")
+    if (args.level_map is not None or args.gate8 is not None) and (args.from_json or args.round == 1):
+        ap.error("--level-map and --gate8 apply to rounds 2-4 (not with --from-json)")
     if args.level_map is None:
-        args.level_map = 3 if args.round == 4 else 2
+        args.level_map = 4 if args.round == 4 else 2
+    if args.gate8 is None:
+        args.gate8 = 0.4 if (args.round == 4 and args.level_map == 4 and not args.from_json) else 0.0
+    if not (args.gate8 >= 0.0 and math.isfinite(args.gate8)):
+        ap.error("--gate8 must be finite and >= 0")
     if args.fct_relax is None:
         args.fct_relax = 0.25 if (args.round == 4 and not args.from_json) else 0.0
     if args.from_json is None and args.label is None:
@@ -345,8 +357,13 @@ def main():
         summary["fct_relax"] = args.stored_relax
     if args.from_json is None and args.round >= 2:
         summary["level_map"] = f"map{args.level_map}"
-    elif getattr(args, "stored_map", None):
-        summary["level_map"] = args.stored_map
+        if args.gate8:
+            summary["gate8"] = args.gate8
+    else:
+        if getattr(args, "stored_map", None):
+            summary["level_map"] = args.stored_map
+        if getattr(args, "stored_gate", None):
+            summary["gate8"] = args.stored_gate
     print(json.dumps(summary))
     if args.out:
         with open(args.out, "w") as f:
@@ -362,7 +379,7 @@ def write_md(res, label, summary, path):
     g = summary["groups"]
     c1 = summary["geo_mean_contacts_once"]
     host = ("round-2 host: host fix with pressure positivity and the floor relaxation, Mach guard; "
-            + summary.get("level_map", "map2")
+            + summary.get("level_map", "map2") + (f", gate8 {summary['gate8']:g}" if summary.get("gate8") else "")
             if has_front else "host fix, Mach guard")   # only round 2 has the control LW+s2f0.85
     if summary.get("fct_relax"):
         host += (f"; FCT bounds relaxed at smooth extrema, kappa {summary['fct_relax']['kappa']:g}, sigma "

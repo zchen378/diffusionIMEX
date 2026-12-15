@@ -28,10 +28,14 @@ run's configuration, which a resume must have, and a fingerprint of the training
 versions, whose change is reported, not refused; a resume.pkl written before these records is resumed unchecked, with
 a warning). A fresh run refuses a --out that holds a run (its config.json), unless --overwrite replaces it.
 
---round 4 (learned/ROUND4.md): round 3 with five changes.
+--round 4 (learned/ROUND4.md): round 3 with six changes.
   * A ninth input, the resolution feature x8 (SPEC section 2): the 9-32-32-2 network (--features 8: without it).
-  * The level acts over the whole exact band (map3, SPEC section 14; --level-map 2: round 3's mapping), so that the
-    network can add dissipation at stagnation, where the round-3 level did nothing up to its midpoint.
+  * The level is a floor on the dissipation (map4, SPEC section 15): it acts at stagnation, where the round-3 level
+    did nothing up to its midpoint, and it changes nothing where the frontier's own dissipation exceeds the floor.
+    --level-map 3 is the first round-4 mapping (map3, SPEC section 14: linear over the whole band; run r4a), 2 is
+    round 3's.
+  * The network's deviation from the corner is scaled by min(1, x8 / 0.4) (--gate8, SPEC section 15): where the
+    density profile is resolved the dose is S2MAX.
   * The FCT bounds relaxed at smooth extrema are part of the host (--fct-relax 0.25 by default; SPEC section 13).
   * A fifth bucket, long200: collisions run for 360 steps (the others: 60 to 120), with half the batch, pool and
     validation set (LONG_MIX: stagnation problems, near-stagnation problems, general collisions, and a few general
@@ -665,13 +669,27 @@ def adam_init(params):
     return dict(m=z, v=z, t=0)
 
 
-def adam_update(params, grads, st, lr, b1=0.9, b2=0.999, eps=1e-8):
+def adam_update(params, grads, st, lr, b1=0.9, b2=0.999, eps=1e-8, scale=None):
+    """One Adam step. scale (a tree like params, or None): each parameter's step is multiplied by its entry; Adam's
+    step does not depend on the size of a parameter's gradient, so with a weight w = scale w' this is Adam on w' (up
+    to eps), i.e. on a network whose input is multiplied by scale (--in-scale)."""
     t = st["t"] + 1
     m = jax.tree_util.tree_map(lambda m, g: b1 * m + (1 - b1) * g, st["m"], grads)
     v = jax.tree_util.tree_map(lambda v, g: b2 * v + (1 - b2) * g * g, st["v"], grads)
     c1, c2 = 1 - b1 ** t, 1 - b2 ** t
-    params = jax.tree_util.tree_map(lambda p, m, v: p - lr * (m / c1) / (jnp.sqrt(v / c2) + eps), params, m, v)
+    if scale is None:
+        params = jax.tree_util.tree_map(lambda p, m, v: p - lr * (m / c1) / (jnp.sqrt(v / c2) + eps), params, m, v)
+    else:
+        params = jax.tree_util.tree_map(lambda p, m, v, sc: p - lr * sc * (m / c1) / (jnp.sqrt(v / c2) + eps),
+                                        params, m, v, scale)
     return params, dict(m=m, v=v, t=t)
+
+
+def first_layer_scale(in_scale, in_spread, n_hidden, seed):
+    """--in-scale, --in-spread: the factors of the first-layer weights, one per (input, hidden unit):
+    in_scale[i] 10^(in_spread[i] u), u uniform in [-1/2, 1/2] per entry (a stream of its own, from the seed)."""
+    u = np.random.default_rng([seed, 78]).uniform(-0.5, 0.5, size=(len(in_scale), n_hidden))
+    return np.asarray(in_scale)[:, None] * 10.0 ** (np.asarray(in_spread)[:, None] * u)
 
 
 def lr_at(it, iters, lr, warm=30, final=0.05):
@@ -715,8 +733,9 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--round", type=int, choices=(1, 2, 3, 4), default=3,
-                    help="4: round 3 with the resolution feature x8, the level over the whole band (map3), the relaxed "
-                         "FCT bounds, more stagnation problems and early clipping; 3: round 2 with clamp_grad=pass, the "
+                    help="4: round 3 with the resolution feature x8, the level as a dissipation floor (map4), the "
+                         "gate on the deviation from the corner, the relaxed FCT bounds, a long-horizon bucket of "
+                         "collisions and early clipping; 3: round 2 with clamp_grad=pass, the "
                          "periodic mix with 1-3 low modes and the Riemann mix with stagnation problems; 2: round-2 "
                          "host, map2, round-2 data and loss, selection set; 1: reproduces round 1")
     ap.add_argument("--clamp-grad", choices=("exact", "pass"), default=None,
@@ -730,10 +749,35 @@ def main():
     ap.add_argument("--features", type=int, choices=(8, 9), default=None,
                     help="rounds 2-4: the network's inputs: 8 (x0..x7), or 9 with the resolution feature x8 (default "
                          "9 in round 4, 8 before)")
-    ap.add_argument("--level-map", type=int, choices=(2, 3), default=None,
-                    help="rounds 2-4: the level mapping: 2 (map2: the host level at a = 0) or 3 (map3: linear over the "
-                         "whole band, live at stagnation; default in round 4)")
+    ap.add_argument("--level-map", type=int, choices=(2, 3, 4), default=None,
+                    help="rounds 2-4: the level mapping: 2 (map2: the host level at a = 0), 3 (map3: linear over the "
+                         "whole band, live at stagnation) or 4 (map4: a floor on the dissipation, on an exponential "
+                         "scale; default in round 4)")
+    ap.add_argument("--gate8", type=float, default=None,
+                    help="rounds 2-4, with --features 9: the deviation of the network outputs from the corner is "
+                         "scaled by min(1, x8 / this) (twin Opts.gate8; 0: no gate; default 0.4 with map4 in round "
+                         "4, 0 otherwise)")
     ap.add_argument("--no-clip-early", action="store_true", help="round 4: without --clip-early, its default there")
+    ap.add_argument("--in-scale", default=None,
+                    help="rounds 2-4: scales of the network inputs, one per feature, comma separated (e.g. "
+                         "10,200,200,200,4,4,4,4,6 for x0..x8). The initial first-layer weights of input i are "
+                         "multiplied by its scale and their Adam steps too, which is training on the inputs "
+                         "scale_i x_i with the weights file holding the plain network (first_layer_scale). Without "
+                         "it (runs up to r4c) the weights of every input start at about 0.18 and move by the learning "
+                         "rate, so jump features of 1e-3..1e-2 (x1, x2, x3) reach the hidden layer as 1e-3")
+    ap.add_argument("--in-spread", default=None,
+                    help="with --in-scale: per feature, the decades over which the scale varies from hidden unit to "
+                         "hidden unit (log-uniform about the feature's scale, drawn from the seed; default 0 for "
+                         "every feature), for features with a wide range of magnitudes")
+    ap.add_argument("--hidden-bias", type=float, default=0.0,
+                    help="rounds 2-4: the initial biases of the hidden layers are uniform in [-this, this] (drawn "
+                         "from the seed; default 0, the biases of netio.init_lw), so that the hidden units switch at "
+                         "different input values from the start")
+    ap.add_argument("--feat-grad", choices=("exact", "frozen"), default="exact",
+                    help="rounds 2-4: twin Opts.feat_grad: 'frozen' takes no derivative through the network inputs "
+                         "(the loss gradient is then the effect of each step's dose with the later doses held "
+                         "fixed); with scaled inputs the derivative through the smoothness and jump features is what "
+                         "explodes")
     ap.add_argument("--init-from", default=None,
                     help="start from these weights (netio format, read as host1d/ldo_net.hpp reads it, the sizes "
                          "of netio.SIZES; not a file this run or a --resume of it overwrites or deletes in --out, nor "
@@ -791,8 +835,8 @@ def main():
     args = ap.parse_args()
     rnd = args.round
     if rnd == 1 and (args.clamp_grad is not None or args.periodic is not None or args.riemann is not None
-                     or args.features is not None or args.level_map is not None):
-        ap.error("--clamp-grad, --periodic, --riemann, --features and --level-map apply to rounds 2 to 4")
+                     or args.features is not None or args.level_map is not None or args.gate8 is not None):
+        ap.error("--clamp-grad, --periodic, --riemann, --features, --level-map and --gate8 apply to rounds 2 to 4")
     if args.clamp_grad is None:
         args.clamp_grad = "pass" if rnd >= 3 else "exact"
     if args.no_clip_early and (rnd < 4 or args.clip_early):
@@ -805,7 +849,12 @@ def main():
         args.sel_set = "disjoint4" if rnd >= 4 else "disjoint"
     # (not written back into args: the configurations of the runs before these options have no such keys)
     n_feat = args.features if args.features is not None else (9 if rnd >= 4 else 8)
-    level_map = args.level_map if args.level_map is not None else (3 if rnd >= 4 else 2)
+    level_map = args.level_map if args.level_map is not None else (4 if rnd >= 4 else 2)
+    gate8 = args.gate8 if args.gate8 is not None else (0.4 if (rnd >= 4 and level_map == 4 and n_feat == 9) else 0.0)
+    if not (math.isfinite(gate8) and gate8 >= 0.0):
+        ap.error("--gate8 must be finite and >= 0")
+    if gate8 > 0.0 and n_feat != 9:
+        ap.error("--gate8 needs --features 9 (the gate is a function of x8)")
     sizes_net = netio.SIZES9 if n_feat == 9 else netio.SIZES
     if args.resume and args.overwrite:
         ap.error("--overwrite and --resume exclude each other (resume a run started with --overwrite without it)")
@@ -856,6 +905,28 @@ def main():
     if args.buckets is None:
         args.buckets = ",".join(known)
     init_values = [v for v in (args.init_bias, args.init_bias_s2, args.init_gain) if v is not None]
+    in_scale = in_spread = None
+    if args.in_scale is not None or args.in_spread is not None or args.hidden_bias != 0.0 or args.feat_grad != "exact":
+        if rnd == 1:
+            ap.error("--in-scale, --in-spread, --hidden-bias and --feat-grad apply to rounds 2 to 4")
+        if args.init_from and (args.in_scale is not None or args.hidden_bias != 0.0):
+            ap.error("--in-scale and --hidden-bias shape the initial network: not with --init-from")
+        if args.in_spread is not None and args.in_scale is None:
+            ap.error("--in-spread needs --in-scale")
+        if not (math.isfinite(args.hidden_bias) and args.hidden_bias >= 0.0):
+            ap.error("--hidden-bias must be finite and >= 0")
+        try:
+            if args.in_scale is not None:
+                in_scale = [float(v) for v in args.in_scale.split(",")]
+                in_spread = [float(v) for v in args.in_spread.split(",")] if args.in_spread is not None \
+                    else [0.0] * len(in_scale)
+        except ValueError:
+            ap.error("--in-scale and --in-spread are comma-separated numbers")
+        if in_scale is not None and (len(in_scale) != n_feat or len(in_spread) != n_feat
+                                     or not all(math.isfinite(v) and v > 0.0 for v in in_scale)
+                                     or not all(math.isfinite(v) and 0.0 <= v <= 4.0 for v in in_spread)):
+            ap.error(f"--in-scale needs {n_feat} finite numbers > 0 (one per feature), --in-spread {n_feat} numbers "
+                     f"in [0, 4]")
     for bad, msg in (   # invalid values, refused before anything is written (most would fail only later)
             (args.batch % n_dev, f"--batch must be a multiple of the number of devices, {n_dev} (XLA_FLAGS)"),
             (any(n not in known for n in args.buckets.split(",")),
@@ -901,7 +972,9 @@ def main():
     def host(o):   # the run's host: the round-2 host, with the relaxed FCT bounds if asked (SPEC section 13)
         return dataclasses.replace(o, **relax) if relax else o
     opts_net = OPTS_NET if rnd == 1 else host(T.Opts(dose="net", map2=(level_map == 2), map3=(level_map == 3),
-                                                     clamp_grad=args.clamp_grad, **T.HOST_FIX2))
+                                                     map4=(level_map == 4), gate8=gate8,
+                                                     clamp_grad=args.clamp_grad, feat_grad=args.feat_grad,
+                                                     **T.HOST_FIX2))
     opts_lw = OPTS_LW if rnd == 1 else host(OPTS_LW2)
     base_opts = (BASELINES if rnd == 1 else {k: host(v) for k, v in BASELINES2.items()})[args.baseline]
     rho_w = (rnd >= 2)
@@ -915,6 +988,10 @@ def main():
             d.pop("fct_relax", None), d.pop("fct_relax_ratio", None)
         if not o.map3:
             d.pop("map3", None)
+        if not o.map4:
+            d.pop("map4", None)
+        if not o.gate8:
+            d.pop("gate8", None)
         return d
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
                opts_net=opts_dict(opts_net), opts_base=opts_dict(base_opts), sizes=sizes_net)
@@ -1060,8 +1137,21 @@ def main():
         params = T.as_params(resume["params"])   # set again below with the rest of the state
     else:
         init = netio.init_lw9 if n_feat == 9 else netio.init_lw
-        params = T.as_params(init(seed=args.seed, out_bias=(args.init_bias, args.init_bias_s2),
-                                  out_gain=args.init_gain))
+        layers0 = init(seed=args.seed, out_bias=(args.init_bias, args.init_bias_s2), out_gain=args.init_gain)
+        if in_scale is not None:   # the first layer on the scaled inputs
+            layers0[0] = (layers0[0][0] * first_layer_scale(in_scale, in_spread, layers0[0][0].shape[1], args.seed),
+                          layers0[0][1])
+        if args.hidden_bias > 0.0:
+            rb = np.random.default_rng([args.seed, 77])
+            for l in range(len(layers0) - 1):
+                layers0[l] = (layers0[l][0], rb.uniform(-args.hidden_bias, args.hidden_bias, layers0[l][1].shape))
+        params = T.as_params(layers0)
+    # --in-scale: the Adam steps of the first-layer weights carry the scale of their input
+    step_scale = None
+    if in_scale is not None:
+        step_scale = jax.tree_util.tree_map(jnp.ones_like, params)
+        step_scale[0] = (jnp.asarray(first_layer_scale(in_scale, in_spread, params[0][0].shape[1], args.seed)),
+                         step_scale[0][1])
     st = adam_init(params)
     rng = np.random.default_rng(12345 + args.seed)
     if resume:
@@ -1194,7 +1284,7 @@ def main():
                 g_tot = T.clip_by_global_norm(g_tot, cap)
                 rec["clipped"] = round(gn / cap, 2)
         norms.append(min(gn, cap) if args.clip_early and len(norms) >= 1 else gn)
-        params, st = adam_update(params, g_tot, st, lr)
+        params, st = adam_update(params, g_tot, st, lr, scale=step_scale)
         rec["time"] = round(time.time() - t0, 1)
         emit(rec)
         if it % args.val_every == 0 or it == args.iters:

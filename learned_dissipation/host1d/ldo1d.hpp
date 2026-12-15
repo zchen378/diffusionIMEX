@@ -70,6 +70,8 @@ constexpr int kDumpFields = 15;  // per-face dump record: f, x0..x7, a, s2, alph
                                  // network x8 is appended (kDumpFields + 1 doubles per face, Ctx::dump_fields)
 constexpr double kX8Octaves = 10.0;          // x8 falls from 1 to 0 over this many octaves of sin^2(k dx / 2)
 constexpr double kX8Floor = 1.0 / 1024.0;    // 2^-kX8Octaves: x8 = 0 at and below it (100 cells per wavelength)
+constexpr double kMu4Kappa = 6.0;            // map4 (section 15): the level is a dissipation floor on an exponential
+                                             // scale, MU4(a) = expm1(kappa (a + 1) / 2) / expm1(kappa)
 
 struct Params {
     imex1d::Params host;        // dx, eps, cfl, bc, closure, picard, gmres settings (host.mec must stay false)
@@ -98,6 +100,12 @@ struct Params {
     bool map3 = false;                    // dose=net: the round-4 mapping (section 14): map2 with the level linear
                                           // over the whole exact band, mu = mu_lo + (a + 1)/2 (mu_top - mu_lo), so that
                                           // it acts from the frontier on also at stagnation (nu = 0); excludes map2
+    bool map4 = false;                    // dose=net (section 15): map2 with the level as a floor on the dissipation,
+                                          // mu = clamp(MU4(a), mu_lo, mu_top): where the frontier's own dissipation
+                                          // exceeds the floor the level changes nothing; excludes map2 and map3
+    double gate8 = 0.0;                   // dose=net with map2|map3|map4 and a 9-input network (section 15): the
+                                          // deviation of the outputs from the corner is scaled by min(1, x8 / gate8)
+                                          // (0: no gate)
     double s2_frontier = std::numeric_limits<double>::quiet_NaN();   // doses host|lw|lxf|const: s2 = c (1 - x0^2)
                                           // on the exact set, mu raised to mu_min(x0, s2) (NaN: off)
     // FCT bounds at smooth extrema (learned/SPEC.md, section 13)
@@ -145,7 +153,7 @@ inline ldo::bands1::Band band_capped(double nu, double s2) {
 // True if the dose uses the round-2 mapping on the exact joint set (section 12; the twin's _exact_map): the network
 // dose with map2, or the constant control s2f.
 inline bool exact_map(const Params& P) {
-    return (P.dose == Dose::net && (P.map2 || P.map3)) || !std::isnan(P.s2_frontier);
+    return (P.dose == Dose::net && (P.map2 || P.map3 || P.map4)) || !std::isnan(P.s2_frontier);
 }
 
 // Upper edge of the admissible band for the coupled step: 1, or the 2-Picard cap (derived for ce=0, s2 in [-2, 0],
@@ -226,6 +234,18 @@ inline void check_config(const Params& P) {
     if (P.map3 && H.picard == 2)
         throw std::invalid_argument("ldo1d: map3 needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)");
     if (P.map2 && P.map3) throw std::invalid_argument("ldo1d: map2 and map3 exclude each other");
+    if (P.map4 && H.picard == 2)
+        throw std::invalid_argument("ldo1d: map4 needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)");
+    if (P.map4 && (P.map2 || P.map3)) throw std::invalid_argument("ldo1d: map4 excludes map2 and map3");
+    if (P.map4 && H.closure == Closure::mk) throw std::invalid_argument("ldo1d: map4 needs the DK closure");
+    if (P.map4 && P.dose != Dose::net)
+        throw std::invalid_argument("ldo1d: map4 is an output mapping of the network dose (dose=net)");
+    if (!(P.gate8 >= 0.0 && std::isfinite(P.gate8)))
+        throw std::invalid_argument("ldo1d: gate8 must be finite and >= 0");
+    if (P.gate8 > 0.0 && !(P.dose == Dose::net && (P.map2 || P.map3 || P.map4)))
+        throw std::invalid_argument("ldo1d: gate8 scales the outputs of the network dose under map2, map3 or map4");
+    if (P.gate8 > 0.0 && P.net && P.net->n_in != kFeaturesMax)
+        throw std::invalid_argument("ldo1d: gate8 needs a network with 9 inputs (the gate is a function of x8)");
     const bool s2f_on = !std::isnan(P.s2_frontier);
     if (s2f_on && !std::isfinite(P.s2_frontier)) throw std::invalid_argument("ldo1d: s2f must be finite");
     if (s2f_on && (P.dose == Dose::net || P.dose == Dose::ev))
@@ -490,6 +510,10 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
     if (use_net && (!P.net || (P.net->n_in != kFeatures && P.net->n_in != kFeaturesMax) || P.net->n_out != 2))
         throw std::invalid_argument("ldo1d: Dose::net needs a network with 8 or 9 inputs and 2 outputs");
     const int nf = use_net ? P.net->n_in : kFeatures;   // 9: with the resolution feature x8
+    const bool gated = use_net && P.gate8 > 0.0;        // section 15
+    if (gated && nf != kFeaturesMax)
+        throw std::invalid_argument("ldo1d: gate8 needs a network with 9 inputs (the gate is a function of x8)");
+    const double mu4_norm = std::expm1(kMu4Kappa);
 
     // local Mach number per cell, M_c = |u_c| / c_c with c_c = sqrt(gamma p_c / (eps rho_c)) (as in run()), for the
     // stability-domain diagnostic (Stats::dom_faces, max_mach); a separate computation, so it changes no result
@@ -571,11 +595,16 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
                 case Dose::net: {
                     double z[2];
                     P.net->eval(x, z);
-                    if (P.map2 || P.map3) {   // section 12: hard clamp of the level (below), the corner at z1 = 0
+                    if (P.map2 || P.map3 || P.map4) {   // section 12: hard clamp of the level, the corner at z1 = 0
                         a = z[0];
+                        double z1 = z[1];
+                        // section 15: the deviation from the corner (a, z1) = (-1, 0) scaled by the gate
+                        const double g8 = gated ? std::min(1.0, x[8] / P.gate8) : 1.0;
+                        if (gated) z1 = g8 * z1;
                         const double n = 1.0 - x[0] * x[0], sc = 0.75 * n, cap = kS2CapFactor * n;
-                        s2 = (z[1] >= 0.0) ? sc + n * z[1] : sc + (sc - kS2Lo) * z[1];
+                        s2 = (z1 >= 0.0) ? sc + n * z1 : sc + (sc - kS2Lo) * z1;
                         s2 = std::min(cap, std::max(kS2Lo, s2));
+                        if (gated) a = g8 * (std::min(1.0, std::max(-1.0, a)) + 1.0) - 1.0;
                     } else {
                         a = std::tanh(z[0]);
                         const double t = std::tanh(z[1]);
@@ -617,6 +646,8 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
             double mu;
             if (use_net && P.map3)   // section 14: linear over the whole band, so the level acts at nu = 0 as well
                 mu = std::min(mu_top, mu_lo + (0.5 * (a + 1.0)) * (mu_top - mu_lo));
+            else if (use_net && P.map4)   // section 15: the level is a floor on the dissipation
+                mu = std::min(mu_top, std::max(mu_lo, std::expm1((0.5 * kMu4Kappa) * (a + 1.0)) / mu4_norm));
             else if (use_net) mu = (a <= 0.0) ? mu_lo + (a + 1.0) * (mu_mid - mu_lo) : mu_mid + a * (mu_top - mu_mid);
             else mu = std::min(mu_top, std::max(mu_lo, lam * s_of_level(a, smax, lam, mu_hi)));
             s_eff = mu / lam;

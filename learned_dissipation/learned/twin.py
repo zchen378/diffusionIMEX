@@ -259,6 +259,13 @@ class Opts:
                                   # the whole exact band, mu = mu_lo + (a + 1)/2 (mu_top - mu_lo), so that it acts
                                   # from the frontier on also at stagnation (nu = 0), where map2's level does nothing
                                   # up to a = 0; excludes map2
+    map4: bool = False            # map4=0|1 (round 4; SPEC section 15): the map2 mapping with the level as a floor on
+                                  # the dissipation, mu = clamp(MU4(a), mu_lo, mu_top), MU4 on an exponential scale
+                                  # (0 at a = -1, 1 at a = +1): where the frontier's own dissipation exceeds the
+                                  # floor the level changes nothing; excludes map2 and map3
+    gate8: float = 0.0            # gate8=<x8>: (SPEC section 15) the network's deviation from the corner is scaled by
+                                  # min(1, x8 / gate8): none where the density profile is resolved (x8 = 0), all of
+                                  # it from x8 = gate8 on. 0: no gate. Needs a 9-input network and map2, map3 or map4
     clamp_grad: str = "exact"     # training only, forward values identical (no C++ key; SPEC section 12): reverse-mode
                                   # derivative of the two clamps of the map2 mapping. exact: the clamp's own (0
                                   # outside); pass: straight-through toward the inside (a gradient that would move the
@@ -295,17 +302,22 @@ class Opts:
         # SPEC section 11 (the parameters are checked whether or not positivity is on; non-finite p_eps and M0 are
         # refused as well)
         # SPEC section 12 (refused whether or not the option would act)
-        if (self.map2 or self.map3) and int(self.picard) == 2:
-            raise ValueError("map2 and map3 need picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)")
-        if (self.map2 or self.map3) and self.dose != "net":
-            raise ValueError("map2 and map3 are output mappings of the network dose (dose='net'); the constant "
+        mapped = self.map2 or self.map3 or self.map4
+        if mapped and int(self.picard) == 2:
+            raise ValueError("map2, map3 and map4 need picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)")
+        if mapped and self.dose != "net":
+            raise ValueError("map2, map3 and map4 are output mappings of the network dose (dose='net'); the constant "
                              "control on the exact joint set is s2_frontier")
-        if self.map2 and self.map3:
-            raise ValueError("map2 and map3 exclude each other")
+        if int(bool(self.map2)) + int(bool(self.map3)) + int(bool(self.map4)) > 1:
+            raise ValueError("map2, map3 and map4 exclude each other")
+        if not (math.isfinite(float(self.gate8)) and float(self.gate8) >= 0.0):
+            raise ValueError(f"gate8 must be finite and >= 0 (got {self.gate8!r})")
+        if float(self.gate8) > 0.0 and not (self.dose == "net" and mapped):
+            raise ValueError("gate8 scales the outputs of the network dose under map2, map3 or map4")
         if self.clamp_grad not in ("exact", "pass"):
             raise ValueError(f"clamp_grad must be 'exact' or 'pass' (got {self.clamp_grad!r})")
-        if self.clamp_grad == "pass" and not (self.dose == "net" and (self.map2 or self.map3)):
-            raise ValueError("clamp_grad='pass' applies to the clamps of the map2 / map3 mapping (dose='net')")
+        if self.clamp_grad == "pass" and not (self.dose == "net" and mapped):
+            raise ValueError("clamp_grad='pass' applies to the clamps of the map2 / map3 / map4 mapping (dose='net')")
         if self.s2_frontier is not None:
             c = float(self.s2_frontier)
             if not math.isfinite(c):
@@ -432,6 +444,10 @@ def parse_keys(keys):
         o["map2"] = kv.pop("map2") != "0"
     if "map3" in kv:                                  # SPEC section 14
         o["map3"] = kv.pop("map3") != "0"
+    if "map4" in kv:                                  # SPEC section 15
+        o["map4"] = kv.pop("map4") != "0"
+    if "gate8" in kv:
+        o["gate8"] = float(kv.pop("gate8"))
     if "s2f" in kv:
         v = _strtod("s2f", kv.pop("s2f"))
         if not math.isfinite(v):
@@ -681,6 +697,43 @@ def _clamp_pass_bwd(res, g):
 clamp_pass.defvjp(_clamp_pass_fwd, _clamp_pass_bwd)
 
 
+MU4_KAPPA = 6.0                  # ldo1d kMu4Kappa (SPEC section 15): the level of map4 is a dissipation floor
+MU4_NORM = math.expm1(MU4_KAPPA)  # MU4(a) = expm1(kappa (a + 1) / 2) / expm1(kappa): 0 at a = -1, 1 at a = +1
+MU4_A_PASS = -0.9                # floor_pass: an inactive floor may ask for dissipation only below this level
+MU4_PASS = math.expm1((0.5 * MU4_KAPPA) * (MU4_A_PASS + 1.0)) / MU4_NORM   # = MU4(-0.9) = 8.7e-4
+
+
+@jax.custom_vjp
+def floor_pass(m, lo, hi):
+    """min(hi, max(lo, m)), the floor of map4 (SPEC section 15; the same operations as the plain clamps, so the same
+    values bit for bit). Reverse-mode derivative (Opts.clamp_grad = 'pass'; training only; no JVP rule):
+    - lo <= m <= hi (the floor is active): the cotangent g goes to m;
+    - m < lo (the frontier's own dissipation exceeds the floor): lo receives g; m receives min(g, 0), a request for
+      more dissipation, only while m < MU4_PASS (the level below -0.9, a floor below 8.7e-4), and nothing otherwise.
+      So a face can bring its level back from the frontier to where the floor acts on gas nearly at rest (nu < 0.03),
+      and no further: clamp_pass here let every face whose error would fall with more dissipation raise the output
+      of the shared network, whatever its nu, and the floor went to 0.2 at every face within 45 iterations (run
+      r4b_pass, learned/ROUND4.md);
+    - m > hi: hi receives g, m receives max(g, 0).
+    lo and hi have the shape of m."""
+    return jnp.minimum(hi, jnp.maximum(lo, m))
+
+
+def _floor_pass_fwd(m, lo, hi):
+    return jnp.minimum(hi, jnp.maximum(lo, m)), (m, lo, hi)
+
+
+def _floor_pass_bwd(res, g):
+    m, lo, hi = res
+    below, above = m < lo, m > hi
+    ask = jnp.where(m < MU4_PASS, jnp.minimum(g, 0.0), 0.0)
+    gm = jnp.where(below, ask, jnp.where(above, jnp.maximum(g, 0.0), g))
+    return gm, jnp.where(below, g, 0.0), jnp.where(above, g, 0.0)
+
+
+floor_pass.defvjp(_floor_pass_fwd, _floor_pass_bwd)
+
+
 def mlp(x, layers):
     """SPEC section 3: h_{l+1} = tanh(b_l + h_l W_l) (hidden), z = b_{L-1} + h_{L-1} W_{L-1}."""
     h = x
@@ -821,7 +874,7 @@ S2_CAP = BJ.S2_CAP_FACTOR        # ldo1d kS2CapFactor = 1.45: s2 <= 1.45 (1 - x0
 
 def _exact_map(opts):
     """True if the dose uses the round-2 mapping on the exact joint set (SPEC section 12)."""
-    return (opts.dose == "net" and (opts.map2 or opts.map3)) or opts.s2_frontier is not None
+    return (opts.dose == "net" and (opts.map2 or opts.map3 or opts.map4)) or opts.s2_frontier is not None
 
 
 def _s2_range(x0, opts):
@@ -870,16 +923,27 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
         if params is None:
             raise ValueError("dose 'net' needs the network parameters (params = as_params(layers))")
         z = mlp(feats, params)
-        if opts.map2 or opts.map3:   # SPEC section 12: the level clamped below, s2 piecewise linear, corner at z1 = 0
-            a = z[:, 0]
+        if opts.map2 or opts.map3 or opts.map4:   # SPEC section 12: the level clamped below, s2 piecewise linear,
+            a = z[:, 0]                           # corner at z1 = 0
+            z1 = z[:, 1]
+            gated = float(opts.gate8) > 0.0
+            if gated:   # SPEC section 15: the deviation from the corner (a, z1) = (-1, 0) scaled by the gate
+                if n_feat != 9:
+                    raise ValueError("gate8 needs a network with 9 inputs (the gate is a function of x8)")
+                g8 = jnp.minimum(1.0, lax.stop_gradient(feats[:, 8]) / float(opts.gate8))
+                z1 = g8 * z1
             n = 1.0 - x0 * x0
             sc = 0.75 * n
-            s2 = jnp.where(z[:, 1] >= 0.0, sc + n * z[:, 1], sc + (sc - S2_LO) * z[:, 1])
+            s2 = jnp.where(z1 >= 0.0, sc + n * z1, sc + (sc - S2_LO) * z1)
             if opts.clamp_grad == "pass":   # the same clamps (values bit for bit), straight-through toward the inside
                 a = clamp_pass(a, jnp.full_like(a, -1.0), jnp.full_like(a, 1.0))
                 s2 = clamp_pass(s2, jnp.full_like(s2, S2_LO), S2_CAP * n)
             else:
                 s2 = jnp.minimum(S2_CAP * n, jnp.maximum(S2_LO, s2))
+                if gated:   # (without the gate the clamp of a is the common one below)
+                    a = jnp.minimum(1.0, jnp.maximum(-1.0, a))
+            if gated:
+                a = g8 * (a + 1.0) - 1.0
         else:
             a = jnp.tanh(z[:, 0])
             t = jnp.tanh(z[:, 1])
@@ -903,6 +967,12 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
         mu_mid = jnp.minimum(mu_top, jnp.maximum(lo, x0))
         if opts.dose == "net" and opts.map3:   # SPEC section 14: linear over the whole band, live at stagnation
             mu = jnp.minimum(mu_top, lo + (0.5 * (a + 1.0)) * (mu_top - lo))
+        elif opts.dose == "net" and opts.map4:   # SPEC section 15: the level is a floor on the dissipation
+            m = jnp.expm1((0.5 * MU4_KAPPA) * (a + 1.0)) / MU4_NORM
+            if opts.clamp_grad == "pass":
+                mu = floor_pass(m, lo, mu_top)
+            else:
+                mu = jnp.minimum(mu_top, jnp.maximum(lo, m))
         elif opts.dose == "net":
             mu = jnp.where(a <= 0.0, lo + (a + 1.0) * (mu_mid - lo), mu_mid + a * (mu_top - mu_mid))
         else:

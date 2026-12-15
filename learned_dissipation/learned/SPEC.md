@@ -8,8 +8,10 @@ Round 1 learns two channels per face: the dissipation level `a` and the dispersi
 Round 2 adds pressure positivity with a floor relaxation (section 11) and the output mapping on the exact joint set
 (section 12). Round 3 changes the training (one training-only derivative of the twin, section 12) and adds an optional
 relaxation of the FCT bounds at smooth extrema (section 13). Round 4 gives the network a ninth input, the resolution
-feature `x8` (section 2), and a level mapping that acts over the whole band (section 14); its host includes the relaxed
-FCT bounds. Everything learned runs on the first-order host with the host fix
+feature `x8` (section 2), and a level mapping that acts at rest as well: first linear over the whole band (section 14),
+then, for the networks of the round, as a floor on the dissipation with a gate that removes the network's deviation
+from the corner where the density profile is resolved (section 15); its host includes the relaxed FCT bounds.
+Everything learned runs on the first-order host with the host fix
 (`ce=1 jacobi=1 warm=1 picard=3`) and its Mach guard (section 4), which is on by default with the host fix.
 
 ## 1. Face stencil and primitive values
@@ -1002,7 +1004,7 @@ bounds of section 13 (sigma 1/2). Round-4 networks are trained and evaluated on 
 ### Twin
 
 `Opts.map3`; the level formula with the same operations in the same order. `Opts.clamp_grad = 'pass'` (section 12)
-applies with `map2` or `map3`. The number of features follows the network (`twin.features(..., n_feat)`), and the dump
+applies with `map2`, `map3` or `map4` (section 15). The number of features follows the network (`twin.features(..., n_feat)`), and the dump
 of `step(..., diag=True)` has 16 fields with a 9-input network (`DUMP_FIELDS9`).
 
 ### Tests
@@ -1026,4 +1028,114 @@ of `step(..., diag=True)` has 16 fields with a 9-input network (`DUMP_FIELDS9`).
   - the level on uniform states with constant-output networks: the band's lower edge at `a = -1` (Psi = 0), its upper
     end at `a = +1`, linear between (27 states; to 2e-16), and `mu = (a + 1) / 2` at rest;
   - S2MAX reproduced by the corner network to 1e-12 (sod, smooth; converged solves);
+  - the refusals.
+
+## 15. Level as a dissipation floor, and the resolution gate (round 4)
+
+The mapping of section 14 makes the level act at rest, but it acts everywhere, and strongly: its slope is
+`(mu_top - mu_lo) / 2`, about 1/2 at small `nu`. On the plateau behind a shock of a collision (`nu = 0.075`, frontier
+`mu_lo = nu^2 = 0.0056`) a level of `a = -0.96` already adds `mu = 0.02`, four times the frontier's dissipation, and a
+network cannot hold its output to a few hundredths over a whole plateau. The network trained under map3 (run
+`r4a_map3`, `learned/ROUND4.md`) learned the dissipation that the gas at rest behind a symmetric collision needs, and
+with it lost on resolved waves, slow contacts and the plateaus of asymmetric collisions.
+
+Two changes confine the network. The level becomes a floor on the dissipation, on a scale that resolves small values.
+And a gate removes the network's deviation from the corner where the density profile is resolved.
+
+### Mapping (`map4=1`)
+
+Key `map4=1`: C++ `Params::map4`, twin `Opts.map4`; default 0. It applies to `dose=net` and replaces `map2` and `map3`.
+Everything of section 12 holds unchanged (the s2 range and mapping with the corner at `z1 = 0`, the hard clamp
+`a = clamp(z0, -1, 1)`, the band `[mu_lo, mu_top]` from `band_capped`, the startup steps) except the level:
+
+    MU4(a) = expm1(kappa (a + 1) / 2) / expm1(kappa),      kappa = 6   (`kMu4Kappa`, `MU4_KAPPA`)
+    mu     = min(mu_top, max(mu_lo, MU4(a))),               s_eff = mu / lam
+
+evaluated as `expm1((0.5 kappa) (a + 1.0)) / expm1(kappa)` with `expm1` of the C library (the twin: `jnp.expm1`, which
+may differ from it in the last place).
+
+| a      | -1 | -0.9    | -0.8    | -0.6    | -0.4    | -0.2    | 0       | 0.2     | 0.5    | 0.8    | 1 |
+|--------|----|---------|---------|---------|---------|---------|---------|---------|--------|--------|---|
+| MU4(a) | 0  | 0.00087 | 0.00204 | 0.00577 | 0.01255 | 0.02491 | 0.04743 | 0.08846 | 0.2212 | 0.5477 | 1 |
+
+- **The level is a lower bound on the dissipation, not a position in the band.** `MU4(a)` does not depend on the face.
+  Where the frontier's own dissipation `mu_lo` is at least `MU4(a)`, the face keeps the frontier's level bit for bit.
+  So a level `a = -0.2` (floor 0.025) changes the faces with `nu < 0.158` at the corner and no other.
+- **Ends.** `a = -1` gives `MU4 = 0`, the frontier at every face. `a = +1` gives `MU4 = 1 >= mu_top` (`mu_upper = 1`
+  with 3 Picard iterations), the top of the band at every face. At rest (`mu_lo = 0`, `mu_top = 1`) `mu = MU4(a)`:
+  measured in the C++ on a uniform state at rest, `a` = -1, -0.9, -0.6, -0.2, 0, 0.5, 1 give `mu` = 2.5e-29, 0.00087,
+  0.00577, 0.0249, 0.0474, 0.2212, 1.
+- **Scale.** The slope at `a = -1` is `kappa / (2 expm1(kappa)) = 0.0075`, against 0.5 under map3 at rest: a change of
+  the output by 0.04 moves the floor by 3e-4 there. Half of the range of `a` covers floors up to 0.047.
+- **The corner is unchanged.** `z = (-1, 0)` gives `(mu, s2) = (mu_lo, s2_c)`, so the 9-input corner network is S2MAX
+  to round-off per step (final states within 6e-14 on sod and smooth with converged pressure solves, with the gate
+  below as well).
+- **The same admissible set.** The pairs `(mu, s2)` that map4 can reach are those of map2 and map3: for every `s2` of
+  the mapped range, `mu` in `[mu_lo, mu_top]`. Admissibility, `viol_joint`, the validated stability domain and the
+  Mach guard carry over unchanged.
+
+### Gate (`gate8=<g>`)
+
+Key `gate8=<g>`: C++ `Params::gate8`, twin `Opts.gate8`; default 0, no gate. It applies to `dose=net` with `map2`,
+`map3` or `map4` and a 9-input network. With `x8` the resolution feature of section 2 and `(z0, z1)` the network
+outputs:
+
+    g8 = min(1, x8 / g)
+    z1 <- g8 z1                                    (then the s2 of section 12 from this z1)
+    a  <- g8 (clamp(z0, -1, 1) + 1) - 1            (then the level mapping from this a)
+
+- **Closed gate.** Where `x8 = 0` the dose is the corner exactly, `(a, s2) = (-1, 0.75 (1 - x0^2))`, whatever the
+  network says: on resolved profiles (100.5 cells per wavelength and more), linear ramps and constant states. A random
+  network on a wave of 200 cells per wavelength writes the output file of S2MAX in the C++ (83 steps, bit for bit).
+- **Open gate.** From `x8 = g` on the outputs are the network's. With `g = 0.4` that is 25 cells per wavelength and
+  fewer, and the face of a jump between two constant states with the two faces on either side of it (`x8` = 1, 0.95,
+  0.9, 0.95, 1 there; 0 from the third face on). Between, the deviation from the corner scales linearly in `x8`.
+- **The dumped level** (field `a`, `Stats::sum_a`) is the gated one.
+- `x8` carries no derivative in the gate, as in the network input (the twin: `stop_gradient`).
+
+The round-4 networks are trained and run with `map4=1 gate8=0.4` (`train.py --round 4`; `evaluate.py --round 4`
+defaults; `--level-map`, `--gate8` for others).
+
+Refused (`check_config`, `Opts.validate`):
+- `map4=1` with `picard=2`, with `closure=mk`, with any dose other than `net`, with `map2=1` or `map3=1`;
+- `gate8` negative, NaN or infinite; `gate8 > 0` without a mapped network dose (`dose=net` with `map2`, `map3` or
+  `map4`); `gate8 > 0` with an 8-input network (C++: `check_config` when the network is set, exit status 2; twin: when
+  the flux is evaluated, since `Opts` does not hold the network).
+
+### Twin
+
+`Opts.map4`, `Opts.gate8`; the same operations in the same order. Under `Opts.clamp_grad = 'pass'` (training only):
+- the clamp of `z0` is `clamp_pass` as in section 12, applied before the gate, so the derivative with respect to `z0`
+  and `z1` carries the factor `g8`, and is zero where the gate is closed;
+- the floor is `mu = floor_pass(MU4(a), mu_lo, mu_top)`, with the values of the plain clamps and this derivative:
+  - where the floor is active (`mu_lo <= MU4(a) <= mu_top`), the plain one;
+  - where `MU4(a) < mu_lo`, the derivative reaches `a` only if it asks for more dissipation, and only while
+    `a < -0.9` (`MU4_A_PASS`; a floor below 8.7e-4). Above that level an inactive floor gets no derivative.
+  - So a face can bring its level back from the frontier to -0.9, where the floor acts on gas nearly at rest
+    (`nu < 0.03`), and from there on a floor moves only where it acts.
+  - With `clamp_pass` in its place, every face whose error would fall with more dissipation raised the output of the
+    shared network, whatever its `nu`, with nothing pushing back before the floor reached that face. In run
+    `r4b_pass` the floor was 0.2 at every face with an open gate after 45 iterations (`learned/ROUND4.md`).
+
+### Tests
+
+- **Golden test (part 10).** The cases of section 14 once more with `map4=1 gate8=0.4` (`net9` on the seven tests,
+  the corner network on sod and smooth): teacher forcing and the dump as in part 2.
+  - The op-by-op evaluation takes `expm1` from the C library, as the C++ (`cpp_arithmetic`); it fails if a map4 case
+    does not call it, or another case does.
+  - 10c: the corner network's final state against S2MAX on the same host (C++), under map4 with the gate as well.
+  - 10d: `net9` with `map4=1 gate8=0.4` on a wave of 200 cells per wavelength: `x8 = 0` at every face, the dumped
+    level -1 and s2 the corner exactly, and the final state S2MAX's to 1e-9 in the C++ and in the twin; on a wave of 8
+    cells per wavelength (`x8` about 0.9) the dose leaves the corner.
+- **verify_prototype (check 12).** On the round-4 host:
+  - two random 9-input networks with `map4=1 gate8=0.4` on the cases of check 10: the checks of 11a;
+  - the dumped `(a, s2)` of full runs against `netio.forward` on `x0..x8`, the gate and the mapping above (faces with
+    the gate closed, partly open and open in every run; the corner bit for bit where it is closed);
+  - the level on uniform states with constant-output networks (no gate): `mu = min(mu_top, max(mu_lo, MU4(a)))` to
+    1e-15 at 48 states and 7 levels, the band edges at `a = -1` and `+1`, the frontier's level bit for bit where
+    `MU4(a) <= mu_lo`, the top's where `MU4(a) >= mu_top`; `mu = MU4(a)` at rest;
+  - the gate on uniform states (`x8 = 0`): the corner bit for bit for any constant outputs; a random network on the
+    resolved wave equals S2MAX (converged solves, 1e-12) and differs on the unresolved one; `gate8=0` and `map4=0`
+    write the same output file as no key;
+  - S2MAX reproduced by the corner network under `map4=1 gate8=0.4` to 1e-12 (sod, smooth; converged solves);
   - the refusals.

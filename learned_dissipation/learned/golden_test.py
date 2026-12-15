@@ -1,13 +1,14 @@
-"""Golden test of the learned dose (learned/SPEC.md, sections 10-13): the C++ operator against the JAX twin.
+"""Golden test of the learned dose (learned/SPEC.md, sections 10-15): the C++ operator against the JAX twin.
 
     python learned_dissipation/learned/golden_test.py               # everything (32 min with --workers 2 on 4 cores
                                                                     # that a training run kept busy)
     python learned_dissipation/learned/golden_test.py --skip bench,grad --only sod,blast
         --only <s,...>   run only the cases whose label contains one of the substrings (the LeBlanc check of part 7:
                          label 'leblanc cfl=0.9 N=400 host pos'; part 8: e.g. 'map2', 's2f=', 'netcorner'; part 9:
-                         'fctrelax')
+                         'fctrelax'; part 10: 'net9', 'netcorner9', 'map3', 'map4')
         --skip <part,..> skip parts: cases, upstream, pos (part 7, LeBlanc included), map2 (part 8), relax (part 9),
-                         fourier, matrix, grad (part 5 with 5b, the clamp_grad check), bench
+                         round4 (part 10), fourier, matrix, grad (part 5 with 5b and 5c, the clamp_grad and
+                         floor_pass checks), bench
         --json <file>    where to write every number (default build/golden/golden_results.json)
         --workers <n>    parallel C++ runs (default 3)
 
@@ -196,6 +197,15 @@ status 0 iff every check passes.
    reported: relax_cells, relax_excess and the change of the final density against the plain run.
    Part 5 has a gradient problem with the relaxation ('smooth map2 fctrelax': smooth at cfl 0.4, map2, output biases
    (-0.5, 0.3), kappa = 0.05, where the relaxed bound binds).
+10. Round 4 (SPEC sections 2, 14 and 15) on the round-4 host (FIX2 + fctrelax=0.25), N = 200: the random 9-input
+   network net9 (resolution feature x8) on sod, lax, toro3, smooth (cfl 0.4, 0.95), contact and rptwoshocks at cfl
+   0.25, and the 9-input corner network on sod and smooth, each with map3=1 and with map4=1 gate8=0.4. Every check of
+   parts 2 and 7 (the op-by-op evaluation of a map4 case takes expm1 from the C library, as the C++), and:
+   b. x8 of both implementations on single Fourier modes against 1 + log2(sin^2(pi k / N)) / 10, and mirrored;
+   c. the corner network's final state against S2MAX on the same host (C++), 1e-9;
+   d. the gate: net9 with map4=1 gate8=0.4 on a wave of 200 cells per wavelength is at the corner at every face and
+      gives S2MAX's final state (C++ and twin, 1e-9); on 8 cells per wavelength it leaves the corner;
+   e. the refused map4 and gate8 key sets are refused by both implementations.
 """
 import argparse
 import concurrent.futures as cf
@@ -529,18 +539,22 @@ ROUND4_TESTS = (("sod", "sod", (), None), ("lax", "lax", (), None), ("toro3", "t
                 ("smooth", "smooth", (), 0.4), ("smooth", "smooth", (), 0.95), ("contact", "contact", (), None),
                 ("rptwoshocks", "rptwoshocks", (), 0.25))
 ROUND4_KEYS = ["map3=1", "fctrelax=0.25"]
+# SPEC section 15: the level as a dissipation floor (map4) and the gate on the deviation from the corner (gate8), the
+# mapping of the round-4 networks; the same tests, networks and host
+ROUND4B_KEYS = ["map4=1", "gate8=0.4", "fctrelax=0.25"]
 
 
 def round4_list(nets):
     cases = []
-    for name, test, extra, cfl in ROUND4_TESTS:
-        for net in (9, "corner9"):
-            if net == "corner9" and test not in ("sod", "smooth"):
-                continue
-            c = make_case(test, 200, ["dose=net"] + ROUND4_KEYS, True, cfl=cfl, net=net, nets=nets, extra=extra,
-                          name=name, pos="fix2")
-            c.update(round4=net)
-            cases.append(c)
+    for keys in (ROUND4_KEYS, ROUND4B_KEYS):
+        for name, test, extra, cfl in ROUND4_TESTS:
+            for net in (9, "corner9"):
+                if net == "corner9" and test not in ("sod", "smooth"):
+                    continue
+                c = make_case(test, 200, ["dose=net"] + keys, True, cfl=cfl, net=net, nets=nets, extra=extra,
+                              name=name, pos="fix2")
+                c.update(round4=net)
+                cases.append(c)
     return cases
 
 
@@ -575,14 +589,15 @@ def x8_single_mode():
 
 
 def round4_corner(rows):
-    """Part 10c: the 9-input corner network under map3 gives S2MAX on the round-4 host (C++ final states; the level
-    is -1 and s2 the corner at every face, whatever x8), to 1e-9 on sod and smooth (measured at round-off times the
-    runs' sensitivity)."""
+    """Part 10c: the 9-input corner network under map3, and under map4 with the gate, gives S2MAX on the round-4 host
+    (C++ final states; the level is -1 and s2 the corner at every face, whatever x8), to 1e-9 on sod and smooth
+    (measured at round-off times the runs' sensitivity)."""
     out, ok = [], True
     for r in rows:
         if r.get("round4") != "corner9":
             continue
-        keys = [k for k in r["keys"].split() if not k.startswith(("dose=", "weights=", "map3="))] + S2MAX
+        keys = [k for k in r["keys"].split()
+                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8="))] + S2MAX
         test, N = r["test"], r["N"]
         ref = cpp_run(test, N, keys, "r4_s2max_" + r["label"].replace(" ", "_").replace("=", "").replace(".", "p"))
         d = max(relmax(r["_states"]["cpp"][f], ref[f]) for f in FIELDS)
@@ -591,6 +606,98 @@ def round4_corner(rows):
         out.append(dict(label=r["label"], diff=d, passed=good))
         print(f"  {r['label']}: C++ final state vs S2MAX on the same host {d:.1e}: {'PASS' if good else 'FAIL'}")
     return dict(rows=out, passed=bool(ok))
+
+
+def gate_resolved():
+    """Part 10d (SPEC section 15): where the density profile is resolved the gate closes and the dose is the corner.
+    The random network net9 with map4 and gate8 on a wave of 200 cells per wavelength (x8 = 0 at every face of every
+    step): the level dumped by the C++ is -1 and s2 the corner 0.75 (1 - x0^2) exactly at every face of the last
+    step, and the final state is S2MAX's on the same host to 1e-9, in the C++ and in the twin (whose mean level over
+    the run is -1 on the steps after the startup steps, where it is 0). On 8 cells per wavelength (x8 = 0.9, the
+    gate open) the same network leaves the corner."""
+    nets = net_files()
+    rows, ok = [], True
+    for N, k, closed in ((200, 1, True), (64, 8, False)):
+        phys = ["dose=net", f"weights={nets[9]}", f"k={k}", "amp=0.3", "T=0.2", "cfl=0.5"] + ROUND4B_KEYS + FIX2
+        cpp = cpp_run("wave", N, phys, f"gate_wave_N{N}_k{k}", dump=True)
+        D = cpp["dump"]
+        x0, a, s2, x8 = D[:, 1], D[:, 9], D[:, 10], D[:, len(T.DUMP_FIELDS)]
+        corner = 0.75 * (1.0 - x0 * x0)
+        at_corner = bool(np.all(a == -1.0) and np.all(s2 == corner))
+        row = dict(N=N, k=k, x8_max=float(x8.max()), x8_min=float(x8.min()), at_corner=at_corner, steps=cpp["steps"])
+        if closed:
+            ref_keys = [q for q in phys if not q.startswith(("dose=", "weights=", "map4=", "gate8="))] + S2MAX
+            ref = cpp_run("wave", N, ref_keys, f"gate_wave_N{N}_k{k}_s2max")
+            d = max(relmax(cpp[f], ref[f]) for f in FIELDS)
+            # the twin: the gated network and S2MAX
+            opts, over = T.parse_keys(phys)
+            S0, su = T.init_test("wave", N, **over)
+            S, n, info = T.run(S0, su, opts, T.load_net(nets[9]))
+            opts_s, _ = T.parse_keys(ref_keys)
+            S_s, n_s, _ = T.run(S0, su, opts_s, None)
+            d_tw = max(relmax(np.asarray(a), np.asarray(b)) for a, b in zip(T.primitives(S), T.primitives(S_s)))
+            mean_want = -(n - opts.startup) / n          # the level is 0 on the startup steps, -1 afterwards
+            good = (at_corner and float(x8.max()) == 0.0 and d <= 1e-9 and d_tw <= 1e-9 and n == n_s == cpp["steps"]
+                    and abs(info["mean_a"] - mean_want) <= 1e-12)
+            row.update(diff_s2max=d, twin_diff_s2max=d_tw, twin_mean_a=info["mean_a"], twin_mean_a_want=mean_want)
+            print(f"  wave N={N} k={k} ({N / k:.0f} cells per wavelength), {cpp['steps']} steps: x8 max {x8.max():.1e}, "
+                  f"level -1 and s2 at the corner at every face: {at_corner}; final state vs S2MAX: C++ {d:.1e}, twin "
+                  f"{d_tw:.1e}; twin mean level {info['mean_a']:+.6f} (startup {opts.startup} steps at 0, then -1: "
+                  f"{mean_want:+.6f}): {'PASS' if good else 'FAIL'}")
+        else:
+            good = (not at_corner) and float(x8.min()) >= 0.4
+            print(f"  wave N={N} k={k} ({N / k:.0f} cells per wavelength), {cpp['steps']} steps: x8 in [{x8.min():.3f}, "
+                  f"{x8.max():.3f}] (gate open), the dose leaves the corner: {not at_corner} (level in "
+                  f"[{a.min():+.3f}, {a.max():+.3f}]): {'PASS' if good else 'FAIL'}")
+        row.update(passed=bool(good))
+        ok &= good
+        rows.append(row)
+    return dict(rows=rows, passed=bool(ok))
+
+
+def round4_refusals():
+    """Part 10e (SPEC section 15): the refused map4 and gate8 key sets are refused by both implementations (C++: exit
+    status 2; twin: ValueError from parse_keys, or from the run where the refusal needs the network), and the same run
+    without the refused keys is accepted by both."""
+    nets = net_files()
+    w9, w8 = f"weights={nets[9]}", f"weights={nets[1]}"
+    net, lw = ["dose=net", w9] + FIX2, ["dose=lw"] + FIX2
+    cases = (   # (base keys, refused keys, where the twin refuses)
+        (net, ["map4=1", "map2=1"], "keys"), (net, ["map4=1", "map3=1"], "keys"),
+        (net, ["map4=1", "gate8=-0.1"], "keys"), (net, ["map4=1", "gate8=nan"], "keys"),
+        (net, ["map4=1", "gate8=inf"], "keys"), (net, ["map4=1", "gate8=x"], "keys"), (net, ["gate8=0.4"], "keys"),
+        (lw, ["map4=1"], "keys"), (lw, ["gate8=0.4"], "keys"), (lw + ["s2=0.75"], ["gate8=0.4"], "keys"),
+        (["dose=net", w9, "ce=0", "picard=2"], ["map4=1"], "keys"),
+        (["dose=net", w8] + FIX2 + ["map4=1"], ["gate8=0.4"], "run"),
+        (["dose=net", w8] + FIX2 + ["map2=1"], ["gate8=0.4"], "run"))
+    out = f"out={os.path.join(OUT, 'refused4.bin')}"
+    rows, ok = [], True
+
+    def twin_refuses(keys, where):
+        try:
+            opts, over = T.parse_keys(keys)
+            if where == "keys":
+                return False
+            S0, su = T.init_test("sod", 50, **over)
+            wfile = [k for k in keys if k.startswith("weights=")][0].split("=", 1)[1]
+            T.run(S0, su, opts, T.load_net(wfile))
+            return False
+        except ValueError:
+            return True
+    for base, keys, where in cases:
+        r = subprocess.run([BIN, "sod", "50", "ldo", *base, *keys, out], capture_output=True, text=True)
+        r0 = subprocess.run([BIN, "sod", "50", "ldo", *base, out], capture_output=True, text=True)
+        refused = twin_refuses(base + keys, where)
+        T.parse_keys(base)   # accepted
+        good = r.returncode == 2 and refused and r0.returncode == 0
+        ok &= good
+        shown = " ".join(("8 inputs" if k == w8 else k) for k in base if k != w9 and k not in FIX2)
+        rows.append(dict(base=shown, keys=" ".join(keys), cpp=r.returncode, valid=r0.returncode, twin_refused=refused,
+                         twin_where=where, passed=good))
+    print("  refused (C++ exit 2, twin ValueError; the base runs): " + ", ".join(
+        f"[{r['base']} + {r['keys']}] {r['cpp']}/{'ValueError' if r['twin_refused'] else 'ACCEPTED'}" for r in rows)
+        + f": {'PASS' if ok else 'FAIL'}", flush=True)
+    return dict(rows=rows, passed=bool(ok))
 
 
 # the refused relaxation keys (SPEC section 13): main_ldo1d exits with status 2 and twin.parse_keys raises ValueError
@@ -706,11 +813,13 @@ def mlp_cpp(x, layers):
 
 
 class _JnpLibmTanh:
-    """jax.numpy with tanh from libm (as std::tanh in ldo1d's output mapping a = tanh(z0), t = tanh(z1)), on concrete
-    values; every other attribute is jax.numpy's. Counts its tanh calls."""
+    """jax.numpy with tanh and expm1 from libm (as std::tanh in ldo1d's output mapping a = tanh(z0), t = tanh(z1), and
+    std::expm1 in the floor of map4, SPEC section 15), on concrete values; every other attribute is jax.numpy's.
+    Counts its tanh calls and its expm1 calls."""
 
     def __init__(self):
         self.calls = 0
+        self.expm1_calls = 0
 
     def __getattr__(self, name):
         return getattr(jnp, name)
@@ -719,15 +828,20 @@ class _JnpLibmTanh:
         self.calls += 1
         return jnp.asarray(np.vectorize(math.tanh, otypes=[np.float64])(np.asarray(x, dtype=np.float64)))
 
+    def expm1(self, x):
+        self.expm1_calls += 1
+        return jnp.asarray(np.vectorize(math.expm1, otypes=[np.float64])(np.asarray(x, dtype=np.float64)))
+
 
 @contextlib.contextmanager
-def cpp_arithmetic(map2=False):
+def cpp_arithmetic(map2=False, map4=False):
     """Op-by-op evaluation of the twin with the C++ arithmetic (SPEC section 10): no jit (XLA cannot contract a*b + c
     into an FMA, as g++ -O2 does not either), the network evaluated as ldo1d::Net::eval (mlp_cpp in place of twin.mlp,
     which advective_flux calls by its module name) and the output mapping's tanh from libm (twin.jnp, the name the twin
-    calls jax.numpy by, is a proxy whose tanh is libm's). Yields a call counter of the replaced network. map2: the
-    round-2 output mapping (SPEC section 12), which has no tanh (a = clamp(z0, -1, 1), s2 piecewise linear in z1), so
-    the proxy's tanh must not be called; with the round-1 mapping it must be."""
+    calls jax.numpy by, is a proxy whose tanh and expm1 are libm's). Yields a call counter of the replaced network.
+    map2: a mapping of SPEC sections 12, 14 or 15 (map2, map3, map4), which has no tanh (a = clamp(z0, -1, 1), s2
+    piecewise linear in z1), so the proxy's tanh must not be called; with the round-1 mapping it must be. map4: the
+    floor of section 15, whose expm1 must be the proxy's (and no other mapping may call it)."""
     calls = [0]
     orig_mlp, orig_jnp = T.mlp, T.jnp
     proxy = _JnpLibmTanh()
@@ -745,6 +859,9 @@ def cpp_arithmetic(map2=False):
         raise RuntimeError("the op-by-op evaluation did not use libm's tanh in the output mapping (twin.jnp.tanh)")
     if map2 and proxy.calls:
         raise RuntimeError("the round-2 output mapping (map2) called tanh (twin.jnp.tanh): SPEC section 12 has none")
+    if calls[0] and bool(map4) != bool(proxy.expm1_calls):
+        raise RuntimeError("the op-by-op evaluation used libm's expm1 (twin.jnp.expm1) "
+                           + ("without map4" if proxy.expm1_calls else "not at all under map4: SPEC section 15"))
 
 
 def teacher_forcing(su, opts, params, tr, tol_rho=None, tol_qep=None, max_op=40):
@@ -759,7 +876,9 @@ def teacher_forcing(su, opts, params, tr, tol_rho=None, tol_qep=None, max_op=40)
     key = dataclasses.replace(opts, a_const=0.0, s2_const=0.0)
     dv = (jnp.float64(opts.a_const), jnp.float64(opts.s2_const))
     grid = su.grid
-    map2 = bool((key.map2 or key.map3) and key.dose == "net")   # the mappings without tanh (SPEC sections 12, 14)
+    # the mappings without tanh (SPEC sections 12, 14, 15); map4: its floor uses expm1
+    map2 = bool((key.map2 or key.map3 or key.map4) and key.dose == "net")
+    map4 = bool(key.map4 and key.dose == "net")
 
     def pos_vec(info):   # the per-step positivity diagnostics of SPEC section 11 (empty without positivity)
         if not key.positivity:
@@ -783,7 +902,7 @@ def teacher_forcing(su, opts, params, tr, tol_rho=None, tol_qep=None, max_op=40)
     if tol_rho is not None:
         bad = np.nonzero((err[:, 0] > tol_rho) | (err[:, 1:].max(axis=1) > tol_qep))[0]
         for i in bad[:max_op]:
-            with cpp_arithmetic(map2) as calls:
+            with cpp_arithmetic(map2, map4) as calls:
                 S_i = T.State(*[jnp.asarray(v) for v in S_in[i]])
                 S_o, info_o = T._step(S_i, jnp.float64(tr["dt"][i]), su.consts, params, dv, int(tr["steps"][i]), grid,
                                       key, "stats")
@@ -821,7 +940,7 @@ def teacher_forcing(su, opts, params, tr, tol_rho=None, tol_qep=None, max_op=40)
     # -O2 does not either; the network as ldo1d::Net::eval); under jit the FMA can leave a round-off-level anti-diffusive
     # flux where the C++ has an exact 0, and the FCT factor of such a face jumps between 1 and 0 (no effect on the
     # state: alpha A stays at round-off level)
-    with cpp_arithmetic(map2) as calls:
+    with cpp_arithmetic(map2, map4) as calls:
         S_last = T.State(*[jnp.asarray(v) for v in S_in[-1]])
         _, info_e = T._step(S_last, jnp.float64(tr["dt"][K - 1]), su.consts, params, dv, int(tr["steps"][K - 1]), grid,
                             key, "diag")
@@ -1739,6 +1858,65 @@ def clamp_grad_check(N=50, steps=10):
     return out
 
 
+def floor_grad_check(N=50, steps=8):
+    """Round 4 (SPEC section 15, Opts.clamp_grad with map4): twin.floor_pass computes the plain clamps' values; in
+    reverse mode an active floor gets the plain derivative, an inactive one (MU4(a) < mu_lo) a request for more
+    dissipation while the level is below -0.9 and nothing above it. On whole runs: the states with clamp_grad =
+    'exact' and 'pass' agree bit for bit; on a flow whose faces all move (smooth, nu about 0.2 and more, no gate) the
+    derivative of a loss with respect to the level's output bias is zero with 'exact' at the levels -0.97 and -0.5
+    (no floor is active), and with 'pass' it is zero at -0.5 and not at -0.97; on gas at rest (wave with u0 = 0)
+    the floor is active at every face and the two derivatives agree (1e-13 relative) and are not zero."""
+    m = jnp.array([0.0, 5e-4, 5e-4, 2e-3, 0.3, 0.3, 0.9])
+    lo = jnp.array([0.1, 0.1, 1e-4, 0.1, 0.1, 0.5, 0.1])
+    hi = jnp.full_like(m, 0.8)
+    vals = bool(np.array_equal(np.asarray(T.floor_pass(m, lo, hi)), np.asarray(jnp.minimum(hi, jnp.maximum(lo, m)))))
+    g_up = np.asarray(jax.grad(lambda v: jnp.sum(T.floor_pass(v, lo, hi)))(m))
+    g_dn = np.asarray(jax.grad(lambda v: -jnp.sum(T.floor_pass(v, lo, hi)))(m))
+    unit = (vals and np.array_equal(g_up, [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+            and np.array_equal(g_dn, [-1.0, -1.0, -1.0, 0.0, -1.0, 0.0, 0.0])
+            and abs(T.MU4_PASS - math.expm1(0.3) / math.expm1(6.0)) < 1e-18)
+    out = dict(unit=bool(unit))
+    host = dict(T.HOST_FIX2, fct_relax=0.25)
+
+    def bias_grads(test, over, bias):
+        st, su = T.init_test(test, N, **over)
+        params = T.as_params(netio.init_lw9(seed=0, out_bias=(bias, 0.3)))
+        res = {}
+        for mode in ("exact", "pass"):
+            opts = T.Opts(dose="net", map4=True, clamp_grad=mode, **host)
+
+            def loss(prm):
+                S = st
+                for k in range(steps):
+                    S = T.step(S, jnp.float64(0.25 / N), su.consts, su.grid, opts, prm, steps=k + 5)
+                return jnp.mean((S.rho - st.rho) ** 2)
+            g = jax.grad(loss)(params)
+            res[mode] = (float(g[-1][1][0]), np.concatenate([np.ravel(np.asarray(v)) for W, b in g for v in (W, b)]))
+            S_run, n_run, _ = T.run(st, su, opts, params=params)
+            res[mode + "_run"] = (n_run, [np.asarray(v) for v in S_run])
+        same = bool(res["exact_run"][0] == res["pass_run"][0]
+                    and all(np.array_equal(a, b) for a, b in zip(res["exact_run"][1], res["pass_run"][1])))
+        fe, fp = res["exact"][1], res["pass"][1]
+        return dict(same_states=same, exact=res["exact"][0], passed_through=res["pass"][0],
+                    rel_grad_diff=float(np.max(np.abs(fe - fp)) / max(np.max(np.abs(fe)), 1e-300)))
+    out["moving_low"] = bias_grads("smooth", {}, -0.97)
+    out["moving_high"] = bias_grads("smooth", {}, -0.5)
+    out["rest"] = bias_grads("wave", dict(k=5.0, amp=0.3, u0=0.0), -0.5)
+    ml, mh, rs = out["moving_low"], out["moving_high"], out["rest"]
+    out["passed"] = bool(out["unit"] and ml["same_states"] and mh["same_states"] and rs["same_states"]
+                         and ml["exact"] == 0.0 and ml["passed_through"] != 0.0
+                         and mh["exact"] == 0.0 and mh["passed_through"] == 0.0
+                         and rs["exact"] != 0.0 and rs["rel_grad_diff"] <= 1e-13)
+    print(f"\n== 5c. floor_pass (round 4, SPEC section 15): values and pass-through {'ok' if out['unit'] else 'WRONG'}; "
+          f"map4 runs N={N}, states exact vs pass bit for bit: {ml['same_states']}, {mh['same_states']}, "
+          f"{rs['same_states']}; d loss / d(level bias) over {steps} steps: moving gas, level -0.97: exact "
+          f"{ml['exact']:.2e}, pass {ml['passed_through']:+.2e}; level -0.5: exact {mh['exact']:.2e}, pass "
+          f"{mh['passed_through']:.2e}; gas at rest, level -0.5: exact {rs['exact']:+.2e}, pass "
+          f"{rs['passed_through']:+.2e}, all gradients agree to {rs['rel_grad_diff']:.1e} (<= 1e-13): "
+          f"{'PASS' if out['passed'] else 'FAIL'}")
+    return out
+
+
 def gradient_check(n_dir=5, N=50, hs=(1e-3, 1e-4, 1e-5, 1e-6)):
     out, probs = [], []
     for label, test, over, host, n_steps, loss_vars, extra_opts, net in GRAD_PROBLEMS:
@@ -2135,17 +2313,22 @@ def main():
         res["relax_refusals"] = relax_refusals()
         ok &= res["relax_refusals"]["passed"]
     if r4s:
-        rows = run_cases(r4s, "10. round 4 (SPEC sections 2 and 14): the 9-input network net9 (resolution feature "
-                              "x8) and the 9-input corner network with map3=1 on the round-4 host (host fix + pos=1 "
-                              "prelax=1 fctrelax=0.25)", args.workers)
+        rows = run_cases(r4s, "10. round 4 (SPEC sections 2, 14 and 15): the 9-input network net9 (resolution "
+                              "feature x8) and the 9-input corner network with map3=1, and with map4=1 gate8=0.4, on "
+                              "the round-4 host (host fix + pos=1 prelax=1 fctrelax=0.25)", args.workers)
         print("== 10b. x8 on single Fourier modes (C++ and twin against sin^2(pi k / N)) and mirrored ==")
         res["x8"] = x8_single_mode()
-        print("== 10c. the 9-input corner network under map3 against S2MAX (C++) ==")
+        print("== 10c. the 9-input corner network under map3, and under map4 with the gate, against S2MAX (C++) ==")
         res["round4_corner"] = round4_corner(rows)
+        print("== 10d. the gate: the corner on a resolved wave, not on an unresolved one (net9, map4, gate8=0.4) ==")
+        res["gate"] = gate_resolved()
+        print("== 10e. refused map4 and gate8 keys (SPEC section 15) ==")
+        res["round4_refused"] = round4_refusals()
         for r in rows:
             r.pop("_states", None)
         res["round4"] = rows
-        ok &= all(r["passed"] for r in rows) and res["x8"]["passed"] and res["round4_corner"]["passed"]
+        ok &= (all(r["passed"] for r in rows) and res["x8"]["passed"] and res["round4_corner"]["passed"]
+               and res["gate"]["passed"] and res["round4_refused"]["passed"])
     if "fourier" not in skip:
         res["fourier"] = fourier_test(args.workers)
         ok &= res["fourier"]["passed"]
@@ -2157,6 +2340,8 @@ def main():
         ok &= res["gradient"]["passed"]
         res["clamp_grad"] = clamp_grad_check()
         ok &= res["clamp_grad"]["passed"]
+        res["floor_grad"] = floor_grad_check()
+        ok &= res["floor_grad"]["passed"]
     if "bench" not in skip:
         print("\n== 6. benchmark: training rollout, dose net (8-32-32-2), host fix, FCT on, 200 steps ==")
         res["benchmark"] = benchmark()

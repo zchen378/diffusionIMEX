@@ -19,6 +19,12 @@
 //       map3=0|1        round-4 output mapping of dose=net (learned/SPEC.md, section 14): map2 with the level linear over
 //                       the whole exact band, mu = mu_lo + (a + 1)/2 (mu_top - mu_lo), so that the level acts from the
 //                       frontier on also at stagnation; default 0; refused as map2 is, and together with map2
+//       map4=0|1        (learned/SPEC.md, section 15) map2 with the level as a floor on the dissipation: mu =
+//                       clamp(MU4(a), mu_lo, mu_top), MU4(a) = expm1(3 (a + 1)) / expm1(6); default 0; refused as map2
+//                       is, and together with map2 or map3
+//       gate8=<x8>      (section 15) dose=net with map2|map3|map4 and a 9-input network: the deviation of the outputs
+//                       from the corner (a, z1) = (-1, 0) is scaled by min(1, x8 / gate8), so that the dose is S2MAX
+//                       where the density profile is resolved (x8 = 0); default 0 (no gate)
 //       s2f=<c>         constant control on the exact set for the doses host|lw|lxf|const: s2 = c (1 - x0^2) clamped to
 //                       [-3, 1.45 (1 - x0^2)], mu raised to mu_min(x0, s2) where the dose lies below it (dose=lw s2f=0.75 is
 //                       S2MAX to round-off per step); refused with dose=net|ev, with s2=, with picard=2 and with closure=mk
@@ -124,7 +130,7 @@ int main(int argc, char** argv)
     static const std::set<std::string> known = {
         "M", "T", "a", "amp", "bc", "ce", "cev", "cfl", "closure", "dose", "dump", "evmax", "fct", "gmaxit",
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
-        "map2", "map3", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
+        "map2", "map3", "map4", "gate8", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
         "x0", "fctrelax", "fctratio"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
@@ -330,6 +336,8 @@ int main(int argc, char** argv)
         // round-2 output mapping (learned/SPEC.md, section 12)
         P.map2 = get("map2", "0") != "0";
         P.map3 = get("map3", "0") != "0";   // round 4 (section 14)
+        P.map4 = get("map4", "0") != "0";   // round 4 (section 15)
+        if (kv.count("gate8") && !num("gate8", 0.0, P.gate8)) return 2;
         if (kv.count("s2f")) {   // NaN is Params' "off" value, so check_config cannot refuse s2f=nan: refused here
             if (!num("s2f", 0.0, P.s2_frontier)) return 2;
             if (std::isnan(P.s2_frontier)) { std::fprintf(stderr, "ldo1d: s2f must be finite\n"); return 2; }

@@ -99,6 +99,23 @@
    d. S2MAX reproduced by the 9-input corner network under map3 (sod, smooth; converged solves, 1e-12);
    e. the refused configurations exit with status 2: map3 with picard=2, with map2=1, with closure=mk, with dose=lw
       and dose=host; a network with 10 inputs is refused like any unusable weights file (status 1).
+12. Round 4 (learned/SPEC.md, section 15; C++ only): the level as a dissipation floor (map4=1) and the gate on the
+   deviation from the corner (gate8=<x8>), on the round-4 host:
+   a. the two random 9-input networks with map4=1 gate8=0.4 on the cases of check 10: the checks of 11a;
+   b. the dump: (a, s2) of the last step of full runs = netio.forward on the dumped x0..x8, the gate and the mapping
+      of section 15 (the gate closed, partly open and open on faces of each run);
+   c. the level of map4 on uniform states (constant-output networks without the gate, one step, fct=0): mu(a) =
+      min(mu_top, max(mu_lo, MU4(a))) with MU4(a) = expm1(3 (a + 1)) / expm1(6), mu_lo = mu(-1) the lower edge of the
+      exact band and mu_top = mu(+1) its upper end; bit for bit the frontier's level where MU4(a) <= mu_lo and the
+      top's where MU4(a) >= mu_top; at rest mu = MU4(a);
+   d. the gate: on uniform states (x8 = 0) the dose of any constant-output network is the corner exactly (a = -1,
+      s2 = 0.75 (1 - x0^2), mu = the frontier's); a random network on a wave of 200 cells per wavelength is S2MAX
+      (converged solves, 1e-12) and on 8 cells per wavelength it is not; gate8=0 and map4=0 write the same output
+      file as no key;
+   e. S2MAX reproduced by the 9-input corner network under map4 with the gate (sod, smooth; converged solves, 1e-12);
+   f. the refused configurations exit with status 2: map4 with picard=2, with map2=1, with map3=1, with closure=mk,
+      with dose=lw; gate8 negative, NaN, infinite or not a number; gate8 with a dose that is not a mapped network
+      dose; gate8 with an 8-input network.
 """
 import json
 import os
@@ -621,22 +638,27 @@ def uniform_point(dose, nu, M, u0=None, N=32):
     return D[0, 1], D[0, 9], D[0, 10], D[0, 12]
 
 
-def check_round4(check):
-    """Check 11 (learned/SPEC.md, sections 2 and 14) on the round-4 host S.FIX2 + fctrelax=0.25."""
-    host4 = S.FIX2 + RELAX
+def random_nets9():
+    """The two random 9-input networks of checks 11 and 12 (files in build/)."""
     nets9 = []
     for seed in (1, 2):
         fn = os.path.join(S.BUILD, f"net_random9_{seed}.txt")
         netio.save(fn, netio.init_random(sizes=netio.SIZES9, seed=seed))
         nets9.append(fn)
-    # 11a. joint set, band, relaxed FCT bounds, validated domain, conservation
+    return nets9
+
+
+def round4_bounds(check, nets9, mapkeys, tag):
+    """Checks 11a and 12a: random 9-input networks with the mapping keys on the round-4 host, on the cases of check 10:
+    joint set, band, relaxed FCT bounds, validated domain, finite states, conservation on the periodic tests."""
+    host4 = S.FIX2 + RELAX
     cases = list(CASES9) + [("smooth", 200, []), ("colliding", 1000, []), ("blast", 200, [])]
     periodic = {"smooth", "colliding", "blast"}
     for fn in nets9:
         rows, fails = [], []
         for test, N, extra in cases:
             name = " ".join([test, str(N)] + extra)
-            d = run_relax(test, N, ["dose=net", f"weights={fn}", "map3=1"] + host4 + extra, "v11")
+            d = run_relax(test, N, ["dose=net", f"weights={fn}"] + mapkeys + host4 + extra, tag)
             h = d["h"]
             good = (h[16] < 1e-12 and max(h[12], h[13]) < 1e-14 and h[19] < 1e-14 and d["outside"] == 0
                     and bool(np.all(np.isfinite(d["state"]))) and d["relax"] is not None)
@@ -650,8 +672,38 @@ def check_round4(check):
                 f"{max(r[1] for r in rows):.1e}, band {max(r[2] for r in rows):.1e}, mean level a "
                 f"{min(r[3] for r in rows):+.2f} .. {max(r[3] for r in rows):+.2f}"
                 + (f"; FAILED: {fails}" if fails else ""))
-        check(f"round 4 (map3=1, 9 inputs, FIX2 fctrelax=0.25): bounds, joint set, domain, conservation: "
+        check(f"round 4 ({' '.join(mapkeys)}, 9 inputs, FIX2 fctrelax=0.25): bounds, joint set, domain, conservation: "
               f"{os.path.basename(fn)}", not fails, info)
+
+
+def run_refused(refused, w, shown_as=None, tag="v11_ref"):
+    """Refused configurations. Each row is (keys, the key whose removal makes the configuration valid, the expected
+    message on stderr, the exit status): the run must exit with that status and message, and the configuration
+    without the key must run (a weights key is replaced by w, not dropped). Returns (all good, one text per row)."""
+    res, good = [], True
+    shown_as = shown_as or {}
+    for keys, drop, msg, status in refused:
+        args = [S.BIN, "sod", "50", "ldo"]
+        out = f"out={os.path.join(S.RUNS, tag + '.bin')}"
+        r = subprocess.run(args + keys + [out], capture_output=True, text=True)
+        kept = ([k if k != drop else w for k in keys] if drop.startswith("weights=")
+                else [k for k in keys if k != drop])
+        r0 = subprocess.run(args + kept + [out], capture_output=True, text=True)
+        ok_ = r.returncode == status and msg in r.stderr and r0.returncode == 0
+        good &= ok_
+        shown = " ".join([shown_as.get(k, k) for k in keys if k != w and k not in S.FIX2]
+                         + (["FIX2"] if all(k in keys for k in S.FIX2) else []))
+        note = '' if ok_ else ' (' + r.stderr.strip() + f'; valid variant: {r0.returncode})'
+        res.append(f"[{shown}]:{r.returncode}{note}")
+    return good, res
+
+
+def check_round4(check):
+    """Check 11 (learned/SPEC.md, sections 2 and 14) on the round-4 host S.FIX2 + fctrelax=0.25."""
+    host4 = S.FIX2 + RELAX
+    nets9 = random_nets9()
+    # 11a. joint set, band, relaxed FCT bounds, validated domain, conservation
+    round4_bounds(check, nets9, ["map3=1"], "v11")
     # 11b. the dump: x8 of an initial state (one step of length T1); 16 fields per face with a 9-input network
     T1 = 1e-7
     for test, N, per in (("colliding", 400, True), ("blast", 100, True), ("toromod", 200, False),
@@ -748,21 +800,187 @@ def check_round4(check):
         # a weights file the binary cannot use: status 1, as an unreadable or malformed file (replaced, not dropped)
         (["dose=net", f"weights={net10}", "map3=1"] + S.FIX2, f"weights={net10}",
          "the network must have 8 or 9 inputs", 1))
-    res, good = [], True
-    for keys, drop, msg, status in refused:
-        args = [S.BIN, "sod", "50", "ldo"]
-        out = f"out={os.path.join(S.RUNS, 'v11_ref.bin')}"
-        r = subprocess.run(args + keys + [out], capture_output=True, text=True)
-        kept = ([k if k != drop else w for k in keys] if drop.startswith("weights=")
-                else [k for k in keys if k != drop])
-        r0 = subprocess.run(args + kept + [out], capture_output=True, text=True)
-        ok_ = r.returncode == status and msg in r.stderr and r0.returncode == 0
-        good &= ok_
-        shown = " ".join([("10 inputs" if k == f"weights={net10}" else k) for k in keys
-                          if k != w and k not in S.FIX2] + (["FIX2"] if all(k in keys for k in S.FIX2) else []))
-        note = '' if ok_ else ' (' + r.stderr.strip() + f'; valid variant: {r0.returncode})'
-        res.append(f"[{shown}]:{r.returncode}{note}")
+    good, res = run_refused(refused, w, {f"weights={net10}": "10 inputs"})
     check("round 4: refused configurations exit with status 2, a 10-input network with 1 (the valid variant runs)", good,
+          " ".join(res))
+
+
+# ------------------------------------------------------------------------------------------------------------------
+# round 4: the level as a dissipation floor (map4) and the gate (gate8) (learned/SPEC.md, section 15)
+# ------------------------------------------------------------------------------------------------------------------
+MU4_KAPPA = 6.0     # ldo1d::kMu4Kappa
+GATE8 = 0.4         # the gate of the round-4 networks (train.py --gate8)
+
+
+def mu4(a):
+    """The dissipation floor of SPEC section 15: 0 at a = -1, 1 at a = +1, exponential between."""
+    return np.expm1(0.5 * MU4_KAPPA * (a + 1.0)) / np.expm1(MU4_KAPPA)
+
+
+def spec_mapping4(x, layers, gate8):
+    """(a, s2) of SPEC section 15 (the gate, then the s2 of section 12 and the gated level) from the features x0..x8
+    (numpy forward pass); also the gate factor."""
+    z = netio.forward(x, layers)
+    g8 = np.minimum(1.0, x[:, 8] / gate8) if gate8 > 0.0 else np.ones(len(x))
+    z1 = g8 * z[:, 1]
+    n = 1.0 - x[:, 0] * x[:, 0]
+    sc = 0.75 * n
+    s2 = np.where(z1 >= 0.0, sc + n * z1, sc + (sc + 3.0) * z1)
+    return g8 * (np.clip(z[:, 0], -1.0, 1.0) + 1.0) - 1.0, np.minimum(S2_CAP * n, np.maximum(-3.0, s2)), g8
+
+
+def check_round4b(check):
+    """Check 12 (learned/SPEC.md, section 15) on the round-4 host S.FIX2 + fctrelax=0.25."""
+    host4 = S.FIX2 + RELAX
+    nets9 = random_nets9()
+    m4 = ["map4=1", f"gate8={GATE8}"]
+    # 12a. joint set, band, relaxed FCT bounds, validated domain, conservation
+    round4_bounds(check, nets9, m4, "v12")
+    # 12b. the dump: (a, s2) of the last step of full runs = netio.forward on x0..x8, the gate and the mapping
+    for fn in nets9:
+        layers = netio.load(fn)
+        for test, N in (("smooth", 200), ("colliding", 1000), ("sod", 400)):
+            dfn = os.path.join(S.RUNS, "v12_net.dump")
+            d = S.run(test, N, "ldo", ["dose=net", f"weights={fn}"] + m4 + host4 + [f"dump={dfn}"], "v12_net")
+            D = np.fromfile(dfn).reshape(-1, NREC + 1)
+            a, s2, g8 = spec_mapping4(np.concatenate([D[:, 1:9], D[:, NREC:NREC + 1]], axis=1), layers, GATE8)
+            ea, es = float(np.max(np.abs(D[:, 9] - a))), float(np.max(np.abs(D[:, 10] - s2)))
+            al = D[:, 11]
+            closed = g8 == 0.0
+            corner = bool(np.all(D[closed, 9] == -1.0)
+                          and np.all(D[closed, 10] == 0.75 * (1.0 - D[closed, 1] * D[closed, 1])))
+            check(f"dump (a, s2) = netio.forward + gate + map4: {test} {os.path.basename(fn)}",
+                  ea < 1e-13 and es < 1e-13 and al.min() >= 0.0 and al.max() <= 1.0 and corner
+                  and np.array_equal(D[:, 13], al * D[:, 10]),
+                  f"max|da|={ea:.1e} max|ds2|={es:.1e} a in [{D[:, 9].min():+.2f}, {D[:, 9].max():+.2f}] s2 in "
+                  f"[{D[:, 10].min():+.2f}, {D[:, 10].max():+.2f}]; gate closed on {int(closed.sum())} faces (the corner "
+                  f"bit for bit: {corner}), partly open on {int(np.sum((g8 > 0.0) & (g8 < 1.0)))}, open on "
+                  f"{int(np.sum(g8 == 1.0))}; viol_joint={d['viol_joint']:.1e}")
+    # 12c. the level of map4 on uniform states: mu = min(mu_top, max(mu_lo, MU4(a)))
+    cfn = os.path.join(S.BUILD, "net_const9.txt")
+
+    def level(z0, z1, nu, M, u0=None, keys=("map4=1",)):
+        netio.save(cfn, const_net9(z0, z1))
+        return uniform_point(["dose=net", f"weights={cfn}", *keys], nu, M, u0)
+    D3 = DOMAINS[(3, 1, 1)]
+    levels = (-1.0, -0.8, -0.5, -0.2, 0.0, 0.5, 0.9, 0.999, 1.0)
+    lo_at, lo_below, top_ok, err, s2_err, npts = 0.0, np.inf, True, 0.0, 0.0, 0
+    n_floor = n_inactive = n_top = 0
+    inactive_exact = True
+    for z1 in (0.0, 0.5, -0.4, 1.0):   # (z1 = 1 at M = 5, nu = nu_limit: the band ends below 1, at 0.9965)
+        for M in (0.1, 1.0, 5.0):
+            for frac in (1.0, 0.6, 0.3, 0.05):
+                nu = min(frac * nu_limit(D3, M), 0.9999)
+                pts = {z0: level(z0, z1, nu, M) for z0 in levels}
+                x0, _, s2, mu_lo = pts[-1.0]
+                mu_hi = pts[1.0][3]
+                n = 1.0 - x0 * x0
+                want = min(S2_CAP * n, max(-3.0, 0.75 * n + (n if z1 >= 0 else 0.75 * n + 3.0) * z1))
+                s2_err = max(s2_err, abs(s2 - want))
+                lo_at = max(lo_at, abs(psi_grid(mu_lo, x0, s2)))
+                lo_below = min(lo_below, psi_grid(mu_lo - 1e-9, x0, s2))
+                top_ok &= bool((mu_hi == 1.0 and psi_grid(1.0, x0, s2) <= 1e-10)
+                               or (abs(psi_grid(mu_hi, x0, s2)) <= 1e-10 and psi_grid(mu_hi + 1e-9, x0, s2) > 0.0))
+                for z0 in levels[1:-1]:
+                    m = float(mu4(z0))
+                    err = max(err, abs(pts[z0][3] - min(mu_hi, max(mu_lo, m))))
+                    assert pts[z0][1] == z0 and pts[z0][2] == s2
+                    if m <= mu_lo:
+                        n_inactive += 1
+                        inactive_exact &= bool(pts[z0][3] == mu_lo)
+                    elif m >= mu_hi:
+                        n_top += 1
+                        assert pts[z0][3] == mu_hi
+                    else:
+                        n_floor += 1
+                npts += 1
+    check("map4 level on uniform states: mu = min(mu_top, max(mu_lo, MU4(a))), the band edges at a = -1, +1",
+          s2_err < 1e-15 and lo_at <= 1e-10 and lo_below > 0.0 and top_ok and err < 1e-15 and inactive_exact
+          and min(n_floor, n_inactive, n_top) > 0,
+          f"{npts} states (z1 = 0, 0.5, -0.4, 1; M = 0.1, 1, 5; nu = 1, 0.6, 0.3, 0.05 x nu_limit(M)) x "
+          f"{len(levels) - 2} levels: max |mu - formula| = {err:.1e}; the floor above the frontier and below the top at "
+          f"{n_floor} points, at or below the frontier at {n_inactive} (mu = the frontier's bit for bit: "
+          f"{inactive_exact}), at or above the top at {n_top} (mu = the top's bit for bit); max |Psi(mu(-1))| = "
+          f"{lo_at:.1e}, min Psi(mu(-1) - 1e-9) = {lo_below:+.1e}, upper end "
+          f"{'ok' if top_ok else 'WRONG'}, max |s2 - section 12| = {s2_err:.1e}")
+    rest_a = (-1.0, -0.9, -0.6, -0.2, 0.0, 0.5, 1.0)
+    rest = [level(z0, 0.0, 0.5, 1.0, u0=0.0)[3] for z0 in rest_a]
+    check("map4 level at rest (nu = 0): mu = MU4(a)",
+          max(abs(m - float(mu4(z0))) for m, z0 in zip(rest, rest_a)) < 1e-15,
+          "a = " + ", ".join(f"{z0:g}" for z0 in rest_a) + ": mu = " + " ".join(f"{m:.5g}" for m in rest)
+          + "; MU4 = " + " ".join(f"{float(mu4(z0)):.5g}" for z0 in rest_a))
+    # 12d. the gate
+    res, good = [], True
+    for z0, z1 in ((0.5, 0.5), (1.0, -0.4), (-0.2, 0.3)):
+        for nu, M in ((0.3, 0.1), (0.5, 1.0), (0.05, 0.3)):
+            x0, a, s2, mu = level(z0, z1, nu, M, keys=m4)
+            _, a0, s20, mu0 = level(-1.0, 0.0, nu, M, keys=("map4=1",))
+            good &= bool(a == -1.0 and s2 == 0.75 * (1.0 - x0 * x0) and s2 == s20 and mu == mu0)
+        res.append(f"z=({z0:g}, {z1:g})")
+    check(f"gate8={GATE8} on uniform states (x8 = 0): the dose is the corner bit for bit", good,
+          f"constant-output networks {', '.join(res)} at (nu, M) = (0.3, 0.1), (0.5, 1), (0.05, 0.3): a = -1, "
+          f"s2 = 0.75 (1 - x0^2), mu = the level of the corner network without the gate")
+    res, good = [], True
+    for N, k, closed in ((200, 1, True), (64, 8, False)):
+        keys = host4 + [f"k={k}", "amp=0.3", "T=0.2", "cfl=0.5"] + CONVERGED + [f"grestart={N + 8}"]
+        ref = run_pos("wave", N, ["dose=lw", "s2=0.75"] + keys, "v12_wave_s2max")
+        d = run_pos("wave", N, ["dose=net", f"weights={nets9[0]}"] + m4 + keys, "v12_wave_net")
+        A, B = d["state"].reshape(3, -1), ref["state"].reshape(3, -1)
+        r = float(np.max([np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300) for a, b in zip(A, B)]))
+        good &= (r <= 1e-12 and d["steps"] == ref["steps"]) if closed else (r > 1e-6)
+        res.append(f"{N // k} cells per wavelength (N={N}, k={k}, {d['steps']} steps): {r:.1e}")
+    check(f"gate8={GATE8}: a random network is S2MAX on a resolved wave and is not on an unresolved one", good,
+          "max over rho, u, p of max |state - S2MAX| / max |S2MAX| (converged solves): " + "; ".join(res)
+          + " (required: <= 1e-12 with the same steps at 200 cells per wavelength, > 1e-6 at 8)")
+    w = f"weights={nets9[0]}"
+    same = []
+    for keys_a, keys_b, name in ((["map4=1", "gate8=0"], ["map4=1"], "gate8=0"), (["map2=1", "map4=0"], ["map2=1"], "map4=0")):
+        outs = []
+        for j, keys in enumerate((keys_a, keys_b)):
+            fn = os.path.join(S.RUNS, f"v12_same{j}.bin")
+            subprocess.run([S.BIN, "sod", "100", "ldo", "dose=net", w, *keys, *host4, f"out={fn}"], check=True,
+                           capture_output=True)
+            outs.append(open(fn, "rb").read())
+        same.append((name, outs[0] == outs[1]))
+    check("gate8=0 and map4=0 write the same output file as no key (sod N=100, random 9-input network)",
+          all(v for _, v in same), ", ".join(f"{n}: {'identical' if v else 'DIFFERENT'}" for n, v in same))
+    # 12e. S2MAX reproduced by the 9-input corner network under map4 with the gate (converged solves, as check 9b)
+    corner9 = os.path.join(S.BUILD, "net_corner9_map4.txt")
+    netio.save(corner9, const_net9(-1.0, 0.0))
+    res, good = [], True
+    for test, N, extra in (("sod", 400, []), ("smooth", 100, ["cfl=0.4"]), ("smooth", 100, ["cfl=0.95"])):
+        keys = host4 + extra + CONVERGED + [f"grestart={N + 8}"]
+        ref = run_pos(test, N, ["dose=lw", "s2=0.75"] + keys, "v12_s2max")
+        d = run_pos(test, N, ["dose=net", f"weights={corner9}"] + m4 + keys, "v12_corner")
+        A, B = d["state"].reshape(3, -1), ref["state"].reshape(3, -1)
+        r = float(np.max([np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300) for a, b in zip(A, B)]))
+        good &= r <= 1e-12 and d["steps"] == ref["steps"]
+        res.append(f"{' '.join([test] + extra)} {r:.1e}" + ("" if d["steps"] == ref["steps"] else " (steps differ)"))
+    check(f"S2MAX reproduced by the 9-input corner network under map4 gate8={GATE8} (FIX2 fctrelax=0.25, converged "
+          "solves)", good,
+          "max over rho, u, p of max |state - S2MAX| / max |S2MAX|: " + "; ".join(res) + " (tolerance 1e-12, same steps)")
+    # 12f. refused configurations
+    net8 = os.path.join(S.BUILD, "net_random8_v12.txt")
+    netio.save(net8, netio.init_random(seed=1))
+    w8 = f"weights={net8}"
+    refused = (   # keys, the key whose removal makes the configuration valid, expected message (stderr), exit status
+        (["dose=net", w, "map4=1", "ce=0", "picard=2"], "map4=1", "map4 needs picard = 3", 2),
+        (["dose=net", w, "map4=1", "map2=1"] + S.FIX2, "map2=1", "map4 excludes map2 and map3", 2),
+        (["dose=net", w, "map4=1", "map3=1"] + S.FIX2, "map3=1", "map4 excludes map2 and map3", 2),
+        (["dose=net", w, "map4=1", "closure=mk", "picard=3"], "closure=mk", "need the DK closure", 2),
+        (["dose=lw", "map4=1", "closure=mk", "picard=3"], "map4=1", "map4 needs the DK closure", 2),
+        (["dose=lw", "map4=1"] + S.FIX2, "map4=1", "map4 is an output mapping of the network dose", 2),
+        (["dose=host", "map4=1"] + S.FIX2, "map4=1", "map4 is an output mapping of the network dose", 2),
+        (["dose=net", w, "map4=1", "gate8=-0.1"] + S.FIX2, "gate8=-0.1", "gate8 must be finite and >= 0", 2),
+        (["dose=net", w, "map4=1", "gate8=nan"] + S.FIX2, "gate8=nan", "gate8 must be finite and >= 0", 2),
+        (["dose=net", w, "map4=1", "gate8=inf"] + S.FIX2, "gate8=inf", "gate8 must be finite and >= 0", 2),
+        (["dose=net", w, "map4=1", "gate8=x"] + S.FIX2, "gate8=x", "bad value gate8=x", 2),
+        (["dose=lw", "s2=0.75", "gate8=0.4"] + S.FIX2, "gate8=0.4", "gate8 scales the outputs of the network dose", 2),
+        (["dose=net", w, "gate8=0.4"] + S.FIX2, "gate8=0.4", "gate8 scales the outputs of the network dose", 2),
+        (["dose=net", w8, "map2=1", "gate8=0.4"] + S.FIX2, "gate8=0.4", "gate8 needs a network with 9 inputs", 2),
+        (["dose=net", w8, "map4=1", "gate8=0.4"] + S.FIX2, "gate8=0.4", "gate8 needs a network with 9 inputs", 2))
+    good, res = run_refused(refused, w, {w8: "8 inputs"}, tag="v12_ref")
+    check("round 4 (map4, gate8): refused configurations exit with status 2 (the valid variant runs)", good,
           " ".join(res))
 
 
@@ -1092,6 +1310,8 @@ def main():
     check_relax(check, nets)
     # 11. round 4: the resolution feature x8 and the level mapping map3 (learned/SPEC.md, sections 2 and 14)
     check_round4(check)
+    # 12. round 4: the level as a dissipation floor (map4) and the gate (learned/SPEC.md, section 15)
+    check_round4b(check)
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 
