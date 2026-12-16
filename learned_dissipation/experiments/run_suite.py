@@ -62,7 +62,9 @@ def build():
     os.makedirs(RUNS, exist_ok=True)
     src = os.path.join(ROOT, "host1d", "main_ldo1d.cpp")
     deps = [src, os.path.join(ROOT, "host1d", "ldo1d.hpp"), os.path.join(ROOT, "host1d", "ldo_net.hpp"),
-            os.path.join(ROOT, "bands", "bands_first_order.hpp")]
+            os.path.join(ROOT, "bands", "bands_first_order.hpp"), os.path.join(ROOT, "host1d", "ldo2_1d.hpp"),
+            os.path.join(ROOT, "host1d", "upstream", "1d", "imex2.hpp"),
+            os.path.join(ROOT, "bands", "bands_second_order_flux.hpp")]
     if (not os.path.exists(BIN)) or os.path.getmtime(BIN) < max(os.path.getmtime(d) for d in deps):
         subprocess.run(["g++", "-O2", "-std=c++17", "-Wall", "-Wextra", "-o", BIN, src], check=True)
 

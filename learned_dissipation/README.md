@@ -14,8 +14,9 @@ properties that matter are guaranteed by construction rather than by training:
 
 This directory is a research prototype that follows the review of the MEC paper
 ("Learning dissipation and dispersion: a modified-equation constraint for all-Mach IMEX finite-volume schemes").
-It starts with the 1D first-order host, where everything can be checked exactly, before the second-order host,
-2D and the multiphase TV-IMEX solver.
+It starts with the 1D first-order host, where everything can be checked exactly (rounds 1-8), then the 1D
+second-order host (phase 3, in progress: the operator, its twin and their tests are done, training has started),
+before 2D and the multiphase TV-IMEX solver.
 
 ## The operator (first-order host)
 
@@ -405,17 +406,62 @@ runs as in round 3, bit for bit.
   is S2OPT at every face; the control beyond leading order (7 to 17 % behind the best constant at 25 cells per
   wavelength); the second-order host and two dimensions.
 
+## The operator on the second-order host (phase 3, in progress)
+
+The host is the upstream second-order IMEX scheme (SSP2(3,3,2), MUSCL-minmod Rusanov advection, implicit pressure;
+`host1d/upstream/1d/imex2.hpp`), run by `main_ldo1d` as `host2` and, with the published MEC correction, `mec2`. The
+operator (`host1d/ldo2_1d.hpp`, method `ldo2 slope=flux`; contract `learned/SPEC2.md`) replaces the reconstruction by
+a flux form with three channels per face:
+
+    F = 1/2 (g_i + g_{i+1}) - (1/4 - s2/12) B2(g) - 1/2 smax m_h J(w) - 1/2 smax mu (w_{i+1} - w_i)
+
+`m_h` is a fourth-difference dissipation (`m_h = 1`, `mu = 0`, `s2 = 0`: centred-slope MUSCL-Rusanov), `mu` a fraction
+of the Rusanov diffusion and `s2` a dispersion coefficient. Each channel stays inside a box, in the face Courant
+number `nu`, that keeps the linearised coupled IMEX step stable for `s2` in [1, 2] (`bands/flux_box_second_order.py`,
+`bands/bands_second_order_flux.hpp`). Per stage, Zalesak FCT limits the density against the first-order Rusanov flux
+(bounds relaxed at smooth extrema), and the pressure stage is the first-order operator's host fix with positivity
+(`ce=1 warm=1 picard=3 pos=1 prelax=1`). The non-learned control is OPT2, `(m_h, mu, s2) = (m_lo(nu), 0, 1 + nu^2)`:
+the lower corner of the box, where `m_h = nu^3/3` and `s2 = 1 + nu^2` cancel the leading dissipative and dispersive
+errors of linear advection. The learned dose (`dose=net`, 3 outputs) moves the three channels inside the box and
+starts from OPT2.
+
+Two changes made the dose a continuous function of the state: the box is interpolated linearly between its nodes
+in `nu` (with the conservative piecewise-constant rule of the first box, a 1-ulp change of cfl moved the final state
+of Sod by 9.0e-4; now by 1.9e-14), and the diffusion channel scales with `nu` (a fixed `mu_l` acts in full in every
+step, however short).
+
+Checks: `experiments/verify_ldo2.py` (`slope=minmod dose=host|mec` reproduce `host2` and `mec2` bit for bit; bounds,
+conservation, the dose mapping, the features, the refused configurations) and `learned/golden2_test.py`, the C++
+against the JAX twin `learned/twin2.py` on 22 configurations: the time step bit for bit in every step, every step
+from the C++ state within `max(1e-11, 1e3 gtol)` (the twin solves the pressure systems exactly, the C++ by GMRES to
+`gtol`), the last stage's dose and per-face dump bit for bit from the C++'s own stage state, whole runs within the
+round-off spread, and the gradients (SPEC2 section 8).
+
+Found on the way (SPEC2 sections 4, 8 and 9): the FCT factor of a face whose antidiffusive flux is at round-off level
+is a ratio of round-off quantities, so the state is continuous there but its derivative depends on the rounding
+(the derivative of a 30-step Sod rollout changed by up to 3.5e-4 between two evaluation orders); and OPT2 is
+under-dissipative in expansions: its pressure reaches the positivity floor on DoubleRare123 (187 floored final
+pressures, summed over the steps, N = 200) and in a moderate double rarefaction (`rp` with `rho` = 1 and 0.8, `u` =
+-1.6 and 1.8, `p` = 0.4 and 0.3, exact star pressure 4.5e-3: 887 at N = 64), where a random 12-input network
+(over the faces of a stronger expansion: mean `m_h` 0.45, mean `nu mu` 0.23) floors none. Where many pressures are
+floored the training loss is not smooth in the weights.
+
 ## Layout
 
     bands/FIRST_ORDER.md, SECOND_ORDER.md     derivations, proofs, verification, review notes
     bands/first_order.py, second_order.py, coupled_second_order.py   generate tables/, figures/ and the headers
     bands/bands_first_order.hpp, bands_second_order.hpp              header-only C++17 band and box functions
     bands/tests/           C++ tests of the headers; production/ cross-checks the models against the host code
+    bands/flux_box_second_order.py   the box of the flux-form operator on the second-order host (s2 in [1, 2])
+                           -> tables/second_order_flux_*.json and bands_second_order_flux.hpp
+    bands/tests/test_bands_second_order_flux.cpp   C++ test of that header against the tables
     host1d/ldo1d.hpp       the operator, FCT, dose policies and host fix on the first-order IMEX host
-    host1d/main_ldo1d.cpp  driver: main_ldo1d <test> <N> <hllc1|host|mec|ldo> [key=value ...]
+    host1d/ldo2_1d.hpp     the operator on the second-order host (flux form, box, FCT per stage, pressure update)
+    host1d/main_ldo1d.cpp  driver: main_ldo1d <test> <N> <hllc1|host|mec|ldo|host2|mec2|ldo2> [key=value ...]
     host1d/upstream/       unchanged copies of the MEC repository's 1D host, HLLC reference and MEC correction
     experiments/run_suite.py         1D comparison suite -> experiments/results/suite_1d.{md,json}
     experiments/verify_prototype.py  regression checks (bit-exact host, band, FCT bounds, conservation)
+    experiments/verify_ldo2.py       regression checks of ldo2 (bit-exact host2/mec2, bounds, conservation, mapping)
     experiments/upstream/            unchanged copies of the MEC repository's exact Riemann solver and MUSCL reference
     host1d/ldo_net.hpp     the network of the learned dose (reads the netio text format)
     learned/SPEC.md        contract between the C++ operator and the JAX twin (features, mapping, s2 term, Mach guard)
@@ -430,6 +476,10 @@ runs as in round 3, bit for bit.
                            LW+s2f0.85, the best constant on the exact joint set, and (round 8) S2OPT, the one-step
                            control
     learned/distil_front.py  round 6: the hand rule on the front inputs and its distillation into a network
+    learned/SPEC2.md       phase 3: contract of the operator on the second-order host (C++, twin, tests)
+    learned/twin2.py       JAX twin of ldo2 (run, rollout for training; reuses twin.py)
+    learned/golden2_test.py  C++ vs twin2: teacher-forced steps, dumps, whole runs, twin internals, gradients
+    learned/train2.py      training on the second-order host (train.py's data, loss and loop on twin2; OPT2 baseline)
     learned/ROUND1.md      round-1 results, review and round-2 plan
     learned/ROUND2.md      round-2 results: pressure positivity, the exact joint set, training and evaluation
     learned/ROUND3.md      round-3 results: the live level channel, new training data, the FCT relaxation at smooth
@@ -501,12 +551,19 @@ runs as in round 3, bit for bit.
     python learned_dissipation/learned/evaluate.py <weights> --round 8 --label R8 --extra-N 100,200,800 \
         --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r8d.json --md learned_dissipation/build/eval/r8d.md
 
+    python learned_dissipation/experiments/verify_ldo2.py           # phase 3: checks of ldo2
+    python learned_dissipation/learned/golden2_test.py              # phase 3: C++ vs twin2
+    XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train2.py \
+        --out learned_dissipation/build/train/p3a [--seed 0] [--iters 400] --sel-alt --save-ckpts
+
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py
     python learned_dissipation/bands/coupled_second_order.py        # 20-40 min; --header-only: header + test vectors, < 1 s
     python learned_dissipation/bands/tests/production/check_production.py     # about 20 s
     g++ -std=c++17 -O2 -Wall -Wextra -I learned_dissipation/bands learned_dissipation/bands/tests/test_bands_first_order.cpp -o /tmp/t1 && /tmp/t1 learned_dissipation/bands/tables
     g++ -std=c++17 -O2 -Wall -Wextra learned_dissipation/bands/tests/test_bands_second_order.cpp -o /tmp/t2 && /tmp/t2 learned_dissipation/bands
+    python learned_dissipation/bands/flux_box_second_order.py       # phase 3 box; --reuse-nodes: keep the tabulated nodes
+    g++ -std=c++17 -O2 -Wall -Wextra learned_dissipation/bands/tests/test_bands_second_order_flux.cpp -o /tmp/t3 && /tmp/t3 learned_dissipation/bands
 
 Requires g++ (C++17) and numpy; the band scripts also use scipy, sympy and matplotlib; `learned/` uses jax. Binaries are built into
 `learned_dissipation/build/` (ignored by git).

@@ -1,7 +1,8 @@
 // Driver for the 1D learned-dissipation-operator prototype.
 //   main_ldo1d <test> <N> <method> [key=value ...]
 // methods: hllc1 (explicit Godunov-HLLC), host (upstream first-order IMEX), mec (upstream + MEC correction),
-//          ldo (this prototype).
+//          ldo (this prototype), host2 (upstream second-order IMEX, imex2.hpp), mec2 (host2 + MEC correction),
+//          ldo2 (the operator on the second-order host, ldo2_1d.hpp; keys below and learned/SPEC2.md).
 // keys: closure=dk|mk  dose=host|lw|lxf|const|ev|net  a=<level>  cev=<c_E>  evmax=<level>  fct=0|1  ce=0|1
 //       jacobi=0|1  warm=0|1  p2cap=0|1  picard=<n>  cfl=<C>  T=<t_end>  gtol=  grestart=  gmaxit=  out=<file>
 // keys of the learned dose (method ldo; learned/SPEC.md):
@@ -133,6 +134,29 @@
 // Test set and initial data follow experiments/1d/main1d.cpp of the MEC repository.
 #include <cstdio>
 #include <cstdlib>
+// keys of method ldo2 (learned/SPEC2.md):
+//       slope=minmod|flux  minmod: the upstream MUSCL-minmod flux with dose=host (default) or dose=mec, imex1d::run2
+//                       without (with) MEC bit for bit under the upstream pressure keys; flux: the flux form with the
+//                       channels (m_h, mu_l, s2) of SPEC2 section 2 and dose=const|opt (default)|net
+//       m=, mu=, s2=    dose=const: m_h, mu, s2 (defaults 1, 0, 1), mu_l = nu mu (mu: the fraction of the Rusanov
+//                       diffusion); mu= is also the mu of dose=opt (default 0)
+//       mfac=, optc=    dose=opt: m_h = mfac nu^3/3, s2 = 1 + optc nu^2 (defaults 1, 1); optc is also the centre of
+//                       s2 of dose=net
+//       box=0|1         clamp the dose of the face into the coupled-safe box of bands/bands_second_order_flux.hpp
+//                       (default 1; dose=net needs box=1)
+//       weights=<file>  dose=net: a network with 8, 9, 10 or 12 inputs and 3 outputs (SPEC2 section 3)
+//       fct=0|1         stage-wise FCT on density against the first-order Rusanov flux (flux form; default 1)
+//       fctrelax=, fctratio=, relfloor=   FCT bounds at smooth extrema: kappa (default 0.25 with fct=1), sigma
+//                       (default 0.5) and the relative floor theta (default 0.5 with kappa > 0) (SPEC2 section 4)
+//       ce=, jacobi=, warm=, picard=, pos=, prelax=, peps=, ptheta=, pm0=, pnewton=   the pressure update of the first
+//                       -order operator (learned/SPEC.md, sections 4 and 11); all off: the upstream pressure stage
+//       startup=<n>     the first n steps with the acoustic CFL (default 5, as imex1d::run2)
+//       dump=<file>     the faces of the last stage of the last step: N+1 records of 6 + n_in doubles (face, nu, m_h,
+//                       mu_l, s2, FCT factor, then the network features with dose=net)
+//       dumpstate=<file>   the explicit stage state of that stage (the input of its faces): 3N doubles rho[N] q[N]
+//                       E[N] (learned/golden2_test.py recomputes the dumped faces from it)
+//       trace=<file>    as with method ldo: the state before every step and after the last one, records of 3 + 4N
+//                       doubles (steps t dt rho[N] q[N] E[N] p[N]; learned/golden2_test.py)
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -142,6 +166,8 @@
 #include <vector>
 #include "ldo1d.hpp"
 #include "upstream/1d/Godunov-HLLC.hpp"
+#include "upstream/1d/imex2.hpp"
+#include "ldo2_1d.hpp"
 
 using std::vector;
 
@@ -162,13 +188,27 @@ int main(int argc, char** argv)
     }
     // every key must be known, and a test's own keys are refused on the other tests (learned/SPEC.md, section 11)
     static const std::set<std::string> known = {
-        "M", "T", "a", "amp", "bc", "ce", "cev", "cfl", "closure", "dose", "dump", "evmax", "fct", "gmaxit",
+        "M", "T", "a", "amp", "bc", "ce", "cev", "cfl", "closure", "dose", "dump", "dumpstate", "evmax", "fct",
+        "gmaxit",
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
         "map2", "map3", "map4", "gate8", "gate8lo", "gate8win", "floornu", "floorw", "floordu", "pos", "prelax",
         "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights", "x0",
-        "fctrelax", "fctratio", "sdose", "s2opt", "gateopt", "optwin"};
+        "fctrelax", "fctratio", "sdose", "s2opt", "gateopt", "optwin",
+        "slope", "m", "mu", "mfac", "optc", "box", "relfloor"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
+    // the keys of one operator are refused with the other (a key that would otherwise be ignored)
+    static const std::set<std::string> keys_ldo2 = {"slope", "m", "mu", "mfac", "optc", "box", "relfloor",
+                                                    "dumpstate"};
+    static const std::set<std::string> keys_ldo1 = {
+        "a", "cev", "evmax", "p2cap", "mguard", "map2", "map3", "map4", "gate8", "gate8lo", "gate8win", "floornu",
+        "floorw", "floordu", "s2f", "sdose", "s2opt", "gateopt", "optwin"};
+    for (const auto& kvp : kv) {
+        if (keys_ldo2.count(kvp.first) && method != "ldo2") {
+            std::fprintf(stderr, "%s= is a key of method ldo2\n", kvp.first.c_str()); return 2; }
+        if (keys_ldo1.count(kvp.first) && method == "ldo2") {
+            std::fprintf(stderr, "%s= is a key of method ldo, not of ldo2\n", kvp.first.c_str()); return 2; }
+    }
     for (const char* key : {"rL", "uL", "pL", "rR", "uR", "pR", "x0", "bc"})
         if (test != "rp" && kv.count(key)) { std::fprintf(stderr, "%s= is a key of test rp only\n", key); return 2; }
     for (const char* key : {"k", "amp", "var", "M", "u0"})
@@ -320,6 +360,130 @@ int main(int argc, char** argv)
         for (int i = 0; i < N; ++i) {
             ro[i] = S.rho[i]; qo[i] = S.q[i]; Eo[i] = S.E[i];
             uo[i] = S.q[i] / std::max(S.rho[i], 1e-12); po[i] = S.p[i];
+        }
+    } else if (method == "host2" || method == "mec2") {   // upstream second-order host (imex2.hpp), unchanged
+        H.mec = (method == "mec2");
+        imex1d::State S = imex1d::init(rho, u, p, eps);
+        steps = imex1d::run2(S, H, T);
+        for (int i = 0; i < N; ++i) {
+            ro[i] = S.rho[i]; qo[i] = S.q[i]; Eo[i] = S.E[i];
+            uo[i] = S.q[i] / std::max(S.rho[i], 1e-12); po[i] = S.p[i];
+        }
+    } else if (method == "ldo2") {   // the operator on the second-order host (ldo2_1d.hpp, learned/SPEC2.md)
+        ldo2::Params P; P.base.host = H; P.base.host.mec = false;
+        const std::string sl = get("slope", "minmod");
+        if (sl == "minmod") P.slope = ldo2::Slope::minmod;
+        else if (sl == "flux") P.slope = ldo2::Slope::flux;
+        else { std::fprintf(stderr, "unknown slope %s (minmod|flux)\n", sl.c_str()); return 2; }
+        const bool flux = P.slope == ldo2::Slope::flux;
+        const std::string d = get("dose", flux ? "opt" : "host");
+        if (d == "host") P.dose = ldo2::Dose::host;
+        else if (d == "mec") P.dose = ldo2::Dose::mec;
+        else if (d == "const") P.dose = ldo2::Dose::constant;
+        else if (d == "opt") P.dose = ldo2::Dose::opt;
+        else if (d == "net") P.dose = ldo2::Dose::net;
+        else { std::fprintf(stderr, "unknown dose %s (host|mec|const|opt|net)\n", d.c_str()); return 2; }
+        auto flag = [&](const char* key, bool dflt, bool& v) {
+            const std::string s = get(key, dflt ? "1" : "0");
+            if (s != "0" && s != "1") { std::fprintf(stderr, "bad value %s=%s (0|1)\n", key, s.c_str()); return false; }
+            v = (s == "1");
+            return true;
+        };
+        if (!(flag("box", true, P.box) && flag("fct", flux, P.fct) && flag("ce", false, P.base.cons_energy)
+              && flag("jacobi", false, P.base.jacobi) && flag("warm", false, P.base.warm)
+              && flag("pos", false, P.base.positivity) && flag("prelax", false, P.base.pos_relax)))
+            return 2;
+        double startup = P.startup, pnewton = P.base.pos_newton;
+        if (!(num("m", P.m_const, P.m_const) && num("mu", P.mu_const, P.mu_const) && num("s2", P.s2_const, P.s2_const)
+              && num("mfac", P.m_fac, P.m_fac) && num("optc", P.opt_c, P.opt_c)
+              && num("fctrelax", P.fct ? 0.25 : 0.0, P.fct_relax)
+              && num("fctratio", P.fct_relax_ratio, P.fct_relax_ratio)
+              && num("relfloor", P.fct_relax > 0.0 ? 0.5 : 0.0, P.fct_relax_floor)
+              && num("startup", startup, startup)
+              && num("peps", P.base.p_eps, P.base.p_eps) && num("ptheta", P.base.pos_theta, P.base.pos_theta)
+              && num("pm0", P.base.pos_M0, P.base.pos_M0) && num("pnewton", pnewton, pnewton)))
+            return 2;
+        if (!(startup >= 0.0 && startup <= 1e9 && startup == std::floor(startup))) {
+            std::fprintf(stderr, "ldo2: startup must be an integer >= 0\n"); return 2; }
+        if (!(pnewton >= 1.0 && pnewton <= 1e9 && pnewton == std::floor(pnewton))) {
+            std::fprintf(stderr, "ldo2: pnewton must be an integer >= 1\n"); return 2; }
+        P.startup = (int)startup;
+        P.base.pos_newton = (int)pnewton;
+        ldo1d::Net net;
+        if (P.dose == ldo2::Dose::net) {
+            if (!kv.count("weights")) { std::fprintf(stderr, "dose=net needs weights=<file>\n"); return 2; }
+            try {
+                net.load(kv["weights"]);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "%s\n", e.what());
+                return 1;
+            }
+            P.net = &net;
+        } else if (kv.count("weights")) {
+            std::fprintf(stderr, "weights= is a key of dose=net\n"); return 2;
+        }
+        try {
+            ldo2::check_config(P);
+            if (!(P.base.host.cfl > 0.0 && P.base.host.cfl <= 1.0))
+                throw std::invalid_argument("ldo2: cfl must be in (0, 1]");
+        } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 2;
+        }
+        imex1d::State S = imex1d::init(rho, u, p, eps);
+        ldo2::Ctx cx;
+        cx.want_dump = kv.count("dump") > 0 || kv.count("dumpstate") > 0;
+        FILE* ftr = nullptr;
+        bool trace_ok = true;
+        if (kv.count("trace")) {
+            ftr = std::fopen(kv["trace"].c_str(), "wb");
+            if (!ftr) { std::fprintf(stderr, "cannot open %s\n", kv["trace"].c_str()); return 1; }
+            cx.on_step = [&](const imex1d::State& St, double t, double dt) {
+                const double head[3] = {double(cx.steps), t, dt};
+                trace_ok = trace_ok && std::fwrite(head, sizeof(double), 3, ftr) == 3;
+                for (const vector<double>* v : {&St.rho, &St.q, &St.E, &St.p})
+                    trace_ok = trace_ok && std::fwrite(v->data(), sizeof(double), N, ftr) == (size_t)N;
+            };
+        }
+        steps = ldo2::run(S, P, T, cx);
+        if (ftr && (std::fclose(ftr) != 0 || !trace_ok)) {
+            std::fprintf(stderr, "cannot write %s\n", kv["trace"].c_str());
+            return 1;
+        }
+        for (int i = 0; i < N; ++i) {
+            ro[i] = S.rho[i]; qo[i] = S.q[i]; Eo[i] = S.E[i];
+            uo[i] = S.q[i] / std::max(S.rho[i], 1e-12); po[i] = S.p[i];
+        }
+        // header diagnostics: limited fraction, mean m_h, p-floor clips, FCT violation, mean s2 (the others 0)
+        const double nfc = cx.st.faces ? double(cx.st.faces) : 1.0;
+        diag[0] = cx.st.limited / nfc; diag[3] = cx.st.sum_m / nfc; diag[4] = double(cx.c1.st.clip_p);
+        diag[5] = cx.st.fct_viol; diag[7] = cx.st.sum_s2 / nfc;
+        std::printf("ldo2: mean m_h=%.4f mu_l=%.4f s2=%.4f alpha=%.4f, limited %.4f, min alpha %.3f, fct_viol %.1e, "
+                    "clamped %.4f, invalid %ld, max nu %.3f, rho clamps %ld, relaxed cells %ld\n",
+                    cx.st.sum_m / nfc, cx.st.sum_mu / nfc, cx.st.sum_s2 / nfc, cx.st.sum_alpha / nfc,
+                    cx.st.limited / nfc, cx.st.min_alpha, cx.st.fct_viol, cx.st.clamped / nfc, cx.st.invalid,
+                    cx.st.max_nu, cx.st.rho_clamp, cx.st.relax_cells);
+        if (cx.c1.st.solves)
+            std::printf("pressure solves: %ld, capped %ld, worst relative residual %.1e, p-floor clips %ld\n",
+                        cx.c1.st.solves, cx.c1.st.capped, cx.c1.st.max_relres, cx.c1.st.clip_p);
+        if (P.base.positivity)
+            std::printf("positivity: pos_floored_solve=%ld pos_floored_final=%ld pos_nonconv=%ld pos_min_p=%.17g "
+                        "pos_M_max=%.17g pos_relax_cells=%ld\n", cx.c1.st.pos_floored_solve,
+                        cx.c1.st.pos_floored_final, cx.c1.st.pos_nonconv, cx.c1.st.pos_min_p, cx.c1.st.pos_M_max,
+                        cx.c1.st.pos_relax_cells);
+        for (const char* key : {"dump", "dumpstate"}) {
+            if (!kv.count(key)) continue;
+            const std::string& fn = kv[key];
+            const vector<double>& v = std::strcmp(key, "dump") == 0 ? cx.dump : cx.dump_state;
+            FILE* fd = std::fopen(fn.c_str(), "wb");
+            if (!fd) { std::fprintf(stderr, "cannot open %s\n", fn.c_str()); return 1; }
+            if (v.empty()) std::fprintf(stderr, "warning: no step was taken, %s is empty\n", fn.c_str());
+            const size_t n = v.size();
+            const bool ok = n == 0 || std::fwrite(v.data(), sizeof(double), n, fd) == n;
+            if (std::fclose(fd) != 0 || !ok) { std::fprintf(stderr, "cannot write %s\n", fn.c_str()); return 1; }
+            if (std::strcmp(key, "dump") == 0)
+                std::printf("dump: %s, %zu records of %d fields\n", fn.c_str(), n / (size_t)cx.dump_fields,
+                            cx.dump_fields);
         }
     } else if (method == "ldo") {
         ldo1d::Params P; P.host = H; P.host.mec = false;
