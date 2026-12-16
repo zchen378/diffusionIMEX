@@ -1834,3 +1834,13 @@ At `R = 0` the cube root has an infinite derivative; under `stop_gradient` it is
   (`learned/weights/round7/r7d_it250.txt`) on waves of 200 and 100 cells per wavelength at cfl 0.5, T = 1,
   `sdose=1`: at least 0.98 of S2MAX's error with the keys of round 7 (the gate is closed), at most 0.86 and 0.77
   with `gateopt=1 optwin=8` (measured 1.000 and 0.997; 0.831 and 0.736).
+
+### Training and evaluation
+
+`train.py --round 8` is round 7 with `--sdose 1` (twin `Opts.startup_dose`: the network, the baseline of the loss,
+LW-FCT and the baselines of the selection set take their dose from the first step) and `--gate-opt 1 --opt-win 8`
+for the network. The selection events log S2OPT against S2MAX on the selection set, and `--baseline s2opt`
+normalises the loss with S2OPT in place of S2MAX (not used in round 8). `evaluate.py --round 8` runs every method
+of this operator with `sdose=1`, the network with the keys of round 7 and `gateopt=1 optwin=8`, and adds S2OPT
+(`LW-FCT+s2opt`) to the controls; `--sdose 0` and `--gate-opt 0` go back one step each. `MEC` and the upstream host
+are not touched. Results: `ROUND8.md`.

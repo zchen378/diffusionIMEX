@@ -64,6 +64,8 @@ step, set for the network and for S2MAX):
   corner down to 50 cells per wavelength only because of the five steps. With the dose from the first step the
   best constant of the scan is `v = 0.80` at 200 and 100 cells per wavelength (0.877 and 0.811 of S2MAX's
   error), 0.85 at 50 (0.658) and 0.90 at 25 (0.458).
+- **Round 8 is in `ROUND8.md`**: the startup steps (section 1), the one-step control that replaces the corner
+  under the closed gate (sections 2 and 3), and the networks of this file under both (sections 3 and 5).
 
 ## Summary
 

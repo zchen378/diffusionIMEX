@@ -157,6 +157,11 @@ Observations:
   because its dose stays below the Lax-Wendroff corner.
 * MEC's advantage at CFL 0.95 (about 9x smaller error than LW-FCT) comes from its dispersion channel;
   LW-FCT also clips smooth extrema (FCT) and terraces in long-time smooth transport.
+  Round 8 (`learned/ROUND8.md`, section 1): about half of that factor was a rule of this operator. In the table
+  above every method of it takes the host's dose in its first five steps, and MEC does not. With the operator's
+  dose from the first step (`sdose=1`) LW-FCT has 5.1, 4.6 and 4.0 times MEC's error on this test (N = 100, 200,
+  400) in place of 9.3, 9.1 and 8.0, the corner of the joint set (S2MAX) 1.33, 1.18 and 0.99 times and the
+  one-step control (S2OPT) 0.75, 0.85 and 0.83 times.
 * LW-FCT overshoots more at the strongest shocks (Toro 3/4/5: 5-6% of the density range against 0.1% for the host).
 * The entropy-viscosity sensor adds almost nothing over LW-FCT in 1D: in smooth flow it selects Lax-Wendroff,
   and at shocks the FCT limiter already does the work.
@@ -180,8 +185,9 @@ and 3: the level a and the dispersion channel s2) is specified in `learned/SPEC.
 symbol to 1.2e-15, the one-step 3x3 Fourier matrices against the linear model, and the gradients against finite
 differences. Item 2 (FCT bound relaxation at smooth extrema) is round 3's `fctrelax=<kappa>` (`learned/SPEC.md`,
 section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) and a second output mapping
-(`learned/SPEC.md`, sections 2 and 14-18), and round 7 the gate on a window (section 19), all off by default: an
-8-input network without the new keys runs as in round 3, bit for bit.
+(`learned/SPEC.md`, sections 2 and 14-18), round 7 the gate on a window (section 19) and round 8 the dose from
+the first step and the one-step control (section 20), all off by default: an 8-input network without the new keys
+runs as in round 3, bit for bit.
 
 **Round 1 result** (`learned/ROUND1.md`, reviewed independently):
 
@@ -357,6 +363,48 @@ section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) an
   harm in the objective and the selection are proposed for round 8. The regularisation of the pressure-feature
   derivative.
 
+**Round 8 result** (`learned/ROUND8.md`):
+
+* **The startup steps.** Since round 1 every method of this operator took the host's dose (upwind) in its first
+  five steps; the upstream host changes only its time step there, and MEC acts from the first step. On resolved
+  waves at cfl 0.9 the five steps were 40 to 91 % of S2MAX's error at T = 1, and 83 to 86 % on the smooth test at
+  cfl 0.95, where they were the gap to MEC (S2MAX: 7.1 to 8.0 times MEC's error with them, 1.33 to 0.99 times
+  without). `sdose=1` (`learned/SPEC.md`, section 20; off by default) takes the operator's dose from the first
+  step.
+* **The one-step control.** The corner is not the best control on the frontier of the exact set: the best one for
+  a step on a mode has a closed form in the face Courant number and the resolution of the density, `v1(nu, R)`.
+  **S2OPT** (`dose=lw s2opt=1 optwin=8`), without a network and without a fitted constant: 0.854 of S2MAX's error
+  on the suite and 0.932 over the 71 runs (FRONT 0.891 and 0.952), 0.508 over 25 resolved-wave cells where the
+  best constant of each cell gives 0.491; worse than S2MAX on the colliding streams (4 to 5 %), Sod and TwoRare
+  (up to 2.3 %).
+* **Under the gate** (`gateopt=1 optwin=8`): the network returns to the one-step control where the density is
+  resolved. The round-7 networks, not retrained (C++, 21 cases, relative to S2MAX with the same startup rule):
+  suite 0.849 as run in round 7, 0.792 with `sdose=1`, 0.758 (0.755-0.761) with the control as well. In their own
+  error they have 0.667 of what they had in round 7 on the suite (a tenth on the smooth test at cfl 0.95); the
+  contacts, the Riemann problems and the sweeps are unchanged.
+* **Training under the new operator** (round 7's recipe, three seeds, from the distilled networks and from the
+  round-7 networks) gave no better network. On the selection set the round-7 networks under the new operator are at
+  0.827 to 0.828, and every other checkpoint of the six runs is at 0.829 or above (0.830 to 0.832 at their ends).
+  By the rule fixed beforehand **the networks of round 8 are the weights of round 7, run with the keys of round
+  8**. The networks trained from the distilled ones are level on the suite (0.760 against 0.758), worse on the
+  contacts (0.706 against 0.683) and better on resolved waves (0.442 against 0.468 over the 45 cells of the wave
+  table; S2OPT 0.495) and on the smooth test at cfl 0.4 (0.581 against 0.598).
+* **Result, three seeds:** suite 0.758, 71 runs 0.818; against S2OPT 0.888 and 0.879. What the network adds to
+  the control is at jumps (the contacts at 0.753 of S2OPT's error, the Riemann problems at 0.859); on the smooth
+  test it adds 1 to 3 % (0.990 and 0.966). Better than S2MAX on 18 of the 21 cases for every network; Sod (1.022)
+  and TwoRare (1.027) are still worse.
+* **Against MEC** (the 21 cases; MEC as published on the upstream host): 0.384 (0.383-0.386) of MEC's error and
+  better in each of the 21 cases, for every network; S2OPT alone 0.433, also better in each. As run in round 7
+  the networks were at 7 to 8 times MEC's error on the three cases of the smooth test at cfl 0.95.
+* **Which networks to use:** `learned/weights/round8/`, with `sdose=1 gateopt=1 optwin=8` on top of the keys of
+  round 7. The networks of the round (`r8e_it000.txt`, `r8es1_it000.txt`, `r8es2_it000.txt`: round 7's weights)
+  where contacts matter; the three trained under the new operator (`r8d_it200.txt`, `r8ds1_it200.txt`,
+  `r8ds2_it250.txt`) on resolved waves. Without a network: S2OPT.
+* **Not done:** a term against harm (Sod, TwoRare; single slow tubes of the validation pools at 2.1 to 2.6 times
+  S2MAX's loss for some network); the control as the base of the `s2` channel, so that a zero output of the network
+  is S2OPT at every face; the control beyond leading order (7 to 17 % behind the best constant at 25 cells per
+  wavelength); the second-order host and two dimensions.
+
 ## Layout
 
     bands/FIRST_ORDER.md, SECOND_ORDER.md     derivations, proofs, verification, review notes
@@ -376,10 +424,11 @@ section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) an
     learned/golden_test.py C++ vs twin: initial data, teacher-forced steps, dumps, Fourier tests, gradients, benchmark
     learned/exact.py       exact references of the training problems (Riemann problems, periodic entropy waves)
     learned/bands_jax.py   the exact 1D band in JAX (edges and their derivatives; band_capped for the round-2 mapping)
-    learned/train.py       training, rounds 1-7 (pools, truncated backpropagation, Adam, 4-device shard_map;
-                           rounds 2-7: selection sets run to the final time; --resume, --fct-relax)
-    learned/evaluate.py    C++ suite evaluation of trained weights against host, MEC, LW-FCT, EV-FCT, S2MAX and (round 2)
-                           LW+s2f0.85, the best constant on the exact joint set
+    learned/train.py       training, rounds 1-8 (pools, truncated backpropagation, Adam, 4-device shard_map;
+                           rounds 2-8: selection sets run to the final time; --resume, --fct-relax)
+    learned/evaluate.py    C++ suite evaluation of trained weights against host, MEC, LW-FCT, EV-FCT, S2MAX, (round 2)
+                           LW+s2f0.85, the best constant on the exact joint set, and (round 8) S2OPT, the one-step
+                           control
     learned/distil_front.py  round 6: the hand rule on the front inputs and its distillation into a network
     learned/ROUND1.md      round-1 results, review and round-2 plan
     learned/ROUND2.md      round-2 results: pressure positivity, the exact joint set, training and evaluation
@@ -393,6 +442,8 @@ section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) an
                            a run from random weights
     learned/ROUND7.md      round-7 results: the loop through the gate, the gate on a window, the round-6 networks
                            under it and three seeds trained with it
+    learned/ROUND8.md      round-8 results: the startup steps, the one-step control, the round-7 networks under
+                           both, six runs trained under the new operator, and the comparison with MEC
     learned/weights/round1/  the two round-1 checkpoints (not adopted), their configs and training logs
     learned/weights/round2/  the round-2 checkpoints, their configs and training logs
     learned/weights/round3/  the round-3 checkpoints, their configs and training logs
@@ -401,10 +452,13 @@ section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) an
     learned/weights/round6/  the round-6 checkpoints (three seeds, the distilled networks they start from, the
                              run from random weights), configs and logs
     learned/weights/round7/  the round-7 checkpoints (three seeds, the run from random weights), configs and logs
+    learned/weights/round8/  the round-8 checkpoints (the networks of the round, which are round 7's weights, the
+                             three trained under the new operator, one later checkpoint), configs and logs of the
+                             six runs
 
 ## How to run
 
-    python learned_dissipation/experiments/verify_prototype.py      # checks 1-16
+    python learned_dissipation/experiments/verify_prototype.py      # checks 1-17
     python learned_dissipation/experiments/run_suite.py [--quick]
     python learned_dissipation/learned/golden_test.py               # about 40 min, 4 cores (needs jax, float64 on CPU)
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
@@ -441,6 +495,11 @@ section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) an
         --out learned_dissipation/build/train/r7d --iters 300 --sel-alt --save-ckpts   # the gate on a window
     python learned_dissipation/learned/evaluate.py <weights> --round 7 --label R7 --extra-N 100,200,800 \
         --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r7d.json --md learned_dissipation/build/eval/r7d.md
+    XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
+        --round 8 [--seed 1|2] --init-from learned_dissipation/learned/weights/round6/r6dist_s0.txt --lr 1e-3 \
+        --out learned_dissipation/build/train/r8d --iters 300 --sel-alt --save-ckpts   # sdose=1, the one-step control
+    python learned_dissipation/learned/evaluate.py <weights> --round 8 --label R8 --extra-N 100,200,800 \
+        --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r8d.json --md learned_dissipation/build/eval/r8d.md
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py
