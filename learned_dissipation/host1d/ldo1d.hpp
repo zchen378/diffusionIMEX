@@ -95,7 +95,8 @@ struct Params {
     bool cons_energy = false;   // conservative energy update after the Picard loop
     bool jacobi = false;        // Jacobi (diagonal) right preconditioner for the pressure GMRES
     bool warm = false;          // warm-start GMRES from the current pressure iterate (upstream starts from 0)
-    int startup = 5;            // first steps: acoustic CFL and host dose (as in the upstream run())
+    int startup = 5;            // first steps: acoustic CFL (as in the upstream run()) and, unless startup_dose,
+                                // the host dose (this operator's rule since round 1; upstream changes only dt)
     bool startup_dose = false;  // section 20: the dose of the operator from the first step on; the first `startup`
                                 // steps keep the acoustic CFL (false: host dose in those steps, rounds 1 to 7)
     bool picard2_cap = true;    // host.picard == 2: cap the upper band edge at mu_cap_picard2_1d(nu) (s2 = 0)
