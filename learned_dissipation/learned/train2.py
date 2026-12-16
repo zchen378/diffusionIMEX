@@ -15,10 +15,12 @@ What differs from train.py:
 - the operator: twin2.Opts2(dose='net', clamp_grad='pass') on the base configuration of SPEC2 (flux form, the box,
   FCT with relaxed bounds and the relative floor, the pressure update ce=1 picard=3 pos=1 prelax=1);
 - the network has 3 outputs (z0, z1, z2) -> (m_h, mu_l, s2) (SPEC2 section 3) and starts as OPT2: hidden layers
-  Glorot with gain 0.5 and zero biases (as netio.init_lw), the last layer zero with output biases (0, 0, 0), so that
-  m_h = m_lo(nu), mu_l = 0 and s2 = 1 + nu^2 at every face, OPT2 bit for bit. OPT2 is the lower corner of the box in
-  m_h and mu_l: those two channels can only add dissipation; s2 moves both ways in [1, 2]. With clamp_grad='pass' a
-  clamped output still receives the part of the gradient that moves it back inside (twin.clamp_pass);
+  Glorot with gain 0.5 and zero biases (as netio.init_lw), the last layer zero with output biases (-margin, -margin,
+  0) (--init-margin, default 0), so that m_h = m_lo(nu), mu_l = 0 and s2 = 1 + nu^2 at every face: OPT2's dose bit
+  for bit (the training rollouts of the two doses are different XLA programs, so their errors can differ at round-off
+  level). OPT2 is the lower corner of the box in m_h and mu_l: those two channels can only add dissipation; s2 moves
+  both ways in [1, 2]. With clamp_grad='pass' a clamped output still receives the part of the gradient that moves it
+  back inside (twin.clamp_pass);
 - the loss of a problem is the sum of its window errors over that of OPT2 on the same problem (es_base), and the
   checkpoint is chosen by the geometric mean over a selection set (train.SELECTION_SETS, run to the final time with
   twin2.run at --sel-N cells) of L1(rho) / L1(rho) of OPT2;
@@ -45,7 +47,7 @@ import netio          # noqa: E402
 import jax            # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 from jax import lax   # noqa: E402
-from jax.sharding import PartitionSpec as Pspec  # noqa: E402
+from jax.sharding import NamedSharding, PartitionSpec as Pspec  # noqa: E402
 
 BUCKETS = TR.BUCKETS4
 SLOW = 0.25                  # the probability of a slow problem (train.SLOW_CFL), as from round 4 on
@@ -148,13 +150,14 @@ def selection_errors(probs, opts, params=None):
     return np.array(errs)
 
 
-def init_layers(n_in, seed, hidden=HIDDEN, gain=0.5):
+def init_layers(n_in, seed, hidden=HIDDEN, gain=0.5, margin=0.0):
     """OPT2 at every face: hidden layers Glorot (gain 0.5) with zero biases, the last layer zero with output biases
-    (0, 0, 0)."""
+    (-margin, -margin, 0) (margin >= 0: below the lower edge of m_h and mu_l, where the clamps hold the dose at OPT2's
+    and clamp_pass lets through only the part of the gradient that raises the output)."""
     rng = np.random.default_rng(seed)
     sizes = (n_in,) + tuple(hidden)
     layers = [(netio._glorot(rng, a, b, gain), np.zeros(b)) for a, b in zip(sizes[:-1], sizes[1:])]
-    layers.append((np.zeros((sizes[-1], T2.N_OUT)), np.zeros(T2.N_OUT)))
+    layers.append((np.zeros((sizes[-1], T2.N_OUT)), np.array([-margin, -margin, 0.0])))
     return layers
 
 
@@ -190,6 +193,8 @@ def main():
     ap.add_argument("--sel-alt", action="store_true", help="also score every checkpoint on the other selection set")
     ap.add_argument("--save-ckpts", action="store_true", help="save the weights at every validation (ckpt/)")
     ap.add_argument("--init-from", default=None, help="start from these weights (netio format, 3 outputs)")
+    ap.add_argument("--init-margin", type=float, default=0.0,
+                    help="output biases (-margin, -margin, 0) of the initial network (still OPT2's dose)")
     ap.add_argument("--overwrite", action="store_true", help="replace the run in --out")
     args = ap.parse_args()
     n_dev = len(jax.devices())
@@ -201,7 +206,9 @@ def main():
                      (args.val < 1 or args.val_every < 1, "--val and --val-every must be >= 1"),
                      (not 1 <= args.batch <= args.pool, "--batch must be in [1, --pool]"),
                      (args.iters < 0 or args.seed < 0, "--iters and --seed must be >= 0"),
-                     (not (math.isfinite(args.lr) and args.lr >= 0.0), "--lr must be finite and >= 0")):
+                     (not (math.isfinite(args.lr) and args.lr >= 0.0), "--lr must be finite and >= 0"),
+                     (not (math.isfinite(args.init_margin) and args.init_margin >= 0.0), "--init-margin must be >= 0"),
+                     (args.init_from is not None and args.init_margin != 0.0, "--init-margin is for a fresh network")):
         if bad:
             ap.error(msg)
     if os.path.exists(os.path.join(args.out, "config.json")) and not args.overwrite:
@@ -214,7 +221,7 @@ def main():
             ap.error(f"--init-from {args.init_from}: layer sizes {sizes}, the run needs {args.features} inputs and "
                      f"{T2.N_OUT} outputs")
     else:
-        layers0 = init_layers(args.features, args.seed)
+        layers0 = init_layers(args.features, args.seed, margin=args.init_margin)
     os.makedirs(args.out, exist_ok=True)
     if args.overwrite:
         for n in OUTPUTS:
@@ -256,7 +263,9 @@ def main():
             raise SystemExit(f"bucket {b.name}: too few problems left after the dropped ones: use a larger --pool "
                              f"or --val")
 
-    params = T2.as_params(layers0)
+    # replicated on the mesh from the start: the parameters Adam returns are (the gradient is a replicated output of
+    # the shard_map), and a change of the input sharding would compile every jitted function a second time
+    params = jax.device_put(T2.as_params(layers0), NamedSharding(TR._mesh(n_dev), Pspec()))
     st = TR.adam_init(params)
     rng = np.random.default_rng(12345 + args.seed)
 
@@ -273,7 +282,7 @@ def main():
 
     def set_score(role):
         probs, base = sel[role]
-        e = selection_errors(probs, OPTS_NET, params)
+        e = selection_errors(probs, OPTS_NET, T2.as_params(TR.to_numpy(params)))   # one device (twin2.run)
         return float(np.exp(np.mean(np.log(e / base)))), e / base
 
     def validate(it):

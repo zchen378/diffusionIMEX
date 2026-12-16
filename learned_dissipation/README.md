@@ -480,6 +480,7 @@ floored the training loss is not smooth in the weights.
     learned/twin2.py       JAX twin of ldo2 (run, rollout for training; reuses twin.py)
     learned/golden2_test.py  C++ vs twin2: teacher-forced steps, dumps, whole runs, twin internals, gradients
     learned/train2.py      training on the second-order host (train.py's data, loss and loop on twin2; OPT2 baseline)
+    learned/evaluate2.py   C++ suite evaluation on the second-order host: host2, MEC2, host2+P, OPT2 and trained weights
     learned/ROUND1.md      round-1 results, review and round-2 plan
     learned/ROUND2.md      round-2 results: pressure positivity, the exact joint set, training and evaluation
     learned/ROUND3.md      round-3 results: the live level channel, new training data, the FCT relaxation at smooth
@@ -555,6 +556,8 @@ floored the training loss is not smooth in the weights.
     python learned_dissipation/learned/golden2_test.py              # phase 3: C++ vs twin2
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train2.py \
         --out learned_dissipation/build/train/p3a [--seed 0] [--iters 400] --sel-alt --save-ckpts
+    python learned_dissipation/learned/evaluate2.py [<weights>] [--label NET] --extra-N 100,200,800 --extra-cfl 0.2,0.8 \
+        --out learned_dissipation/build/eval/p3.json --md learned_dissipation/build/eval/p3.md
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py
