@@ -432,7 +432,7 @@ step, however short).
 
 Checks: `experiments/verify_ldo2.py` (`slope=minmod dose=host|mec` reproduce `host2` and `mec2` bit for bit; bounds,
 conservation, the dose mapping, the features, the refused configurations) and `learned/golden2_test.py`, the C++
-against the JAX twin `learned/twin2.py` on 22 configurations: the time step bit for bit in every step, every step
+against the JAX twin `learned/twin2.py` on 25 configurations: the time step bit for bit in every step, every step
 from the C++ state within `max(1e-11, 1e3 gtol)` (the twin solves the pressure systems exactly, the C++ by GMRES to
 `gtol`), the last stage's dose and per-face dump bit for bit from the C++'s own stage state, whole runs within the
 round-off spread, and the gradients (SPEC2 section 8).
@@ -445,6 +445,14 @@ pressures, summed over the steps, N = 200) and in a moderate double rarefaction 
 -1.6 and 1.8, `p` = 0.4 and 0.3, exact star pressure 4.5e-3: 887 at N = 64), where a random 12-input network
 (over the faces of a stronger expansion: mean `m_h` 0.45, mean `nu mu` 0.23) floors none. Where many pressures are
 floored the training loss is not smooth in the weights.
+
+Resolution gate (SPEC2 section 10; `gate8=`, `gate8win=`, `gate8lo=`). Two training runs without it made the
+periodic problems worse than OPT2 within 20 iterations (mean error ratio to OPT2 on the validation problems of
+`per200`: 2.58 after 10 iterations, 17.8 after 20) while the Riemann problems stayed near OPT2: OPT2 is accurate on
+resolved smooth flow, so small changes of the dose there cost a lot. As on the first-order host, the network's
+outputs are scaled by `g8 = min(1, max(0, (x8g - gate8lo) / (gate8 - gate8lo)))`, `x8g` the resolution feature `x8`
+of the face or its mean over a window of faces; where the gate is closed the dose is OPT2's bit for bit
+(`verify_ldo2.py` part 7, `golden2_test.py`).
 
 ## Layout
 

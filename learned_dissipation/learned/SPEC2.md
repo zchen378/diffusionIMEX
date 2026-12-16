@@ -268,8 +268,9 @@ the interpolated box. `learned/golden2_test.py`: the C++ against the twin (secti
 ## 8. JAX twin (`learned/twin2.py`) and golden test (`learned/golden2_test.py`)
 
 The twin implements `ldo2` with `slope=flux`, `ce=1` and `picard=3`: the doses of section 3, `box`, the gate of
-section 10, `fct`, `fctrelax`, `fctratio`, `relfloor`, `startup`, `acoustic_dt` and the pressure keys `pos`, `prelax`, `peps`,
-`ptheta`, `pm0`, `pnewton` (`opts_from_keys` maps the driver keys to `Opts2` and refuses the others). It takes from
+section 10, `fct`, `fctrelax`, `fctratio`, `relfloor`, `startup`, `acoustic_dt` and the pressure keys `pos`,
+`prelax`, `peps`, `ptheta`, `pm0`, `pnewton` (`opts_from_keys` maps the driver keys to `Opts2` and refuses the
+others). It takes from
 `learned/twin.py` the state, the test setups of `main_ldo1d` (`init_test`), the face features (SPEC.md section 2),
 the network (`mlp`) and the pressure update of the first-order operator (SPEC.md sections 4 and 11), called with the
 stage's `adt`. Entry points: `run(state, setup, opts, params)`, a Python loop over a jitted step with the time-step
@@ -319,29 +320,32 @@ final pressures on such expansions (section 9).
 
 `learned/golden2_test.py` (exit status 0 iff every check passes; the details are in its docstring):
 
-1. Teacher forcing on 22 cases: the base configuration on Sod, Toro 3, RP0 (`rpcontact`), the contact at
-   `p = 1e5`, DoubleRare123, the smooth wave at cfl 0.95 and 0.4, the colliding streams and the blast; the variants
+1. Teacher forcing on 25 cases: the base configuration on Sod, Toro 3, RP0 (`rpcontact`), the contact at `p = 1e5`,
+   DoubleRare123, the smooth wave at cfl 0.95 and 0.4, the colliding streams and the blast; the variants
    `dose=const`, `mfac=2 optc=0.5 mu=0.02`, `box=0`, `fctrelax=0 relfloor=0`, `pos=0 prelax=0`, `fct=0` and
-   `startup=0`; random networks with 8, 10 and 12 inputs on six of these problems. From the C++ state before every
-   step: the twin's `dt` against the C++'s (bit for bit in every step of every case) and one twin step against the
-   C++'s next state, per field relative to its largest value, `<= max(1e-11, 1e3 gtol)` (largest: 1.9e-14 at
-   `gtol = 1e-14` except the colliding streams, 8.9e-13; 2.8e-7 on RP0 and 9.2e-9 on the contact at `p = 1e5`, where
-   GMRES attains only 3e-10 and 2e-11). The last stage of the last step, op by op: the dose of every face from the
-   dumped `nu` and features, and every dumped field from the C++'s own stage state (`dumpstate=`), both bit for bit
-   (on Toro 3, 20 faces within 10 cells of a subnormal stage value are excluded: one of them differs, by the FCT
-   factor above).
+   `startup=0`; random networks with 8, 10 and 12 inputs on six of these problems, and on three under the gate of
+   section 10 (Sod: `gate8=0.4 gate8win=8 gate8lo=0.15`; the smooth wave: `gate8=0.4`, the face's own `x8`; the
+   colliding streams: `gate8=0.3 gate8win=4 gate8lo=0.1`). From the C++ state before every step: the twin's `dt`
+   against the C++'s (bit for bit in every step of every case) and one twin step against the C++'s next state, per
+   field relative to its largest value, `<= max(1e-11, 1e3 gtol)` (largest: 1.9e-14 at `gtol = 1e-14` except the
+   colliding streams, 8.9e-13, and 3.4e-12 with the gate; 2.8e-7 on RP0 and 9.2e-9 on the contact at `p = 1e5`, where
+   GMRES attains only 3e-10 and 2e-11). The last stage of the last step, op by op: the dose of every face from the dumped `nu` and features,
+   and every dumped field from the C++'s own stage state (`dumpstate=`), both bit for bit (on Toro 3, 20 faces within
+   10 cells of a subnormal stage value are excluded: one of them differs, by the FCT factor above).
 2. Whole runs: the final `rho`, `u`, `p` of the twin against the C++'s within `max(1e-9, 10 spread)`, the spread
    being the largest change of the final state under `cfl` + 1 or 2 ulp and a 10 times looser `gtol` (the FCT factor
    and the clamps are discontinuous at round-off level); equal step counts where the spread is at most 1e-9.
 3. Twin internals: the box lookup against the 507 lookups of `second_order_flux_lookup_checks.json` (bit for bit),
-   `rollout` against `run`, the zero network of `init_params` against `dose=opt` (bit for bit in `run`), the batched
+   `rollout` against `run`, the zero network of `init_params` against `dose=opt` (bit for bit in `run`), a random
+   12-input network under a gate closed at every face against `dose=opt` (bit for bit in `run`), the batched
    rollout against single ones.
-4. Gradients of a rollout loss (`fct_grad_delta = 1e-10`, `dt` frozen) on Sod (30 steps), the smooth wave (20 steps)
-   and the expansion `uL = -1, uR = 1.2` above (full time; its run with the 8-input network must floor final
-   pressures), each with an 8-input and a 12-input network: reverse mode against jvp op by op (`<= 1e-12`); with
-   8-input networks the jitted jvp against central differences within `max(1e-5, 10 spread)`, the spread being the
-   relative difference between the jitted and the op-by-op jvp (above); with 12-input networks reported only
-   (`x8..x11` carry no derivative); the gradient finite.
+4. Gradients of a rollout loss (`fct_grad_delta = 1e-10`, `dt` frozen) on Sod (30 steps), the smooth wave (20 steps) and
+   the expansion `uL = -1, uR = 1.2` above (full time; its run with the 8-input network must floor final pressures),
+   each with an 8-input and a 12-input network, and Sod with the 12-input network under the gate
+   (`gate8=0.4 gate8win=8 gate8lo=0.15`; the gate, a function of `x8`, carries no derivative either): reverse mode
+   against jvp op by op (`<= 1e-12`); with 8-input networks the jitted jvp against central differences within
+   `max(1e-5, 10 spread)`, the spread being the relative difference between the jitted and the op-by-op jvp (above);
+   with 12-input networks reported only (`x8..x11` carry no derivative); the gradient finite.
 
 ## 9. OPT2 in strong expansions
 
@@ -366,10 +370,10 @@ Why. Two training runs of `learned/train2.py` without a gate (60 iterations from
 `(0, 0, 0)` and `(-0.05, -0.05, 0)`) made the error of the periodic problems worse than OPT2's while the Riemann
 problems stayed near OPT2's: the mean error ratio to OPT2 on the validation problems of the bucket `per200` was 2.58
 after 10 iterations and 17.8 after 20 (157.5 with the biases -0.05), and on the selection problem `wave_M0.05` (one
-wavelength of a density wave advected at Mach number 0.05) 12.8 and 101 (1096). OPT2 is accurate on resolved smooth flow (the suite's smooth advection, N = 100,
-cfl 0.95: L1(rho) 5.4e-4 against 3.2e-2 for `host2`), so small changes of the dose there change the ratio a lot. The
-gate of the first-order operator (SPEC.md sections 15 and 19) holds the dose at its control where the density is
-resolved; here the control is OPT2.
+wavelength of a density wave advected at Mach number 0.05) 12.8 and 101 (1096). OPT2 is accurate on resolved
+smooth flow (the suite's smooth advection, N = 100, cfl 0.95: L1(rho) 5.4e-4 against 3.2e-2 for `host2`), so small
+changes of the dose there change the ratio a lot. The gate of the first-order operator (SPEC.md sections 15 and 19)
+holds the dose at its control where the density is resolved; here the control is OPT2.
 
 Definition (dose `net` with a network with `x8`: 9, 10 or 12 inputs; `Params::gate8 > 0`). Per face of a stage, `x8`
 is the resolution feature of SPEC.md section 2 (`ldo1d::face_resolution` of the density of the explicit stage state

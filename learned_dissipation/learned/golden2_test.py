@@ -30,6 +30,8 @@ status 0 iff every check passes.
    GMRES error of the two earlier pressure solves, amplified in the same way (1.9e-10 in s2 on Sod with net r12s1;
    changing the twin's state before the step by at most one ulp per value moved its dumped m_h by up to 1.6e-8, s2 by
    1.8e-9, the features by up to 8.9e-9 (x8) and the FCT factor of a face by 1).
+   Three cases run the network under the resolution gate (SPEC2 section 10): a window with a dead zone, the face's
+   own x8, a window of 4 with a dead zone; the dose check (a) then includes the gate.
 2. Whole runs: final rho, u, p (max |twin - C++| / max |C++| per field) <= max(1e-9, 10 spread), where the spread is
    the largest final-state change of the C++ under cfl + 1 ulp, cfl + 2 ulp and a 10x looser gtol, and of the twin
    under cfl + 1 ulp (the FCT and the box clamp are discontinuous at round-off level; see golden_test.py, part 2a).
@@ -39,14 +41,18 @@ status 0 iff every check passes.
    of run() and its final state differs from run()'s by at most max(1e-12, 10 spread) (the rollout and the per-step jit
    are different XLA programs, which can round differently, e.g. contract a*b + c into an FMA; spread: run() under
    cfl + 1 ulp); a network whose last layer is zero with output biases (-0.5, -0.5, 0) equals dose=opt bit for bit in
-   run() and within the same bound in the rollout; the batched rollout (vmap) equals the single rollouts (<= 1e-13).
+   run() and within the same bound in the rollout; a random 12-input network under a gate closed at every face
+   (gate8=2, gate8lo=1.5 > max x8, gate8win=8) equals dose=opt bit for bit in run(), with every face counted closed;
+   the batched rollout (vmap) equals the single rollouts (<= 1e-13).
 4. Gradients of a rollout loss with respect to the network parameters (dt frozen: dt_seq of the unperturbed run;
    fct_grad_delta = 1e-10, where the derivative of the Zalesak ratios is exact), on Sod (FCT active), a smooth wave
    and a mild asymmetric expansion (RP_FLOORS, the full time) whose run with the 8-input network (seed 17) floors
-   final pressures (required, 9 here), each with an 8-input and a 12-input network, along three random unit
-   directions. On stronger expansions OPT2 and random networks floor hundreds to thousands of final pressures, and
-   there the loss is not smooth: on rL=1 uL=-2.8 pL=0.4 rR=0.8 uR=3.1 pR=0.3, an 8-input network with 4140 floored
-   final pressures gave central differences between -3.6 and 56 along one direction over h = 1e-3 .. 1e-6.
+   final pressures (required, 9 here), each with an 8-input and a 12-input network, and Sod with the 12-input
+   network under the gate (gate8=0.4, gate8win=8, gate8lo=0.15; the gate is a function of x8 and carries no
+   derivative either), along three random unit directions. On stronger expansions OPT2 and random networks floor
+   hundreds to thousands of final pressures, and there the loss is not smooth: on rL=1 uL=-2.8 pL=0.4 rR=0.8
+   uR=3.1 pR=0.3, an 8-input network with 4140 floored final pressures gave central differences between -3.6 and 56
+   along one direction over h = 1e-3 .. 1e-6.
    (a) op by op (jax.disable_jit), the reverse-mode gradient (jax.grad, used for training) against jvp <= 1e-12;
    (b) spread = |jvp jitted - jvp op by op| / |jvp|: how much the derivative depends on round-off. Where the
        antidiffusive flux A of a face is at round-off level, its FCT factor is a ratio of round-off quantities (SPEC2
