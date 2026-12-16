@@ -106,9 +106,11 @@ struct Params {
     double gate8 = 0.0;                   // dose=net with map2|map3|map4 and a 9-input network (section 15): the
                                           // deviation of the outputs from the corner is scaled by min(1, x8 / gate8)
                                           // (0: no gate)
-    bool floornu = false;                 // dose=net with map4 (section 16): the floor in units of the step's largest
-                                          // face Courant number, mu = clamp(numax MU4(a), mu_lo, mu_top) with
-                                          // numax = max over the faces of x0: a viscosity whatever the time step
+    bool floornu = false;                 // dose=net with map4 (section 16): the floor in units of a face Courant
+                                          // number, mu = clamp(nuw MU4(a), mu_lo, mu_top): a viscosity whatever the
+                                          // time step. nuw is the largest x0 among the faces within floorw faces
+    int floorw = 0;                       // window half-width of floornu in faces (periodic: modulo N; otherwise
+                                          // the faces of the domain); 0: all faces (the step's Courant number)
     double s2_frontier = std::numeric_limits<double>::quiet_NaN();   // doses host|lw|lxf|const: s2 = c (1 - x0^2)
                                           // on the exact set, mu raised to mu_min(x0, s2) (NaN: off)
     // FCT bounds at smooth extrema (learned/SPEC.md, section 13)
@@ -245,6 +247,8 @@ inline void check_config(const Params& P) {
         throw std::invalid_argument("ldo1d: map4 is an output mapping of the network dose (dose=net)");
     if (P.floornu && !(P.dose == Dose::net && P.map4))
         throw std::invalid_argument("ldo1d: floornu scales the floor of map4 (dose=net with map4=1)");
+    if (P.floorw < 0) throw std::invalid_argument("ldo1d: floorw must be >= 0");
+    if (P.floorw > 0 && !P.floornu) throw std::invalid_argument("ldo1d: floorw is the window of floornu (floornu=1)");
     if (!(P.gate8 >= 0.0 && std::isfinite(P.gate8)))
         throw std::invalid_argument("ldo1d: gate8 must be finite and >= 0");
     if (P.gate8 > 0.0 && !(P.dose == Dose::net && (P.map2 || P.map3 || P.map4)))
@@ -573,13 +577,33 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
         }
     }
 
-    // section 16: the step's largest face Courant number (the largest x0), the unit of the map4 floor with floornu
-    double numax = 0.0;
-    if (use_net && P.map4 && P.floornu)
+    // section 16: the unit of the map4 floor with floornu, per face: the largest x0 (face Courant number) among the
+    // faces within floorw faces of it (periodic: face indices modulo N; otherwise the faces 0..N of the domain), or
+    // among all faces (floorw = 0, and a window that covers the domain)
+    Vec nuw;
+    if (use_net && P.map4 && P.floornu) {
+        Vec x0f(N + 1);
+        double numax = 0.0;
         for (int f = 0; f <= N; ++f) {
             const double uL = q(f - 1) / std::max(r(f - 1), RHO_MIN), uR = q(f) / std::max(r(f), RHO_MIN);
-            numax = std::max(numax, std::min(lam * std::max({std::fabs(uL), std::fabs(uR), SMALL}), 1.0));
+            x0f[f] = std::min(lam * std::max({std::fabs(uL), std::fabs(uR), SMALL}), 1.0);
+            numax = std::max(numax, x0f[f]);
         }
+        nuw.assign(N + 1, numax);
+        const int W = P.floorw;
+        const bool per = (H.bc == BC::periodic);
+        if (W > 0 && (per ? 2 * W + 1 < N : W < N))
+            for (int f = 0; f <= N; ++f) {
+                double m = 0.0;
+                for (int k = -W; k <= W; ++k) {
+                    int g = f + k;
+                    if (per) g = ((g % N) + N) % N;       // face N is face 0
+                    else if (g < 0 || g > N) continue;
+                    m = std::max(m, x0f[g]);
+                }
+                nuw[f] = m;
+            }
+    }
 
     for (int f = 0; f <= N; ++f) {
         const double rL = std::max(r(f - 1), RHO_MIN), rR = std::max(r(f), RHO_MIN);
@@ -661,7 +685,7 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
                 mu = std::min(mu_top, mu_lo + (0.5 * (a + 1.0)) * (mu_top - mu_lo));
             else if (use_net && P.map4) {   // section 15: the level is a floor on the dissipation
                 const double m4 = std::expm1((0.5 * kMu4Kappa) * (a + 1.0)) / mu4_norm;
-                mu = std::min(mu_top, std::max(mu_lo, P.floornu ? numax * m4 : m4));   // (section 16)
+                mu = std::min(mu_top, std::max(mu_lo, P.floornu ? nuw[f] * m4 : m4));   // (section 16)
             }
             else if (use_net) mu = (a <= 0.0) ? mu_lo + (a + 1.0) * (mu_mid - mu_lo) : mu_mid + a * (mu_top - mu_mid);
             else mu = std::min(mu_top, std::max(mu_lo, lam * s_of_level(a, smax, lam, mu_hi)));

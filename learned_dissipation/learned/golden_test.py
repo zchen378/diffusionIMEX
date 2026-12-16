@@ -51,13 +51,15 @@ process would otherwise exceed the kernel's limit on memory mappings).
       This is the precise check that both implement the same map; (a) bounds the divergence of the trajectories;
    c. the per-face dump of the last step (main_ldo1d dump=: x0..x7, a, s2, alpha, mu_eff, s2_eff, nu) against the
       twin's dump of the same step from the same C++ state, jitted and op by op with the C++ arithmetic: max abs
-      difference <= 1e-10; alpha, mu_eff and s2_eff are not compared on the faces whose anti-diffusive flux is
-      subnormal in the C++ (evaluated in numpy from the C++ state, which keeps subnormals as g++ does) and on their
-      neighbours: XLA flushes subnormal results to zero (SPEC section 9), so the twin can find no anti-diffusive flux
-      there and skip the face (alpha = 1) where the C++ limits a subnormal one (alpha = 0 in a uniform region), which
-      through the Zalesak sums can also change alpha at the two neighbouring faces; alpha A stays subnormal and the
-      step is the same (part 8, toro3 lw s2f=0.85: q = 8.6e-308 ahead of the shock gives Ar = -6.1e-309 at one face;
-      the faces where this mattered are reported);
+      difference <= 1e-10; alpha, mu_eff and s2_eff are not compared on the faces whose anti-diffusive flux, or
+      whose anti-diffusive density inflow lam A_rho of the limiter, is subnormal in the C++ (evaluated in numpy from
+      the C++ state, which keeps subnormals as g++ does) and on their neighbours: XLA flushes subnormal results to
+      zero (SPEC section 9), so the twin can find no anti-diffusive flux (or no inflow) there and leave the face alone
+      (alpha = 1) where the C++ limits a subnormal one (alpha = 0 in a uniform region), which through the Zalesak sums
+      can also change alpha at the two neighbouring faces; alpha A_rho stays below the round-off of the density and
+      the step is the same (part 8, toro3 lw s2f=0.85: q = 8.6e-308 ahead of the shock gives Ar = -6.1e-309 at one
+      face; part 10, the blast at T = 0.004: Ar = 2.4e-308 with lam Ar = 4.4e-310 at one face ahead of each of the
+      two fastest waves; the faces where this mattered are reported);
    d. no capped pressure solve; the trace's final state is the output state; viol_joint < 1e-14 and FCT bound
       violation < 1e-12 in both implementations; with the host fix no face outside the validated (M, nu) domain in
       either implementation (SPEC section 4.1; the Mach guard is on).
@@ -544,15 +546,21 @@ ROUND4_KEYS = ["map3=1", "fctrelax=0.25"]
 # SPEC section 15: the level as a dissipation floor (map4) and the gate on the deviation from the corner (gate8), the
 # mapping of the round-4 networks; the same tests, networks and host
 ROUND4B_KEYS = ["map4=1", "gate8=0.4", "fctrelax=0.25"]
-# SPEC section 16: the floor in units of the step's largest face Courant number (floornu), the mapping of the final
-# round-4 networks; the same tests, networks and host, and sod at cfl 0.1 (a small unit)
+# SPEC section 16: the floor in units of a face Courant number (floornu). The unit of the final round-4 networks is the
+# largest x0 within 8 faces (floorw=8): the same tests, networks and host, sod at cfl 0.1 (a small unit) and the blast
+# up to T = 0.004 (periodic, two waves whose speeds differ by a factor 3: the window wraps, and it matters). The unit
+# over all faces (floorw = 0) on four of the tests
 ROUND4C_KEYS = ["map4=1", "gate8=0.4", "floornu=1", "fctrelax=0.25"]
-ROUND4C_TESTS = ROUND4_TESTS + (("sod", "sod", (), 0.1),)
+ROUND4C_TESTS = (("sod", "sod", (), None), ("smooth", "smooth", (), 0.4), ("rptwoshocks", "rptwoshocks", (), 0.25),
+                 ("sod", "sod", (), 0.1))
+ROUND4D_KEYS = ["map4=1", "gate8=0.4", "floornu=1", "floorw=8", "fctrelax=0.25"]
+ROUND4D_TESTS = ROUND4_TESTS + (("sod", "sod", (), 0.1), ("blast", "blast", ("T=0.004",), None))
 
 
 def round4_list(nets):
     cases = []
-    for keys, tests in ((ROUND4_KEYS, ROUND4_TESTS), (ROUND4B_KEYS, ROUND4_TESTS), (ROUND4C_KEYS, ROUND4C_TESTS)):
+    for keys, tests in ((ROUND4_KEYS, ROUND4_TESTS), (ROUND4B_KEYS, ROUND4_TESTS), (ROUND4C_KEYS, ROUND4C_TESTS),
+                        (ROUND4D_KEYS, ROUND4D_TESTS)):
         for name, test, extra, cfl in tests:
             for net in (9, "corner9"):
                 if net == "corner9" and test not in ("sod", "smooth"):
@@ -603,7 +611,7 @@ def round4_corner(rows):
         if r.get("round4") != "corner9":
             continue
         keys = [k for k in r["keys"].split()
-                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "floornu="))] + S2MAX
+                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "floornu=", "floorw="))] + S2MAX
         test, N = r["test"], r["N"]
         ref = cpp_run(test, N, keys, "r4_s2max_" + r["label"].replace(" ", "_").replace("=", "").replace(".", "p"))
         d = max(relmax(r["_states"]["cpp"][f], ref[f]) for f in FIELDS)
@@ -676,9 +684,11 @@ def round4_refusals():
         (["dose=net", w9, "ce=0", "picard=2"], ["map4=1"], "keys"),
         (["dose=net", w8] + FIX2 + ["map4=1"], ["gate8=0.4"], "run"),
         (["dose=net", w8] + FIX2 + ["map2=1"], ["gate8=0.4"], "run"),
-        # SPEC section 16: floornu without map4
+        # SPEC section 16: floornu without map4; floorw without floornu, and a window that is not an integer >= 0
         (net, ["floornu=1"], "keys"), (net + ["map2=1"], ["floornu=1"], "keys"),
-        (net + ["map3=1"], ["floornu=1"], "keys"), (lw, ["floornu=1"], "keys"))
+        (net + ["map3=1"], ["floornu=1"], "keys"), (lw, ["floornu=1"], "keys"),
+        (net + ["map4=1"], ["floorw=8"], "keys"), (net + ["map4=1", "floornu=1"], ["floorw=-1"], "keys"),
+        (net + ["map4=1", "floornu=1"], ["floorw=1.5"], "keys"), (net + ["map4=1", "floornu=1"], ["floorw=x"], "keys"))
     out = f"out={os.path.join(OUT, 'refused4.bin')}"
     rows, ok = [], True
 
@@ -1011,12 +1021,16 @@ def positivity_checks(c, cpp, S0, su, opts, params, S, n, info, tf):
     ok["pos_min_p"] = all(r["min_p_rel"] >= -TOL_THM1 for r in rows.values())
     ok["pos_margin"] = all(r["margin_rel"] >= -TOL_THM1 for r in rows.values())
     # c. periodic: mass, momentum and energy conserved to 1e-13 relative to sum |U(0)| dx (mass and energy: relative
-    # to the totals; momentum: relative to sum |q(0)| dx, since the total momentum can be 0)
+    # to the totals; momentum: relative to sum |q(0)| dx, since the total momentum can be 0; a gas at rest at t = 0,
+    # the blast: relative to sum |q(T)| dx of the twin's final state, and a gas at rest throughout: no drift at all)
     if su.grid.bc == "periodic":
         tot0, scale = totals(S0.rho, S0.q, S0.E, su.dx)
-        tw1, _ = totals(S.rho, S.q, S.E, su.dx)
-        dr_c = np.abs(np.asarray(base["tot1"]) - np.asarray(base["tot0"])) / scale
-        dr_t = np.abs(tw1 - tot0) / scale
+        tw1, scale1 = totals(S.rho, S.q, S.E, su.dx)
+        if scale[1] == 0.0:
+            scale = np.array([scale[0], scale1[1], scale[2]])
+        rel = lambda d: np.divide(d, scale, out=np.where(d > 0.0, np.inf, 0.0), where=scale > 0.0)
+        dr_c = rel(np.abs(np.asarray(base["tot1"], dtype=np.float64) - np.asarray(base["tot0"], dtype=np.float64)))
+        dr_t = rel(np.abs(tw1 - tot0))
         res["drift_cpp"], res["drift_twin"] = dr_c.tolist(), dr_t.tolist()
         ok["pos_conservation"] = bool(max(dr_c.max(), dr_t.max()) <= TOL_CONS)
     # d. teacher forcing on the floored cells (|p_twin - p_C++| <= 1e-10 p_eps, identical floored sets); the twin's
@@ -1143,30 +1157,46 @@ def map2_checks(c, D_cpp, D_op, tf, near_sub):
 
 
 def subnormal_faces(S, dt, su, s2):
-    """Faces whose anti-diffusive flux A = ds (U_R - U_L) - (s2 / 6) B2 is subnormal in the C++ arithmetic (g++ keeps
-    subnormals; numpy too, so this is evaluated in numpy from the C++ state S before the step, with dt and the C++
-    dump's s2 per face): nonzero inputs, and |A_k| <= 0.5 s |U_R - U_L| + |s2| / 6 |B2_k| < TINY for the three
-    components, with s = max(smax, dx / dt) >= s_low >= 2 ds (lam s_eff = mu <= 1). XLA flushes subnormal results to
-    zero (SPEC section 9), so the twin can find A = 0 exactly there and skip the face (alpha = 1) where the C++ limits
-    the subnormal flux (alpha = 0 in a uniform region; toro3 lw s2f=0.85: q = 8.6e-308 ahead of the shock gives
-    Ar = -6.1e-309); through the Zalesak sums of the two adjacent cells a flushed flux can also change alpha at the two
-    neighbouring faces. alpha A is subnormal at such a face either way, so the step is the same; only the dump fields
-    alpha, mu_eff and s2_eff can differ. Returns (subnormal faces, those faces and their neighbours)."""
+    """Faces where the FCT works with a subnormal number in the C++ arithmetic (g++ keeps subnormals; numpy too, so
+    this is evaluated in numpy from the C++ state S before the step, with dt and the C++ dump's s2 per face), which XLA
+    flushes to zero (SPEC section 9):
+    - the anti-diffusive flux A = ds (U_R - U_L) - (s2 / 6) B2 itself: nonzero inputs, and |A_k| <= 0.5 s |U_R - U_L|
+      + |s2| / 6 |B2_k| < TINY for the three components, with s = max(smax, dx / dt) >= s_low >= 2 ds (lam s_eff =
+      mu <= 1). The twin can find A = 0 exactly there and skip the face (alpha = 1) where the C++ limits the subnormal
+      flux (alpha = 0 in a uniform region; toro3 lw s2f=0.85: q = 8.6e-308 ahead of the shock gives Ar = -6.1e-309);
+    - the limiter's anti-diffusive density inflow lam A_rho (lam = dt / dx): a nonzero bound of |A_rho| with
+      lam (0.5 s |rho_R - rho_L| + |s2| / 6 |B2_rho|) < TINY. A_rho can be a normal number there and its inflow not:
+      the twin then finds P+ = 0 (or P- = 0) and leaves the face alone (R = 1, alpha = 1), where the C++ divides by the
+      subnormal sum (alpha = 0 in a uniform region; the blast at T = 0.004, N = 200, map4 with floorw=8: q = 3.9e-307
+      at the foot of the fastest wave gives A_rho = 2.4e-308 two cells ahead and lam A_rho = 4.4e-310, lam = 0.018).
+    Through the Zalesak sums of the two adjacent cells a flushed number can also change alpha at the two neighbouring
+    faces. alpha A_rho (times lam) is subnormal at such a face either way, so the density step is the same, and the
+    step is checked on its own (teacher forcing); only the dump fields alpha, mu_eff and s2_eff can differ. Returns
+    (the faces, those faces and their neighbours; periodic: face N is face 0)."""
     rho, q, E = (np.asarray(v, dtype=np.float64) for v in S[:3])
-    ix = T._indices(su.grid.N, su.grid.bc)
+    N, per = su.grid.N, su.grid.bc == "periodic"
+    ix = T._indices(N, su.grid.bc)
     c0, c1, c2, c3 = (ix[k] for k in ("c0", "c1", "c2", "c3"))
     rc = np.maximum(rho, T.RHO_MIN)                     # as rL, rR in ldo1d::advective_flux
     u = q / rc
     k = 0.5 * float(su.eps) * q * q / rc
     s = np.maximum(np.maximum(np.maximum(np.abs(u[c1]), np.abs(u[c2])), T.SMALL), float(su.dx) / float(dt))
-    bound = np.zeros(len(c1))
+    bounds = []
     for U, g in ((rc, q), (q, q * u), (E, k * u)):     # (rho, q, E) with B2 of g = (q, q u, k u)
-        bound = np.maximum(bound, 0.5 * s * np.abs(U[c2] - U[c1])
-                           + np.abs(s2) / 6.0 * np.abs(0.5 * (g[c3] - g[c2] - g[c1] + g[c0])))
-    sub = (bound > 0.0) & (bound < TINY)
+        bounds.append(0.5 * s * np.abs(U[c2] - U[c1])
+                      + np.abs(s2) / 6.0 * np.abs(0.5 * (g[c3] - g[c2] - g[c1] + g[c0])))
+    bound = np.maximum(np.maximum(bounds[0], bounds[1]), bounds[2])
+    inflow = float(dt) / float(su.dx) * bounds[0]
+    sub = ((bound > 0.0) & (bound < TINY)) | ((bounds[0] > 0.0) & (inflow < TINY))
+    if per:
+        sub[0] = sub[N] = sub[0] | sub[N]
     near = sub.copy()
     near[1:] |= sub[:-1]
     near[:-1] |= sub[1:]
+    if per:
+        near[1] |= sub[N]
+        near[N - 1] |= sub[0]
+        near[0] = near[N] = near[0] | near[N]
     return sub, near
 
 
@@ -1310,7 +1340,7 @@ def fma_note(r):
                  f"{r['step_err_jit']['E']:.1e}; op by op q {r['step_err']['q']:.1e})")
     if r.get("dump_subnormal_faces"):
         note += (f"  (dump: alpha differs at {r['dump_subnormal_faces']} face(s) next to a subnormal anti-diffusive flux "
-                 f"of the C++, which XLA flushes to zero; alpha, mu_eff, s2_eff not compared there)")
+                 f"or density inflow of the C++, which XLA flushes to zero; alpha, mu_eff, s2_eff not compared there)")
     return note
 
 
@@ -1875,8 +1905,9 @@ def floor_grad_check(N=50, steps=8):
     derivative of a loss with respect to the level's output bias is zero with 'exact' at the levels -0.97 and -0.5
     (no floor is active), and with 'pass' it is zero at -0.5 and not at -0.97; on gas at rest (wave with u0 = 0)
     the floor is active at every face and the two derivatives agree (1e-13 relative) and are not zero.
-    With the floor in units of the step's Courant number (SPEC section 16, Opts.floor_nu; twin.floor_pass_at): the
-    same on the moving gas, and the active floor on slow gas beside fast gas (the gas at rest has no unit there)."""
+    With the floor in units of a face Courant number (SPEC section 16, Opts.floor_nu; twin.floor_pass_at): the same
+    on the moving gas, and the active floor on slow gas beside fast gas (the gas at rest has no unit there), with the
+    unit over all faces and within 4 faces (Opts.floor_w; there the floor acts within 4 faces of the fast gas only)."""
     m = jnp.array([0.0, 5e-4, 5e-4, 2e-3, 0.3, 0.3, 0.9])
     lo = jnp.array([0.1, 0.1, 1e-4, 0.1, 0.1, 0.5, 0.1])
     hi = jnp.full_like(m, 0.8)
@@ -1898,12 +1929,12 @@ def floor_grad_check(N=50, steps=8):
     out = dict(unit=bool(unit))
     host = dict(T.HOST_FIX2, fct_relax=0.25)
 
-    def bias_grads(test, over, bias, floor_nu=False):
+    def bias_grads(test, over, bias, floor_nu=False, floor_w=0):
         st, su = T.init_test(test, N, **over)
         params = T.as_params(netio.init_lw9(seed=0, out_bias=(bias, 0.3)))
         res = {}
         for mode in ("exact", "pass"):
-            opts = T.Opts(dose="net", map4=True, floor_nu=floor_nu, clamp_grad=mode, **host)
+            opts = T.Opts(dose="net", map4=True, floor_nu=floor_nu, floor_w=floor_w, clamp_grad=mode, **host)
 
             def loss(prm):
                 S = st
@@ -1933,11 +1964,18 @@ def floor_grad_check(N=50, steps=8):
     out["nu_moving_low"] = bias_grads("smooth", {}, -0.97, floor_nu=True)
     out["nu_moving_high"] = bias_grads("smooth", {}, -0.5, floor_nu=True)
     out["nu_slow"] = bias_grads("rp", two, 0.0, floor_nu=True)
+    # the unit within 4 faces: the slow gas has its own unit away from the fast gas (0.05: a floor five times smaller)
+    # and the fast one's within 4 faces of it
+    out["nu_slow_w"] = bias_grads("rp", two, 0.0, floor_nu=True, floor_w=4)
+    out["nu_moving_low_w"] = bias_grads("smooth", {}, -0.97, floor_nu=True, floor_w=4)
     nl, nh, ns = out["nu_moving_low"], out["nu_moving_high"], out["nu_slow"]
+    nw, nlw = out["nu_slow_w"], out["nu_moving_low_w"]
     out["passed_nu"] = bool(nl["same_states"] and nh["same_states"] and ns["same_states"]
                             and nl["exact"] == 0.0 and nl["passed_through"] != 0.0
                             and nh["exact"] == 0.0 and nh["passed_through"] == 0.0
-                            and ns["exact"] != 0.0 and ns["rel_grad_diff"] <= 1e-13)
+                            and ns["exact"] != 0.0 and ns["rel_grad_diff"] <= 1e-13
+                            and nw["same_states"] and nw["exact"] != 0.0 and abs(nw["exact"]) < abs(ns["exact"])
+                            and nlw["same_states"] and nlw["exact"] == 0.0 and nlw["passed_through"] != 0.0)
     print(f"\n== 5c. floor_pass (round 4, SPEC section 15): values and pass-through {'ok' if out['unit'] else 'WRONG'}; "
           f"map4 runs N={N}, states exact vs pass bit for bit: {ml['same_states']}, {mh['same_states']}, "
           f"{rs['same_states']}; d loss / d(level bias) over {steps} steps: moving gas, level -0.97: exact "
@@ -1949,7 +1987,10 @@ def floor_grad_check(N=50, steps=8):
           f"for bit: {nl['same_states']}, {nh['same_states']}, {ns['same_states']}; moving gas, level -0.97: exact "
           f"{nl['exact']:.2e}, pass {nl['passed_through']:+.2e}; level -0.5: exact {nh['exact']:.2e}, pass "
           f"{nh['passed_through']:.2e}; slow gas beside fast gas, level 0: exact {ns['exact']:+.2e}, pass "
-          f"{ns['passed_through']:+.2e}, all gradients agree to {ns['rel_grad_diff']:.1e} (<= 1e-13): "
+          f"{ns['passed_through']:+.2e}, all gradients agree to {ns['rel_grad_diff']:.1e} (<= 1e-13); the unit within "
+          f"4 faces: states bit for bit {nw['same_states']}, {nlw['same_states']}; slow gas beside fast gas: exact "
+          f"{nw['exact']:+.2e} (not zero, smaller than {ns['exact']:+.2e}), pass {nw['passed_through']:+.2e}; moving "
+          f"gas, level -0.97: exact {nlw['exact']:.2e}, pass {nlw['passed_through']:+.2e}: "
           f"{'PASS' if out['passed_nu'] else 'FAIL'}")
     out["passed"] = bool(out["passed"] and out["passed_nu"])
     return out
