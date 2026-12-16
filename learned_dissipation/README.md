@@ -179,7 +179,9 @@ and 3: the level a and the dispersion channel s2) is specified in `learned/SPEC.
 3.7e-16 (rho) and 2.6e-13 (q, E, p at the GMRES tolerance 1e-14), per-face dumps to 5.6e-15, the s2 term's Fourier
 symbol to 1.2e-15, the one-step 3x3 Fourier matrices against the linear model, and the gradients against finite
 differences. Item 2 (FCT bound relaxation at smooth extrema) is round 3's `fctrelax=<kappa>` (`learned/SPEC.md`,
-section 13; off by default).
+section 13; off by default). Rounds 4 and 5 add network inputs (`x8`, `x9`) and a second output mapping
+(`learned/SPEC.md`, sections 2 and 14-17), also off by default: an 8-input network without the new keys runs as in
+round 3, bit for bit.
 
 **Round 1 result** (`learned/ROUND1.md`, reviewed independently):
 
@@ -242,6 +244,36 @@ section 13; off by default).
     for r3). It still loses up to 4 % at cfl 0.95 and 4-18 % on the well-resolved waves at N = 200, and it keeps less
     of the contact gain. On the relaxed host r3 as trained (0.936 of S2MAX) is still the better network.
 
+**Round 4 result** (`learned/ROUND4.md`):
+
+* **Diagnosis.** The round-3 level could not act where the gas is at rest (no dissipation and no derivative up to
+  its midpoint), the objective rewarded dissipation behind strong shocks below the noise (60-120 steps), and no
+  feature measured the resolution.
+* **Operator** (`learned/SPEC.md`, sections 2 and 13-16; off by default, earlier results unchanged):
+  - a ninth input `x8`, the local wavelength of the density in cells, and a gate that returns the dose to S2MAX
+    where the profile is resolved (`gate8=0.4`);
+  - the level as a floor on the dissipation (`map4=1`), in units of the velocity range within 4 faces
+    (`floornu=1 floorw=4 floordu=1`): an artificial viscosity `MU4(a) (max u - min u) dx / 2` with a learned
+    coefficient, independent of the time step, local, and zero on a contact in a uniform flow;
+  - the relaxed FCT bounds (`fctrelax=0.25`) as part of the host.
+* **Training:** a long-horizon bucket of collisions (360 steps), slow problems (cfl 0.02-0.3), clipping from the
+  first iteration, 17 selection problems.
+* **Network, three seeds** (C++, 21 suite cases, round-4 host, relative to S2MAX):
+  - suite 0.910 (0.906-0.916); the round-3 networks on the same host 0.932 (0.929-0.936); FRONT 0.972;
+  - the gain over round 3 is one case, CollidingStreams (0.37 against 1.05): on the other 20 cases round 4 is at
+    0.951 and round 3 at 0.927;
+  - better than round 3 for every seed on CollidingStreams, Toro5 (0.84 against 0.98) and smooth flow (0.982
+    against 1.023); worse for every seed on the contacts (0.906 against 0.790), RP0, Toro3, Toro4, Sod (1.03) and
+    the blast (1.02);
+  - resolved waves: S2MAX to three digits at 200 cells per wavelength at every cfl tested (round 3: 1.06-1.62),
+    with one failure at 100 cells per wavelength and cfl 0.1 (1.51), a feedback through the gate;
+  - small time steps: a contact in a uniform flow at 0.84-0.94 from cfl 0.6 down to 0.02.
+* **Why the contacts lost:** one output serves density jumps in a uniform flow and the flanks of pulses. An
+  indicator of an isolated monotone front recovers the contact gain in a test on the twin; round 5 gives it to the
+  network as a tenth input (`x9`, `learned/SPEC.md` section 17; in training).
+* **Not done:** the regularisation of the pressure-feature derivative. The suite and the selection problems were
+  used in this round's design decisions, so neither is a held-out test of it (`learned/ROUND4.md`, section 6).
+
 ## Layout
 
     bands/FIRST_ORDER.md, SECOND_ORDER.md     derivations, proofs, verification, review notes
@@ -261,23 +293,26 @@ section 13; off by default).
     learned/golden_test.py C++ vs twin: initial data, teacher-forced steps, dumps, Fourier tests, gradients, benchmark
     learned/exact.py       exact references of the training problems (Riemann problems, periodic entropy waves)
     learned/bands_jax.py   the exact 1D band in JAX (edges and their derivatives; band_capped for the round-2 mapping)
-    learned/train.py       training, rounds 1-3 (pools, truncated backpropagation, Adam, 4-device shard_map;
-                           rounds 2-3: selection sets run to the final time; --resume, --fct-relax)
+    learned/train.py       training, rounds 1-5 (pools, truncated backpropagation, Adam, 4-device shard_map;
+                           rounds 2-5: selection sets run to the final time; --resume, --fct-relax)
     learned/evaluate.py    C++ suite evaluation of trained weights against host, MEC, LW-FCT, EV-FCT, S2MAX and (round 2)
                            LW+s2f0.85, the best constant on the exact joint set
     learned/ROUND1.md      round-1 results, review and round-2 plan
     learned/ROUND2.md      round-2 results: pressure positivity, the exact joint set, training and evaluation
     learned/ROUND3.md      round-3 results: the live level channel, new training data, the FCT relaxation at smooth
                            extrema, seed noise
+    learned/ROUND4.md      round-4 results: the resolution feature and its gate, the level as a floor in units of
+                           the velocity range, dissipation at rest, three seeds
     learned/weights/round1/  the two round-1 checkpoints (not adopted), their configs and training logs
     learned/weights/round2/  the round-2 checkpoints, their configs and training logs
     learned/weights/round3/  the round-3 checkpoints, their configs and training logs
+    learned/weights/round4/  the round-4 checkpoints (three final seeds and the earlier runs), configs and logs
 
 ## How to run
 
-    python learned_dissipation/experiments/verify_prototype.py      # about 11 min (checks 1-10)
+    python learned_dissipation/experiments/verify_prototype.py      # checks 1-14
     python learned_dissipation/experiments/run_suite.py [--quick]
-    python learned_dissipation/learned/golden_test.py               # 25-35 min, 4 cores (needs jax, float64 on CPU)
+    python learned_dissipation/learned/golden_test.py               # about 40 min, 4 cores (needs jax, float64 on CPU)
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
         --round 1 --out learned_dissipation/build/train/r1          # round 1: 1-1.3 s per iteration on 4 CPUs
     python learned_dissipation/learned/evaluate.py learned_dissipation/learned/weights/round1/r2_it250.txt --round 1 \
@@ -294,6 +329,12 @@ section 13; off by default).
         --round 3 --fct-relax 0.25 --out learned_dissipation/build/train/r3x --iters 1200 --sel-alt --save-ckpts
     python learned_dissipation/learned/evaluate.py <weights> --round 3 --fct-relax 0.25 --label R3X --extra-cfl 0.2,0.8 \
         --out learned_dissipation/build/eval/r3x.json --md learned_dissipation/build/eval/r3x.md   # every method relaxed
+    XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
+        --round 4 [--seed 1|2] --out learned_dissipation/build/train/r4g --iters 600 --sel-alt --save-ckpts
+    python learned_dissipation/learned/evaluate.py <weights> --round 4 --label R4 --extra-N 100,200,800 \
+        --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r4g.json --md learned_dissipation/build/eval/r4g.md
+    XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
+        --round 5 [--seed 1|2] --out learned_dissipation/build/train/r5a --iters 600 --sel-alt --save-ckpts   # 10 inputs
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py
