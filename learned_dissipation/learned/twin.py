@@ -268,6 +268,13 @@ class Opts:
     gate8: float = 0.0            # gate8=<x8>: (SPEC section 15) the network's deviation from the corner is scaled by
                                   # min(1, x8 / gate8): none where the density profile is resolved (x8 = 0), all of
                                   # it from x8 = gate8 on. 0: no gate. Needs a 9-input network and map2, map3 or map4
+    gate8win: int = 0             # gate8win=<W>: (round 7; SPEC section 19) the gate reads the mean of x8 over the
+                                  # faces within W faces of the face (periodic: modulo N; transmissive: the faces of
+                                  # the domain) in place of x8 of the face itself. 0: the gate of section 15. Needs
+                                  # gate8 > 0
+    gate8lo: float = 0.0          # gate8lo=<x8>: (round 7; SPEC section 19) a dead zone of the gate, the scale is
+                                  # clamp((x8 - gate8lo) / (gate8 - gate8lo), 0, 1) (x8: the gate's argument): the
+                                  # corner exactly up to gate8lo. 0: no dead zone. Needs 0 <= gate8lo < gate8
     floor_nu: bool = False        # floornu=0|1 (round 4; SPEC section 16): the floor of map4 in units of a face
                                   # Courant number, mu = clamp(nuw MU4(a), mu_lo, mu_top), so that the level is a
                                   # viscosity (a fraction of the upwind dissipation of the fastest gas nearby)
@@ -327,6 +334,14 @@ class Opts:
             raise ValueError(f"gate8 must be finite and >= 0 (got {self.gate8!r})")
         if float(self.gate8) > 0.0 and not (self.dose == "net" and mapped):
             raise ValueError("gate8 scales the outputs of the network dose under map2, map3 or map4")
+        if isinstance(self.gate8win, bool) or not isinstance(self.gate8win, int) or self.gate8win < 0:
+            raise ValueError(f"gate8win must be an integer >= 0 (got {self.gate8win!r})")
+        if self.gate8win > 0 and not float(self.gate8) > 0.0:
+            raise ValueError("gate8win is the window of the gate (gate8 > 0)")
+        if not (math.isfinite(float(self.gate8lo)) and float(self.gate8lo) >= 0.0):
+            raise ValueError(f"gate8lo must be finite and >= 0 (got {self.gate8lo!r})")
+        if float(self.gate8lo) > 0.0 and not (float(self.gate8) > 0.0 and float(self.gate8lo) < float(self.gate8)):
+            raise ValueError("gate8lo is the dead zone of the gate: 0 <= gate8lo < gate8 (gate8 > 0)")
         if self.floor_nu and not (self.dose == "net" and self.map4):
             raise ValueError("floornu scales the floor of map4 (dose='net' with map4=1)")
         if isinstance(self.floor_w, bool) or not isinstance(self.floor_w, int) or self.floor_w < 0:
@@ -469,6 +484,13 @@ def parse_keys(keys):
         o["map4"] = kv.pop("map4") != "0"
     if "gate8" in kv:
         o["gate8"] = float(kv.pop("gate8"))
+    if "gate8lo" in kv:                               # SPEC section 19
+        o["gate8lo"] = float(kv.pop("gate8lo"))
+    if "gate8win" in kv:                              # SPEC section 19
+        v = _strtod("gate8win", kv.pop("gate8win"))
+        if not (0.0 <= v <= 1e6 and v == math.floor(v)):
+            raise ValueError(f"gate8win must be an integer >= 0 (got {v!r})")
+        o["gate8win"] = int(v)
     if "floornu" in kv:                               # SPEC section 16
         o["floor_nu"] = kv.pop("floornu") != "0"
     if "floorw" in kv:
@@ -830,6 +852,46 @@ def floor_unit_du(uL, uR, lam, N, bc, W):
     return jnp.minimum(lam * (wh - wl), 1.0)
 
 
+@functools.lru_cache(maxsize=None)
+def _gate_window(N, bc, W):
+    """Static index arrays of gate_window_mean: for k = 1..W the faces f-k and f+k of every face f = 0..N (periodic:
+    modulo N; transmissive: clipped to the domain, with weight 0 where the face lies outside it), and the number of
+    faces of every window."""
+    if bc not in ("periodic", "transmissive"):
+        raise ValueError(f"unknown bc {bc!r}")
+    f = np.arange(N + 1)
+    left, right, wl, wr = [], [], [], []
+    cnt = np.ones(N + 1)
+    for k in range(1, W + 1):
+        if bc == "periodic":
+            left.append(np.mod(f - k, N))
+            right.append(np.mod(f + k, N))
+            wl.append(np.ones(N + 1))
+            wr.append(np.ones(N + 1))
+            cnt = cnt + 2.0
+        else:
+            il, ir = f - k >= 0, f + k <= N
+            left.append(np.clip(f - k, 0, N))
+            right.append(np.clip(f + k, 0, N))
+            wl.append(il.astype(np.float64))
+            wr.append(ir.astype(np.float64))
+            cnt = cnt + il + ir
+    return tuple(left), tuple(right), tuple(wl), tuple(wr), cnt
+
+
+def gate_window_mean(x8, N, bc, W):
+    """SPEC section 19: the argument of the gate with gate8win = W > 0, per face (length N + 1): the mean of x8 over
+    the faces within W faces of it (periodic: face indices modulo N, face N is face 0; transmissive: the faces 0..N
+    of the domain). The sum pairs the faces f-k and f+k, as ldo1d does (mirror symmetric bit for bit). No
+    derivative, as x8."""
+    x8 = lax.stop_gradient(x8)
+    left, right, wl, wr, cnt = _gate_window(N, bc, W)
+    s = x8
+    for k in range(W):
+        s = s + (x8[left[k]] * wl[k] + x8[right[k]] * wr[k])
+    return s / cnt
+
+
 def mlp(x, layers):
     """SPEC section 3: h_{l+1} = tanh(b_l + h_l W_l) (hidden), z = b_{L-1} + h_{L-1} W_{L-1}."""
     h = x
@@ -1074,7 +1136,14 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
             if gated:   # SPEC section 15: the deviation from the corner (a, z1) = (-1, 0) scaled by the gate
                 if n_feat < 9:
                     raise ValueError("gate8 needs a network with x8, its argument (9, 10 or 12 inputs)")
-                g8 = jnp.minimum(1.0, lax.stop_gradient(feats[:, 8]) / float(opts.gate8))
+                x8g = lax.stop_gradient(feats[:, 8])
+                if int(opts.gate8win) > 0:      # SPEC section 19: the gate reads the window mean of x8
+                    x8g = gate_window_mean(x8g, N, grid.bc, int(opts.gate8win))
+                if float(opts.gate8lo) > 0.0:   # SPEC section 19: the gate with a dead zone
+                    g8 = jnp.minimum(1.0, jnp.maximum(0.0, (x8g - float(opts.gate8lo))
+                                                      / (float(opts.gate8) - float(opts.gate8lo))))
+                else:
+                    g8 = jnp.minimum(1.0, x8g / float(opts.gate8))
                 z1 = g8 * z1
             n = 1.0 - x0 * x0
             sc = 0.75 * n

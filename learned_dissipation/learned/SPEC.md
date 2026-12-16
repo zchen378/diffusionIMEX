@@ -13,7 +13,8 @@ then, for the networks of the round, as a floor on the dissipation with a gate t
 from the corner where the density profile is resolved (section 15), the floor in units of the Courant number of
 the fastest gas nearby (section 16); its host includes the relaxed FCT bounds. Round 5 gives the network a tenth
 input, the monotonicity feature `x9` (sections 2 and 17), and round 6 two more, the front features `x10` and `x11`
-(sections 2 and 18); the operator and its keys are those of round 4.
+(sections 2 and 18); the operator and its keys are those of round 4. In round 7 the gate reads the mean of `x8`
+over the faces within 8 faces of the face (section 19).
 Everything learned runs on the first-order host with the host fix
 (`ce=1 jacobi=1 warm=1 picard=3`) and its Mach guard (section 4), which is on by default with the host fix.
 
@@ -1167,7 +1168,8 @@ Key `gate8=<g>`: C++ `Params::gate8`, twin `Opts.gate8`; default 0, no gate. It 
 
 - **Closed gate.** Where `x8 = 0` the dose is the corner exactly, `(a, s2) = (-1, 0.75 (1 - x0^2))`, whatever the
   network says: on resolved profiles (100.5 cells per wavelength and more), linear ramps and constant states. A random
-  network on a wave of 200 cells per wavelength writes the output file of S2MAX in the C++ (83 steps, bit for bit).
+  network on a wave of 200 cells per wavelength ends in S2MAX's state in the C++ (bit for bit over 83 steps at cfl
+  0.5 and 403 steps at cfl 0.1; to 2e-13 at cfl 0.9: the run is S2MAX to round-off per step, section 19).
 - **Open gate.** From `x8 = g` on the outputs are the network's. With `g = 0.4` that is 25 cells per wavelength and
   fewer, and the face of a jump between two constant states with the two faces on either side of it (`x8` = 1, 0.95,
   0.9, 0.95, 1 there; 0 from the third face on). Between, the deviation from the corner scales linearly in `x8`.
@@ -1497,3 +1499,126 @@ the grading is then a linear function of the inputs that vanishes away from such
   the 17 faces within 8 of it and 0 elsewhere. The dumped `(a, s2)` against `netio.forward` on `x0..x11`, the gate
   and the mapping of section 15. S2MAX reproduced by the 12-input corner network (1e-12). A widened 10-input
   network writes the 10-input network's output file. Networks with 11 and 13 inputs are refused with status 1.
+
+## 19. The gate on a window (round 7)
+
+The gate of section 15 reads `x8` of the face itself. On a wave of 100 cells per wavelength `x8` is 0.0015 on the
+exact profile and the gate passes 0.4 % of the network's deviation from the corner. At cfl 0.1 that starts a loop
+(measured with the final network of round 6, seed 2; ROUND7.md, section 2). The dose differs from face to face and
+perturbs the density at the grid scale. `x8` compares third and fourth differences with first and second ones
+(section 2), and within two cells of an extremum of the wave the latter are 9 times smaller than at mid-slope:
+there a perturbation of 2e-4 of the amplitude raises `x8` to 0.3 within 100 steps, and the larger `x8` passes more
+of the network's output at those faces. `x8` ends at 0.42 at its largest (0.36 on average within two cells of an
+extremum, 0.12 over all faces) and the error at 1.47 times S2MAX's (1.47 to 1.51 for the three seeds). The loop
+runs through single faces. A gate that reads a mean over neighbouring faces cannot follow them.
+
+Key `gate8win=<W>`: C++ `Params::gate8win`, twin `Opts.gate8win`; an integer, default 0, the gate of section 15
+(the same code path: `gate8win=0` writes the output file of the run without the key). With `W > 0` the gate reads
+the mean of `x8` over the faces within `W` faces of the face:
+
+    periodic:     x8w(f) = (1 / (2 W + 1)) sum_{k = -W..W} x8((f + k) mod N)                 f = 0..N
+    otherwise:    x8w(f) = (1 / n_f) sum_{k = -W..W, 0 <= f + k <= N} x8(f + k)              n_f: the number of terms
+    g8 = min(1, x8w / g)
+
+with `g` the value of `gate8` and `x8(f)`, `f = 0..N`, the resolution feature of the faces of the domain (section 2;
+at a boundary through the ghost cells of `Ext`; periodic: face `N` is face 0). The sum is taken as
+`x8(f) + sum_{k = 1..W} (x8(f - k) + x8(f + k))`, a face outside the domain counting 0, in this order in both
+implementations. Everything else of section 15 is unchanged: `z1 <- g8 z1`, `a <- g8 (clamp(z0, -1, 1) + 1) - 1`,
+the dumped level is the gated one, the network's input `x8` is that of the face, and `x8` carries no derivative.
+
+- **Single mode.** On a single Fourier mode `x8` is the same at every face, so `x8w = x8` and the gate is that of
+  section 15 (the table of section 2: open from 25 cells per wavelength down, closed from 100.5 up).
+- **The gate cannot follow single faces.** `x8` lies in [0, 1], so from a face to the next `x8w` changes by at most
+  `1 / (2 W + 1)` (periodic, and wherever both windows are whole) and by at most `1 / (W + 2)` where the windows
+  are cut at a boundary; `g8` by that over `g`: 0.147 per face with `W = 8`, `g = 0.4` (0.25 at a boundary). A
+  perturbation that raises `x8` at `n` faces raises `x8w` by at most `n / (2 W + 1)`.
+- **Closed gate.** Where `x8 = 0` at every face of the window the dose is the corner exactly,
+  `(a, s2) = (-1, 0.75 (1 - x0^2))`.
+- **Fronts.** At a jump between two cells `x8` is (1, 0.95, 0.9, 0.95, 1) on five faces (section 2), and
+  `x8w = 4.8 / 17 = 0.282` on the 13 faces whose window holds the five: the gate is 0.706 there, in place of 1 on
+  the five faces, and it is open on 16 faces on which the gate of section 15 is closed. Once a front has spread
+  the two gates agree on it: at the final time of contact (N = 100) and sod (N = 100, 200) the window gate is 1 on
+  every face where the gate of section 15 is 1; on lax and toro3 (N = 200) it is at least 0.90 and 0.78 on those
+  faces, 0.999 and 0.996 on average (the final network of round 6, seed 2).
+- **The guarantees are unchanged.** The gate scales the network's raw outputs before the mapping, so the pairs
+  `(mu, s2)` stay in the set of section 12 for any window: admissibility, `viol_joint`, the validated stability
+  domain and the Mach guard carry over.
+- **The window.** `W = 8` is the window of `x9` (section 2). On the wave of 100 cells per wavelength at cfl 0.1 the
+  final networks of round 6 run with `W = 8` end at 0.997 times S2MAX's error (three seeds, T = 1), and `x8` stays
+  below 0.01 up to T = 4 (seed 2); with `W = 4` it rises to 0.26 by T = 4 (ROUND7.md).
+
+### Dead zone (`gate8lo=<LO>`)
+
+Key `gate8lo=<LO>`: C++ `Params::gate8lo`, twin `Opts.gate8lo`; default 0, no dead zone (the same code path:
+`gate8lo=0` writes the output file of the run without the key). With `0 < LO < g` and `xg` the argument of the
+gate (`x8`, or `x8w` with a window):
+
+    g8 = min(1, max(0, (xg - LO) / (g - LO)))
+
+- **Closed gate.** Where `xg <= LO` the dose is the corner exactly. On a pure mode with `m` cells per wavelength
+  `x8 = 1 + log2(sin^2(pi / m)) / 10`:
+
+  | cells per wavelength | 25 | 33.3 | 40 | 50 | 57 | 66.7 | 100 | 101 and more |
+  |---|---|---|---|---|---|---|---|---|
+  | `x8` | 0.401 | 0.318 | 0.266 | 0.201 | 0.164 | 0.118 | 0.0015 | 0 |
+
+  With `LO = 0.2` the gate is closed on a mode of 51 cells per wavelength and more.
+- **Open gate.** From `xg = g` on the outputs are the network's. Between `LO` and `g` the deviation from the corner
+  scales linearly in `xg - LO`: at a given argument less of the output passes than without the dead zone
+  (`xg = 0.3`, `g = 0.4`, `LO = 0.2`: one half in place of three quarters).
+- **A run with the gate closed at every face is S2MAX to round-off per step, not bit for bit.** The dose is the
+  same pair `(a, s2)`, but the frontier's speed is `mu_lo / lam` under the mapping of section 12 and
+  `smax - (smax - lam smax^2)` for `dose=lw`. With converged pressure solves the final states of a random network
+  on waves of 100 and 66.7 cells per wavelength agree with S2MAX's to 3e-15 (83 steps, `LO = 0.2`); at the default
+  solver tolerance within 3e-11 (cfl 0.1 to 0.9). The same holds for the gate of section 15 on a wave of 200 cells
+  per wavelength.
+- **Alone it does not cut the loop.** Any `LO > 0` moves the start of the gate to the profiles with `x8` just
+  above `LO`, and the loss reappears at that resolution (cfl 0.1; ROUND7.md): with `LO = 0.2` at 50 cells per
+  wavelength (1.09 times S2MAX's error, the final network of round 6, seed 2), with `LO = 0.15` at 55 cells per
+  wavelength (1.15 times, the distilled network of seed 0). The networks of round 7 run without it.
+
+The round-7 networks are trained and run with `gate8=0.4 gate8win=8` (`train.py --round 7`, `evaluate.py --round
+7`; `--gate8win`, `--gate8lo` for other values).
+
+Refused (`check_config`, `Opts.validate`): `gate8win` negative or not an integer (the driver refuses a value that
+is not a number, exit status 2); `gate8lo` negative, NaN or infinite; `gate8lo >= gate8`; `gate8win > 0` or
+`gate8lo > 0` without a gate (`gate8 = 0`, which includes every dose other than a mapped network). An 8-input
+network with a gate is refused as in section 15.
+
+### Twin
+
+`Opts.gate8win`, `Opts.gate8lo`. `gate_window_mean` takes the same sum in the same order from static index arrays
+(periodic: modulo `N`; otherwise a face outside the domain has weight 0), under `stop_gradient` like `x8` itself.
+Where the gate is closed the derivative with respect to `z0` and `z1` is zero, so those faces do not train the
+network.
+
+### Tests
+
+- **Golden test (part 13).** The cases of part 12 once more with `gate8win=8`, and `net12` on sod, smooth (cfl 0.4)
+  and contact with `gate8lo=0.2` and with `gate8win=4 gate8lo=0.2`: teacher forcing and the 19-field dump as in
+  part 2.
+  - 13b: on the last step of every case with `net12`, the dumped `(a, s2)` against a numpy evaluation of the
+    network, the gate above (the window mean of the dumped `x8` face by face, the dead zone) and the mapping
+    (1e-12); the corner exactly where the gate is closed; the step of the gate's argument from a face to the next
+    within the bound above; over the cases, faces where the window moves the gate, faces with the gate partly open
+    and faces of the dead zone with a nonzero argument.
+  - 13c: `net12` on waves. A single mode of 40 cells per wavelength, first step (`startup=0`): `x8` is 0.27 at
+    every face to a spread of 2e-9, the window mean of the dumped `x8` is `x8` within that spread, the twin's
+    window mean is numpy's (1e-13), and the dumped `(a, s2)` with and without `gate8win=8` agree within 10 times
+    the spread. With the dead zone, alone and with a window of 4 faces, on waves of 100 and 66.7 cells per
+    wavelength: the dumped level -1 and `s2` the corner exactly at every face, the final state S2MAX's to 1e-9 in
+    the C++ and in the twin; with the gate of section 15 the same network leaves the corner there. On 40 cells per
+    wavelength the dose leaves the corner.
+  - 13d: the 12-input corner network with the window gate against S2MAX (1e-9).
+  - 13e: the refusals above, in both implementations.
+- **verify_prototype (check 16).** Two random 12-input networks with `gate8win=8` on the cases of check 10: the
+  checks of 11a. The dumped `(a, s2)` of full runs (smooth, contact, sod, lax; with `gate8win=8`, with
+  `gate8lo=0.2` and with `gate8win=4 gate8lo=0.2`) against `netio.forward` on `x0..x11`, the gate above and the
+  mapping; the corner bit for bit where the gate is closed; the step bound of the gate's argument. With the dead
+  zone a random network on waves of 100 and 66.7 cells per wavelength equals S2MAX (converged solves, 1e-12) where
+  the gate of section 15 does not, and differs from S2MAX on 40 cells per wavelength. `gate8win=0` and `gate8lo=0`
+  write the output file of the run without the keys. The refusals. A regression on a trained network: the final
+  network of round 6, seed 2 (`learned/weights/round6/r6ds2_it250.txt`) on the wave of 100 cells per wavelength at
+  cfl 0.1, T = 1, is above 1.3 times S2MAX's error with the gate of section 15 and at most 1.005 times with
+  `gate8win=8` (measured 1.474 and 0.997); on 66.7 cells per wavelength with `gate8win=8` at most 0.9 times
+  (measured 0.747).

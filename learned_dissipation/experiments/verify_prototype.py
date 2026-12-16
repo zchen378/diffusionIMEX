@@ -181,8 +181,29 @@
    e. a 10-input network with two rows of zeros appended for x10, x11 (netio.widen) writes the output file of the
       10-input network bit for bit;
    f. networks with 11 and 13 inputs are refused (status 1).
+16. Round 7 (learned/SPEC.md, section 19; C++ only): the gate on the window mean of x8, gate8win=8 with the keys
+   of the round-4 networks on the round-4 host, and the dead zone of the gate, gate8lo=0.2:
+   a. the two random 12-input networks of check 15 with gate8win=8 on the cases of check 10: the checks of 11a;
+   b. (a, s2) of the last step of full runs = netio.forward on the dumped x0..x11, the gate on the window mean of the
+      dumped x8 (numpy, face by face) and the mapping of section 15 (smooth, contact, sod, lax), with gate8win=8,
+      with gate8lo=0.2 and with gate8win=4 gate8lo=0.2; the corner bit for bit where the gate's argument is 0 or
+      inside the dead zone; the argument changes by at most 1 / (2 W + 1) from a face to the next (smooth, periodic;
+      1 / (W + 2) on the Riemann problems, whose windows are cut at the boundaries); every run holds faces with the
+      gate open, closed (the Riemann problems; on smooth a window leaves none) and partly open (but contact under
+      the dead zone alone), and with a window faces where it moves the gate of round 4 by more than 0.05;
+   c. with the dead zone (alone and with a window) a random network is S2MAX on waves of 100 and 66.7 cells per
+      wavelength (x8 = 0.0015 and 0.118, in the dead zone; converged solves, 1e-12), where the same network with the
+      gate of round 4 is not, and it is not S2MAX on a wave of 40 cells per wavelength (x8 = 0.266);
+   d. gate8win=0 and gate8lo=0 write the output file of the run without the keys;
+   e. refused: gate8win negative, not an integer or not a number; gate8lo negative, NaN, infinite or not a number;
+      gate8lo >= gate8; either key without a gate;
+   f. the loop of the gate on resolved waves (learned/ROUND7.md): the final round-6 network of seed 2
+      (learned/weights/round6/r6ds2_it250.txt) on the entropy wave of 100 cells per wavelength at cfl 0.1, T = 1:
+      with the gate of round 4 its L1 density error is more than 1.3 times S2MAX's, with gate8win=8 at most 1.005
+      times; on 66.7 cells per wavelength with gate8win=8 at most 0.9 times.
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -716,7 +737,7 @@ def random_nets9():
 ROUND_OF_INPUTS = {9: 4, 10: 5, 12: 6}   # the round whose network has that many inputs
 
 
-def round4_bounds(check, nets9, mapkeys, tag, n_in=9):
+def round4_bounds(check, nets9, mapkeys, tag, n_in=9, rnd=None):
     """Checks 11a and 12a (and 13, 14a, 15a): random networks with n_in inputs with the mapping keys on the round-4 host, on
     the cases of check 10: joint set, band, relaxed FCT bounds, validated domain, finite states, conservation on the
     periodic tests."""
@@ -741,7 +762,7 @@ def round4_bounds(check, nets9, mapkeys, tag, n_in=9):
                 f"{max(r[1] for r in rows):.1e}, band {max(r[2] for r in rows):.1e}, mean level a "
                 f"{min(r[3] for r in rows):+.2f} .. {max(r[3] for r in rows):+.2f}"
                 + (f"; FAILED: {fails}" if fails else ""))
-        check(f"round {ROUND_OF_INPUTS[n_in]} ({' '.join(mapkeys)}, {n_in} inputs, FIX2 fctrelax=0.25): bounds, joint "
+        check(f"round {rnd or ROUND_OF_INPUTS[n_in]} ({' '.join(mapkeys)}, {n_in} inputs, FIX2 fctrelax=0.25): bounds, joint "
               f"set, domain, conservation: "
               f"{os.path.basename(fn)}", not fails, info)
 
@@ -889,11 +910,16 @@ def mu4(a):
     return np.expm1(0.5 * MU4_KAPPA * (a + 1.0)) / np.expm1(MU4_KAPPA)
 
 
-def spec_mapping4(x, layers, gate8):
+def spec_mapping4(x, layers, gate8, gate8lo=0.0, xg=None):
     """(a, s2) of SPEC section 15 (the gate, then the s2 of section 12 and the gated level) from the features x0..x8
-    (numpy forward pass); also the gate factor."""
+    (numpy forward pass); also the gate factor. gate8lo > 0: the gate with a dead zone of SPEC section 19; xg: the
+    gate's argument (section 19: the window mean of x8; default x8 itself)."""
     z = netio.forward(x, layers)
-    g8 = np.minimum(1.0, x[:, 8] / gate8) if gate8 > 0.0 else np.ones(len(x))
+    xg = x[:, 8] if xg is None else xg
+    if gate8 > 0.0 and gate8lo > 0.0:
+        g8 = np.minimum(1.0, np.maximum(0.0, (xg - gate8lo) / (gate8 - gate8lo)))
+    else:
+        g8 = np.minimum(1.0, xg / gate8) if gate8 > 0.0 else np.ones(len(x))
     z1 = g8 * z[:, 1]
     n = 1.0 - x[:, 0] * x[:, 0]
     sc = 0.75 * n
@@ -1696,6 +1722,162 @@ def check_round6(check):
           " ".join(res))
 
 
+# ------------------------------------------------------------------------------------------------------------------
+# round 7: the gate on the window mean of x8 (gate8win) and its dead zone (gate8lo) (learned/SPEC.md, section 19)
+# ------------------------------------------------------------------------------------------------------------------
+GATE8WIN = 8        # the window of the round-7 networks, in faces (train.py --gate8win; train.GATE8WIN7)
+GATE8LO = 0.2       # a dead zone of the gate (train.py --gate8lo; off in round 7)
+ROUND6_NET = os.path.join(S.ROOT, "learned", "weights", "round6", "r6ds2_it250.txt")   # the final network of seed 2
+
+
+def window_mean(x8, W, periodic):
+    """SPEC section 19, face by face: the mean of x8 over the faces within W faces of each face f = 0..N (periodic:
+    face indices modulo N; otherwise the faces of the domain), with an exact sum."""
+    N = len(x8) - 1
+    out = np.empty(N + 1)
+    for f in range(N + 1):
+        vals = ([x8[(f + k) % N] for k in range(-W, W + 1)] if periodic
+                else [x8[f + k] for k in range(-W, W + 1) if 0 <= f + k <= N])
+        out[f] = math.fsum(vals) / len(vals)
+    return out
+
+
+def check_round7(check):
+    """Check 16 (learned/SPEC.md, section 19) on the round-4 host S.FIX2 + fctrelax=0.25, with the keys of the
+    round-4 networks, the window of the gate and its dead zone."""
+    host4 = S.FIX2 + RELAX
+    m5 = ["map4=1", f"gate8={GATE8}", "floornu=1", f"floorw={FLOORW_DU}", "floordu=1"]
+    m7 = m5[:2] + [f"gate8win={GATE8WIN}"] + m5[2:]
+    m7lo = m5[:2] + [f"gate8lo={GATE8LO}"] + m5[2:]
+    m7wl = m5[:2] + ["gate8win=4", f"gate8lo={GATE8LO}"] + m5[2:]
+    nets12 = [os.path.join(S.BUILD, f"net_random12_{seed}.txt") for seed in (1, 2)]
+    for seed, fn in zip((1, 2), nets12):   # (the networks of check 15)
+        netio.save(fn, netio.init_random(sizes=netio.SIZES12, seed=seed))
+    w = f"weights={nets12[0]}"
+    # 16a. joint set, band, relaxed FCT bounds, validated domain, conservation
+    round4_bounds(check, nets12, m7, "v16", n_in=12, rnd=7)
+    # 16b. the dump: (a, s2) of the last step of full runs = netio.forward on x0..x11, the gate on the window mean of
+    # x8 (with the dead zone) and the mapping; the corner bit for bit where the gate is closed
+    periodic_tests = {"smooth"}   # (contact, sod and lax are Riemann problems: transmissive)
+    for mk, W, LO, name in ((m7, GATE8WIN, 0.0, f"gate8win={GATE8WIN}"), (m7lo, 0, GATE8LO, f"gate8lo={GATE8LO}"),
+                            (m7wl, 4, GATE8LO, f"gate8win=4 gate8lo={GATE8LO}")):
+        for fn in nets12:
+            layers = netio.load(fn)
+            for test, N in (("smooth", 200), ("contact", 200), ("sod", 400), ("lax", 200)):
+                dfn = os.path.join(S.RUNS, "v16_net.dump")
+                d = S.run(test, N, "ldo", ["dose=net", f"weights={fn}"] + mk + host4 + [f"dump={dfn}"], "v16_net")
+                D = np.fromfile(dfn).reshape(-1, NREC + 4)
+                x8 = D[:, NREC]
+                per = test in periodic_tests
+                xg = window_mean(x8, W, per) if W > 0 else x8
+                a, s2, g8 = spec_mapping4(np.concatenate([D[:, 1:9], D[:, NREC:NREC + 4]], axis=1), layers, GATE8, LO,
+                                          xg)
+                ea, es = float(np.max(np.abs(D[:, 9] - a))), float(np.max(np.abs(D[:, 10] - s2)))
+                closed = (xg == 0.0) | (xg <= LO - 1e-12)      # (strictly inside the dead zone: no knife edge)
+                corner = bool(np.all(D[closed, 9] == -1.0)
+                              and np.all(D[closed, 10] == 0.75 * (1.0 - D[closed, 1] * D[closed, 1])))
+                n_part, n_open = int(np.sum((g8 > 0.0) & (g8 < 1.0))), int(np.sum(g8 == 1.0))
+                step = float(np.max(np.abs(np.diff(xg))))
+                bound = (1.0 / (2 * W + 1) if per else 1.0 / (W + 2)) if W > 0 else 1.0
+                moved = int(np.sum(np.abs(np.minimum(1.0, xg / GATE8) - np.minimum(1.0, x8 / GATE8)) > 0.05))
+                check(f"dump (a, s2) = netio.forward on x0..x11 + gate ({name}) + map4: {test} "
+                      f"{os.path.basename(fn)}",
+                      ea < 1e-13 and es < 1e-13 and corner and bool(np.all(g8[closed] == 0.0))
+                      and (int(closed.sum()) > 0 or test == "smooth") and n_open > 0
+                      and (n_part > 0 or (test == "contact" and W == 0)) and step <= bound + 1e-14
+                      and (W == 0 or moved > 0),
+                      f"max|da|={ea:.1e} max|ds2|={es:.1e}; gate closed on {int(closed.sum())} of {len(x8)} faces "
+                      f"({int(np.sum(closed & (xg > 0.0)))} of them with a nonzero argument): the corner bit for bit: "
+                      f"{corner}; partly open on {n_part}, open on {n_open}; the window moves the gate by more than "
+                      f"0.05 on {moved} faces; argument step {step:.4f} (bound {bound:.4f}); "
+                      f"viol_joint={d['viol_joint']:.1e}")
+    # 16c. resolved waves with the dead zone: S2MAX in the dead zone, where the gate of round 4 is not; not S2MAX at
+    # 40 cells per wavelength
+    for mk, name, tagk in ((m7lo, f"gate8lo={GATE8LO}", "lo"), (m7wl, f"gate8win=4 gate8lo={GATE8LO}", "wl")):
+        res, good = [], True
+        for N, k, x8w, inside in ((200, 2, 0.0015, True), (200, 3, 0.118, True), (200, 5, 0.266, False)):
+            keys = host4 + [f"k={k}", "amp=0.3", "T=0.2", "cfl=0.5"] + CONVERGED + [f"grestart={N + 8}"]
+            ref = run_pos("wave", N, ["dose=lw", "s2=0.75"] + keys, "v16_wave_s2max")
+            B = ref["state"].reshape(3, -1)
+            rr = []
+            for mkk, tag in ((mk, f"v16_wave_dead_{tagk}"), (m5, "v16_wave_gate")):
+                d = run_pos("wave", N, ["dose=net", w] + mkk + keys, tag)
+                A = d["state"].reshape(3, -1)
+                rr.append(float(np.max([np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300) for a, b in zip(A, B)])))
+                good &= d["steps"] == ref["steps"]
+            good &= (rr[0] <= 1e-12 and rr[1] > 1e-6) if inside else (rr[0] > 1e-6)
+            res.append(f"{N / k:.1f} cells per wavelength (x8 = {x8w:g}; N={N}, k={k}, {ref['steps']} steps): dead zone "
+                       f"{rr[0]:.1e}, the gate of round 4 {rr[1]:.1e}")
+        check(f"{name}: a random network is S2MAX on waves in the dead zone, the gate of round 4 is not", good,
+              "max over rho, u, p of max |state - S2MAX| / max |S2MAX| (converged solves): " + "; ".join(res)
+              + " (required: <= 1e-12 with the dead zone and > 1e-6 without at 100 and 66.7 cells per wavelength; "
+              "> 1e-6 with the dead zone at 40)")
+    # 16d. gate8win=0 and gate8lo=0 write the output file of the run without the keys
+    res, good = [], True
+    for test, N_ in (("sod", 100), ("contact", 200), ("smooth", 100)):
+        outs = []
+        for j, keys in enumerate((m5, m5 + ["gate8lo=0"], m5 + ["gate8win=0"], m5 + ["gate8win=0", "gate8lo=0"])):
+            fnj = os.path.join(S.RUNS, f"v16_same{j}.bin")
+            subprocess.run([S.BIN, test, str(N_), "ldo", "dose=net", w, *keys, *host4, f"out={fnj}"], check=True,
+                           capture_output=True)
+            outs.append(open(fnj, "rb").read())
+        same = all(o == outs[0] for o in outs[1:])
+        good &= same
+        res.append(f"{test} N={N_}: {'the same file' if same else 'DIFFERENT'}")
+    check("gate8win=0, gate8lo=0 and both write the same output file as no key (random 12-input network)", good,
+          "; ".join(res))
+    # 16e. refused configurations
+    net8 = os.path.join(S.BUILD, "net_random8_v12.txt")
+    netio.save(net8, netio.init_random(seed=1))
+    msg = "gate8lo is the dead zone of the gate"
+    msgw = "gate8win is the window of the gate"
+    refused = (   # keys, the key whose removal makes the configuration valid, expected message (stderr), exit status
+        (["dose=net", w] + m5 + ["gate8win=-1"] + S.FIX2, "gate8win=-1", "gate8win must be an integer >= 0", 2),
+        (["dose=net", w] + m5 + ["gate8win=1.5"] + S.FIX2, "gate8win=1.5", "gate8win must be an integer >= 0", 2),
+        (["dose=net", w] + m5 + ["gate8win=nan"] + S.FIX2, "gate8win=nan", "gate8win must be an integer >= 0", 2),
+        (["dose=net", w] + m5 + ["gate8win=x"] + S.FIX2, "gate8win=x", "bad value gate8win=x", 2),
+        (["dose=net", w, "map4=1", "gate8win=8"] + S.FIX2, "gate8win=8", msgw, 2),
+        (["dose=net", f"weights={net8}", "map4=1", "gate8win=8"] + S.FIX2, "gate8win=8", msgw, 2),
+        (["dose=lw", "s2=0.75", "gate8win=8"] + S.FIX2, "gate8win=8", msgw, 2),
+        (["dose=net", w] + m5 + ["gate8lo=-0.1"] + S.FIX2, "gate8lo=-0.1", "gate8lo must be finite and >= 0", 2),
+        (["dose=net", w] + m5 + ["gate8lo=nan"] + S.FIX2, "gate8lo=nan", "gate8lo must be finite and >= 0", 2),
+        (["dose=net", w] + m5 + ["gate8lo=inf"] + S.FIX2, "gate8lo=inf", "gate8lo must be finite and >= 0", 2),
+        (["dose=net", w] + m5 + ["gate8lo=x"] + S.FIX2, "gate8lo=x", "bad value gate8lo=x", 2),
+        (["dose=net", w] + m5 + ["gate8lo=0.4"] + S.FIX2, "gate8lo=0.4", msg, 2),
+        (["dose=net", w] + m5 + ["gate8lo=0.5"] + S.FIX2, "gate8lo=0.5", msg, 2),
+        (["dose=net", w] + m7 + ["gate8lo=0.4"] + S.FIX2, "gate8lo=0.4", msg, 2),
+        (["dose=net", w, "map4=1", "gate8lo=0.2"] + S.FIX2, "gate8lo=0.2", msg, 2),
+        (["dose=net", f"weights={net8}", "map4=1", "gate8lo=0.2"] + S.FIX2, "gate8lo=0.2", msg, 2),
+        (["dose=lw", "s2=0.75", "gate8lo=0.2"] + S.FIX2, "gate8lo=0.2", msg, 2))
+    good, res = run_refused(refused, w, {f"weights={net8}": "8 inputs"}, tag="v16_ref")
+    check("round 7 (gate8win, gate8lo): refused configurations exit with status 2 (the valid variant runs)", good,
+          " ".join(res))
+    # 16f. the loop of the gate on resolved waves, with a trained network (learned/ROUND7.md)
+    res, good = [], os.path.exists(ROUND6_NET)
+    if not good:
+        res.append(f"{ROUND6_NET} is missing")
+    else:
+        wt = f"weights={ROUND6_NET}"
+        ratios = {}
+        for k in (2, 3):
+            N = 200
+            keys = host4 + ["var=rho", f"k={k}", "amp=0.3", "u0=1.0", "T=1.0", "cfl=0.1"]
+            x = (np.arange(N) + 0.5) / N
+            exact = 1.0 + 0.3 * np.cos(2.0 * np.pi * k * (x - 1.0))
+            e = {}
+            for name, opts in (("S2MAX", ["dose=lw", "s2=0.75"]), ("round 4", ["dose=net", wt] + m5),
+                               (f"gate8win={GATE8WIN}", ["dose=net", wt] + m7)):
+                d = run_pos("wave", N, opts + keys, "v16_loop")
+                e[name] = float(np.mean(np.abs(d["rho"] - exact)))
+            ratios[k] = (e["round 4"] / e["S2MAX"], e[f"gate8win={GATE8WIN}"] / e["S2MAX"])
+            res.append(f"{N / k:.1f} cells per wavelength (N={N}, k={k}): L1(rho) / S2MAX's {ratios[k][0]:.3f} with "
+                       f"the gate of round 4, {ratios[k][1]:.3f} with gate8win={GATE8WIN}")
+        good = ratios[2][0] > 1.3 and ratios[2][1] <= 1.005 and ratios[3][1] <= 0.9
+    check(f"gate8win={GATE8WIN}: the final round-6 network of seed 2 on resolved entropy waves at cfl 0.1 (T = 1)",
+          good, "; ".join(res) + " (required: > 1.3 and <= 1.005 at 100 cells per wavelength, <= 0.9 with the window "
+          "at 66.7)")
+
+
 def main():
     S.build()
     ok = True
@@ -2030,6 +2212,7 @@ def main():
     check_round5(check)
     # 15. round 6: the front features x10, x11 (learned/SPEC.md, sections 2 and 18)
     check_round6(check)
+    check_round7(check)
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 

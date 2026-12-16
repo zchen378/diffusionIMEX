@@ -1,6 +1,6 @@
 """Evaluate trained weights with the C++ operator (host1d/main_ldo1d, dose=net) on the 1D suite.
 
-    python learned/evaluate.py <weights.txt> --round 1|2|3|4|5 [--label NET] [--out results.json] [--md table.md]
+    python learned/evaluate.py <weights.txt> --round 1|2|3|4|5|6|7 [--label NET] [--out results.json] [--md table.md]
                                [--extra-N 100,200,800] [--extra-cfl 0.2,0.8]
     python learned/evaluate.py --from-json results.json [--label NET] [--out ...] [--md ...]
 
@@ -14,7 +14,9 @@ network trained with the largest face Courant number as the unit of the floor, w
 --floor-w 0 for the unit of the whole domain; --floor-nu 0 for one trained with the floor per step, --level-map 3
 for one trained with map3, section 14, and --level-map 2 for one trained with map2, both without the gate unless
 --gate8 is given); --round 5 and --round 6 are --round 4 (rounds 5 and 6 changed the network's inputs, not the
-operator's keys).  The round must match the weights: the mappings read the network outputs differently (a 9-input
+operator's keys); --round 7 is --round 4 with the gate on the window mean of x8 (gate8win=8, section 19;
+--gate8win for another window, --gate8lo for a dead zone).  The round must match the weights: the mappings read
+the network outputs differently (a 9-input
 network gets the feature x8 by itself, a 10-input network x8 and x9, a 12-input network x8 to x11).
 
 Runs every case of experiments/run_suite.py (the same references: exact Riemann solutions, the exact smooth and
@@ -53,6 +55,7 @@ import config as ucfg      # noqa: E402
 
 S2MAX = "LW-FCT+s2max"
 FRONT = "LW+s2f0.85"   # round 2: LW-FCT on the exact joint set with s2 = 0.85 (1 - nu^2), mu raised to mu_min
+GATE8WIN7 = 8          # round 7: the window of the gate, in faces (SPEC section 19; train.GATE8WIN7)
 
 
 def base_methods(rnd):
@@ -206,6 +209,8 @@ def evaluate(args):
     methods[args.label] = ("ldo", ["dose=net", f"weights={W}"]
                            + (RS.FIX if args.round == 1 else [f"map{args.level_map}=1"]
                               + ([f"gate8={args.gate8!r}"] if args.gate8 else [])
+                              + ([f"gate8win={args.gate8win}"] if args.gate8win else [])
+                              + ([f"gate8lo={args.gate8lo!r}"] if args.gate8lo else [])
                               + (["floornu=1"] if args.floor_nu else [])
                               + ([f"floorw={args.floor_w}"] if args.floor_w else [])
                               + (["floordu=1"] if args.floor_du else []) + RS.FIX2))
@@ -303,6 +308,8 @@ def from_json(args):
     args.stored_relax = stored.get("summary", {}).get("fct_relax")   # SPEC section 13: kept with the recomputed summary
     args.stored_map = stored.get("summary", {}).get("level_map")      # SPEC sections 14 and 15
     args.stored_gate = stored.get("summary", {}).get("gate8")
+    args.stored_gate_win = stored.get("summary", {}).get("gate8win")   # SPEC section 19
+    args.stored_gate_lo = stored.get("summary", {}).get("gate8lo")
     args.stored_floor_nu = stored.get("summary", {}).get("floor_nu")   # SPEC section 16
     args.stored_floor_w = stored.get("summary", {}).get("floor_w")
     args.stored_floor_du = stored.get("summary", {}).get("floor_du")
@@ -315,18 +322,25 @@ def main():
     ap.add_argument("--label", default=None, help="name of the network column (default NET)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--md", default=None)
-    ap.add_argument("--round", type=int, choices=(1, 2, 3, 4, 5, 6), default=None,
+    ap.add_argument("--round", type=int, choices=(1, 2, 3, 4, 5, 6, 7), default=None,
                     help="host and mapping of the weights (required unless --from-json): 1 = round 1, 2 = round 2, "
                          "3 = round 3 (the operator of round 2: round 3 changed only the training), 4 = round 4 (map4 "
                          "with the gate, and the relaxed FCT bounds), 5 and 6 = rounds 5 and 6 (the operator of round "
-                         "4; a 10-input and a 12-input network)")
+                         "4; a 10-input and a 12-input network), 7 = round 7 (round 4's with the gate on the "
+                         "window mean of x8, gate8win=8)")
     ap.add_argument("--level-map", type=int, choices=(2, 3, 4), default=None,
-                    help="rounds 2-6: the network's level mapping, map2, map3 or map4 (default: 4 from round 4 on, 2 "
+                    help="rounds 2-7: the network's level mapping, map2, map3 or map4 (default: 4 from round 4 on, 2 "
                          "before)")
     ap.add_argument("--gate8", type=float, default=None,
-                    help="rounds 2-6, networks with x8 (9, 10 or 12 inputs): the gate on the deviation from the "
+                    help="rounds 2-7, networks with x8 (9, 10 or 12 inputs): the gate on the deviation from the "
                          "corner, gate8=<x8> (SPEC section 15; default 0.4 with map4 from round 4 on, 0 = no gate "
                          "otherwise)")
+    ap.add_argument("--gate8win", type=int, default=None,
+                    help="with a gate: its window, gate8win=<W> (SPEC section 19: the gate reads the mean of x8 over "
+                         "the faces within W faces; default 8 in round 7, 0 before: the gate of round 4)")
+    ap.add_argument("--gate8lo", type=float, default=None,
+                    help="with a gate: its dead zone, gate8lo=<x8> (SPEC section 19: the dose is S2MAX up to this x8; "
+                         "default 0: no dead zone)")
     ap.add_argument("--floor-nu", type=int, choices=(0, 1), default=None,
                     help="with map4: the floor in units of a face Courant number, floornu=1 (SPEC section 16; "
                          "default 1 from round 4 on), or per step (0: the networks of runs r4c and r4d)")
@@ -341,7 +355,7 @@ def main():
     ap.add_argument("--extra-cfl", default="", help="the Riemann problems again at N = 400 with these cfl numbers")
     ap.add_argument("--from-json", default=None, help="recompute summary and table from stored results")
     ap.add_argument("--fct-relax", type=float, default=None,
-                    help="rounds 2-6: every method of the operator (LW-FCT, EV-FCT, S2MAX, the control, the network) "
+                    help="rounds 2-7: every method of the operator (LW-FCT, EV-FCT, S2MAX, the control, the network) "
                          "with the FCT bounds relaxed at smooth extrema by this kappa (SPEC section 13); host and MEC "
                          "unchanged (default 0.25 from round 4 on, 0 = off before)")
     ap.add_argument("--fct-ratio", type=float, default=0.5, help="with --fct-relax: the curvature ratio sigma")
@@ -349,17 +363,27 @@ def main():
     if (args.weights is None) == (args.from_json is None):
         ap.error("give either the weights or --from-json")
     if args.from_json is None and args.round is None:
-        ap.error("--round 1|2|3|4|5 is required: rounds 1, 2-3 and 4-5 map the network outputs differently")
-    if (args.level_map is not None or args.gate8 is not None) and (args.from_json or args.round == 1):
-        ap.error("--level-map and --gate8 apply to rounds 2-6 (not with --from-json)")
+        ap.error("--round 1|2|3|4|5|6|7 is required: rounds 1, 2-3, 4-6 and 7 map the network outputs differently")
+    if (args.level_map is not None or args.gate8 is not None or args.gate8lo is not None
+            or args.gate8win is not None) and (args.from_json or args.round == 1):
+        ap.error("--level-map, --gate8, --gate8win and --gate8lo apply to rounds 2-7 (not with --from-json)")
     if args.level_map is None:
         args.level_map = 4 if args.round >= 4 else 2
     if args.gate8 is None:
         args.gate8 = 0.4 if (args.round >= 4 and args.level_map == 4 and not args.from_json) else 0.0
     if not (args.gate8 >= 0.0 and math.isfinite(args.gate8)):
         ap.error("--gate8 must be finite and >= 0")
+    if args.gate8win is None:
+        args.gate8win = GATE8WIN7 if (not args.from_json and args.round >= 7 and args.gate8 > 0.0) else 0
+    if args.gate8win < 0 or (args.gate8win > 0 and not args.gate8 > 0.0):
+        ap.error("--gate8win is the window of the gate (--gate8 > 0), an integer >= 0")
+    if args.gate8lo is None:
+        args.gate8lo = 0.0
+    if not (args.gate8lo >= 0.0 and math.isfinite(args.gate8lo)) or (args.gate8lo > 0.0
+                                                                     and not args.gate8lo < args.gate8):
+        ap.error("--gate8lo is the dead zone of the gate: 0 <= gate8lo < gate8")
     if args.floor_nu is not None and (args.from_json or args.round == 1 or (args.floor_nu and args.level_map != 4)):
-        ap.error("--floor-nu scales the floor of map4 (rounds 2-6, not with --from-json)")
+        ap.error("--floor-nu scales the floor of map4 (rounds 2-7, not with --from-json)")
     if args.floor_nu is None:
         args.floor_nu = int(args.round >= 4 and args.level_map == 4 and not args.from_json)
     if args.floor_du is not None and (args.from_json or (args.floor_du and not args.floor_nu)):
@@ -375,7 +399,7 @@ def main():
     if args.from_json is None and args.label is None:
         args.label = "NET"
     if args.fct_relax and (args.from_json or args.round == 1):
-        ap.error("--fct-relax evaluates rounds 2-6 (not with --from-json)")
+        ap.error("--fct-relax evaluates rounds 2-7 (not with --from-json)")
     if not (args.fct_relax >= 0.0 and math.isfinite(args.fct_relax)) or not (0.0 <= args.fct_ratio <= 1.0):
         ap.error("--fct-relax must be finite and >= 0, --fct-ratio in [0, 1]")
     if not args.fct_relax and args.fct_ratio != 0.5:
@@ -392,6 +416,10 @@ def main():
         summary["level_map"] = f"map{args.level_map}"
         if args.gate8:
             summary["gate8"] = args.gate8
+        if args.gate8win:
+            summary["gate8win"] = args.gate8win
+        if args.gate8lo:
+            summary["gate8lo"] = args.gate8lo
         if args.floor_nu:
             summary["floor_nu"] = 1
         if args.floor_w:
@@ -403,6 +431,10 @@ def main():
             summary["level_map"] = args.stored_map
         if getattr(args, "stored_gate", None):
             summary["gate8"] = args.stored_gate
+        if getattr(args, "stored_gate_win", None):
+            summary["gate8win"] = args.stored_gate_win
+        if getattr(args, "stored_gate_lo", None):
+            summary["gate8lo"] = args.stored_gate_lo
         if getattr(args, "stored_floor_nu", None):
             summary["floor_nu"] = args.stored_floor_nu
         if getattr(args, "stored_floor_w", None):
@@ -425,6 +457,8 @@ def write_md(res, label, summary, path):
     c1 = summary["geo_mean_contacts_once"]
     host = ("round-2 host: host fix with pressure positivity and the floor relaxation, Mach guard; "
             + summary.get("level_map", "map2") + (f", gate8 {summary['gate8']:g}" if summary.get("gate8") else "")
+            + (f" gate8win {summary['gate8win']}" if summary.get("gate8win") else "")
+            + (f" gate8lo {summary['gate8lo']:g}" if summary.get("gate8lo") else "")
             + (", floornu" if summary.get("floor_nu") else "")
             + (f" floorw {summary['floor_w']}" if summary.get("floor_w") else "")
             + (" floordu" if summary.get("floor_du") else "")

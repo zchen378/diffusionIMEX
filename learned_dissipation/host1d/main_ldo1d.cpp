@@ -26,6 +26,13 @@
 //       gate8=<x8>      (section 15) dose=net with map2|map3|map4 and a network with x8: the deviation of the outputs
 //                       from the corner (a, z1) = (-1, 0) is scaled by min(1, x8 / gate8), so that the dose is S2MAX
 //                       where the density profile is resolved (x8 = 0); default 0 (no gate)
+//       gate8win=<W>    (section 19) with gate8 > 0: the gate reads the mean of x8 over the faces within W faces of
+//                       the face (periodic: face indices modulo N; otherwise the faces of the domain) in place of x8
+//                       of the face itself; an integer >= 0, default 0 (the gate above)
+//       gate8lo=<x8>    (section 19) with gate8 > 0: a dead zone of the gate, the scale is
+//                       clamp((x8 - gate8lo) / (gate8 - gate8lo), 0, 1) (x8: the gate's argument), so that the dose
+//                       is S2MAX up to gate8lo (0.2: a wave of 50 cells per wavelength); 0 <= gate8lo < gate8;
+//                       default 0 (no dead zone)
 //       floornu=0|1     (section 16) dose=net with map4: the floor in units of a face Courant number,
 //                       mu = clamp(nuw MU4(a), mu_lo, mu_top), so that the level is a viscosity whatever the time
 //                       step; default 0; refused without map4
@@ -142,8 +149,9 @@ int main(int argc, char** argv)
     static const std::set<std::string> known = {
         "M", "T", "a", "amp", "bc", "ce", "cev", "cfl", "closure", "dose", "dump", "evmax", "fct", "gmaxit",
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
-        "map2", "map3", "map4", "gate8", "floornu", "floorw", "floordu", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
-        "x0", "fctrelax", "fctratio"};
+        "map2", "map3", "map4", "gate8", "gate8lo", "gate8win", "floornu", "floorw", "floordu", "pos", "prelax",
+        "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights", "x0",
+        "fctrelax", "fctratio"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
     for (const char* key : {"rL", "uL", "pL", "rR", "uR", "pR", "x0", "bc"})
@@ -350,6 +358,14 @@ int main(int argc, char** argv)
         P.map3 = get("map3", "0") != "0";   // round 4 (section 14)
         P.map4 = get("map4", "0") != "0";   // round 4 (section 15)
         if (kv.count("gate8") && !num("gate8", 0.0, P.gate8)) return 2;
+        if (kv.count("gate8lo") && !num("gate8lo", 0.0, P.gate8lo)) return 2;   // round 7 (section 19)
+        if (kv.count("gate8win")) {                                              // round 7 (section 19)
+            double w = 0.0;
+            if (!num("gate8win", 0.0, w)) return 2;
+            if (!(w >= 0.0 && w <= 1e6 && w == std::floor(w))) {
+                std::fprintf(stderr, "ldo1d: gate8win must be an integer >= 0\n"); return 2; }
+            P.gate8win = (int)w;
+        }
         P.floornu = get("floornu", "0") != "0";   // round 4 (section 16)
         if (kv.count("floorw")) {
             double w = 0.0;

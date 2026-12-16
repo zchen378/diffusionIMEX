@@ -6,10 +6,10 @@
         --only <s,...>   run only the cases whose label contains one of the substrings (the LeBlanc check of part 7:
                          label 'leblanc cfl=0.9 N=400 host pos'; part 8: e.g. 'map2', 's2f=', 'netcorner'; part 9:
                          'fctrelax'; part 10: 'net9', 'netcorner9', 'map3', 'map4'; part 11: 'net10',
-                         'netcorner10'; part 12: 'net12', 'netcorner12')
+                         'netcorner10'; part 12: 'net12', 'netcorner12'; part 13: 'gate8win', 'gate8lo')
         --skip <part,..> skip parts: cases, upstream, pos (part 7, LeBlanc included), map2 (part 8), relax (part 9),
-                         round4 (part 10), round5 (part 11), round6 (part 12), fourier, matrix, grad (part 5 with 5b
-                         and 5c, the clamp_grad and floor_pass checks), bench
+                         round4 (part 10), round5 (part 11), round6 (part 12), round7 (part 13), fourier, matrix,
+                         grad (part 5 with 5b and 5c, the clamp_grad and floor_pass checks), bench
         --json <file>    where to write every number (default build/golden/golden_results.json)
         --workers <n>    parallel C++ runs (default 3)
 
@@ -219,6 +219,31 @@ process would otherwise exceed the kernel's limit on memory mappings).
       densities and their mirror images, periodic and transmissive, bit for bit);
    c. the corner network's final state against S2MAX on the same host (C++), 1e-9;
    d. an 11-input network is refused by both implementations.
+12. Round 6 (SPEC sections 2 and 18): 12-input networks (the front features x10, x11) with the keys of part 11: the
+   random network net12 on the tests of part 11 and on rpcontact, and the 12-input corner network on sod and smooth.
+   Every check of parts 2 and 7 (the dump has 19 fields per face), and:
+   b. on the last step of every case, x10 and x11 of the C++ dump against an independent numpy evaluation on the
+      C++ state before that step, and the twin's mask against the numpy mask (1e-12); the mask mirrored;
+   c. the corner network's final state against S2MAX on the same host (C++), 1e-9;
+   d. networks with 11 and 13 inputs are refused by both implementations; a 10-input network with two rows of zeros
+      gives the 10-input network's result.
+13. Round 7 (SPEC section 19): the cases of part 12 once more with the gate on the window mean of x8
+   (gate8win=8), and net12 on sod, smooth (cfl 0.4) and contact with the dead zone of the gate alone (gate8lo=0.2)
+   and with a window of 4 faces and the dead zone. Every check of parts 2 and 7, and:
+   b. on the last step of every case with net12, the level and s2 of the C++ dump against the gate of the case
+      evaluated in numpy from the dumped inputs (the window mean of the dumped x8 face by face, the dead zone, the
+      mapping), 1e-12; the corner exactly where the gate is closed; the gate's argument changes by at most
+      1 / (2 W + 1) from a face to the next; the dumps hold faces where the window moves the gate, faces with the
+      gate partly open and faces of the dead zone with a nonzero argument;
+   c. net12 on waves: on a single mode the window changes nothing (first step, run with startup=0, of a wave of 40
+      cells per wavelength, whose x8 is 0.27 at every face to a spread of 2e-9: the window mean of the dumped x8
+      against x8 within the spread, the twin's window mean against numpy 1e-13, the dumped level and s2 with and
+      without gate8win within 10 times the spread); with the dead zone, alone and with a window, on waves of 100
+      and 66.7 cells per wavelength (x8 = 0.0015 and 0.118, inside the dead zone): the level -1 and s2 the corner
+      exactly at every face, the final state S2MAX's (C++ and twin, 1e-9), where the gate of part 10 leaves the
+      corner; on 40 cells per wavelength (x8 = 0.27 on the exact profile) the dose leaves the corner;
+   d. the corner network's final state against S2MAX on the same host (C++), 1e-9;
+   e. the refused gate8win and gate8lo key sets are refused by both implementations.
 """
 import argparse
 import gc
@@ -727,6 +752,213 @@ def round6_list(nets):
     return cases
 
 
+GATE8WIN = 8    # SPEC section 19: the window of the round-7 gate, in faces (train.GATE8WIN7)
+GATE8LO = 0.2   # SPEC section 19: a dead zone of the gate (an option of the operator; off in round 7)
+ROUND7_KEYS = ROUND4E_KEYS[:2] + [f"gate8win={GATE8WIN}"] + ROUND4E_KEYS[2:]                 # the gate of round 7
+ROUND7LO_KEYS = ROUND4E_KEYS[:2] + [f"gate8lo={GATE8LO}"] + ROUND4E_KEYS[2:]                 # the dead zone alone
+ROUND7WL_KEYS = ROUND4E_KEYS[:2] + ["gate8win=4", f"gate8lo={GATE8LO}"] + ROUND4E_KEYS[2:]   # another window, with it
+ROUND7_MORE = (("sod", None), ("smooth", 0.4), ("contact", None))   # the tests of the two other key sets
+
+
+def round7_list(nets):
+    """Part 13 (SPEC section 19): the cases of part 12 with the gate on the window mean of x8 (ROUND7_KEYS): the
+    random 12-input network on ROUND6_TESTS and the 12-input corner network on sod and smooth; and the random
+    network with the dead zone alone (ROUND7LO_KEYS) and with a window of 4 faces and the dead zone (ROUND7WL_KEYS)
+    on sod, smooth (cfl 0.4) and contact. gate7: the window and the dead zone of the case."""
+    cases = []
+    for name, test, extra, cfl in ROUND6_TESTS:
+        for net in (12, "corner12"):
+            if net == "corner12" and test not in ("sod", "smooth"):
+                continue
+            c = make_case(test, 200, ["dose=net"] + ROUND7_KEYS, True, cfl=cfl, net=net, nets=nets, extra=extra,
+                          name=name, pos="fix2")
+            c.update(round4=net, round6=True, round7=True, gate7=(GATE8WIN, 0.0))   # (round6: the last-step dump
+            cases.append(c)                                                         # is kept, for part 13b)
+    for keys, gate7 in ((ROUND7LO_KEYS, (0, GATE8LO)), (ROUND7WL_KEYS, (4, GATE8LO))):
+        for name, test, extra, cfl in ROUND6_TESTS:
+            if (test, cfl) not in ROUND7_MORE:
+                continue
+            c = make_case(test, 200, ["dose=net"] + keys, True, cfl=cfl, net=12, nets=nets, extra=extra, name=name,
+                          pos="fix2")
+            c.update(round4=12, round6=True, round7=True, gate7=gate7)
+            cases.append(c)
+    return cases
+
+
+def window_mean_np(x8, W, periodic):
+    """SPEC section 19 in numpy, face by face: the mean of x8 over the faces within W faces of each face f = 0..N
+    (periodic: face indices modulo N; otherwise the faces of the domain), with an exact sum."""
+    N = len(x8) - 1
+    out = np.empty(N + 1)
+    for f in range(N + 1):
+        vals = ([x8[(f + k) % N] for k in range(-W, W + 1)] if periodic
+                else [x8[f + k] for k in range(-W, W + 1) if 0 <= f + k <= N])
+        out[f] = math.fsum(vals) / len(vals)
+    return out
+
+
+def gate7_np(x8, W, LO, periodic, gate8=0.4):
+    """SPEC sections 15 and 19 in numpy: the gate's argument (x8, or its window mean) and the gate."""
+    xg = window_mean_np(x8, W, periodic) if W > 0 else x8
+    g8 = np.minimum(1.0, np.maximum(0.0, (xg - LO) / (gate8 - LO))) if LO > 0.0 else np.minimum(1.0, xg / gate8)
+    return xg, g8
+
+
+def gate_faces(rows):
+    """Part 13b: on the last step of every case of part 13 with the random network, the level and s2 dumped by the
+    C++ against the network's raw outputs under the gate of the case evaluated in numpy from the dumped inputs
+    (netio.forward; the window mean of the dumped x8 by window_mean_np, the dead zone, a = g8 (clamp(z0, -1, 1) + 1)
+    - 1 and the mapped s2 of sections 12 and 15), 1e-12; the corner exactly where the gate's argument is 0 or
+    inside the dead zone; with a window, the gate's argument changes by at most 1 / (2 W + 1) from a face to the
+    next (periodic; 1 / (W + 2) with the windows cut at the boundaries). Over the cases there must be faces where
+    the window moves the gate of section 15 by more than 0.05, faces with the gate partly open, and faces of the
+    dead zone with a nonzero argument (the checks are empty otherwise)."""
+    nf = len(T.DUMP_FIELDS)
+    layers = netio.load(net_files()[12])
+    out, ok = [], True
+    tot = dict(moved=0, partly_open=0, dead=0)
+    for r in rows:
+        if r.get("round4") != 12 or "_front" not in r:
+            continue
+        W, LO = r["gate7"]
+        D, periodic = r["_front"]["D"], r["_front"]["periodic"]
+        x = np.concatenate([D[:, 1:9], D[:, nf:nf + 4]], axis=1)
+        x0, a, s2, x8 = D[:, 1], D[:, 9], D[:, 10], D[:, nf]
+        xg, g8 = gate7_np(x8, W, LO, periodic)
+        z = netio.forward(x, layers)
+        n = 1.0 - x0 * x0
+        z1 = g8 * z[:, 1]
+        s2_want = np.where(z1 >= 0.0, 0.75 * n + n * z1, 0.75 * n + (0.75 * n - T.S2_LO) * z1)
+        s2_want = np.minimum(T.S2_CAP * n, np.maximum(T.S2_LO, s2_want))
+        a_want = g8 * (np.clip(z[:, 0], -1.0, 1.0) + 1.0) - 1.0
+        closed = (xg == 0.0) | (xg <= LO - 1e-12)          # (strictly inside the dead zone: no knife edge)
+        corner = bool(np.all(a[closed] == -1.0) and np.all(s2[closed] == 0.75 * n[closed]))
+        moved = np.abs(np.minimum(1.0, xg / 0.4) - np.minimum(1.0, x8 / 0.4)) > 0.05
+        part = (g8 > 0.0) & (g8 < 1.0)
+        dead = (xg > 0.0) & closed
+        step = float(np.max(np.abs(np.diff(xg))))
+        bound = (1.0 / (2 * W + 1) if periodic else 1.0 / (W + 2)) if W > 0 else 1.0
+        ea, es = float(np.max(np.abs(a - a_want))), float(np.max(np.abs(s2 - s2_want)))
+        good = corner and ea <= 1e-12 and es <= 1e-12 and step <= bound + 1e-14
+        ok &= good
+        tot["moved"] += int(moved.sum()) if W > 0 else 0
+        tot["partly_open"] += int(part.sum())
+        tot["dead"] += int(dead.sum()) if LO > 0.0 else 0
+        out.append(dict(label=r["label"], window=W, dead_zone=LO, closed=int(closed.sum()), moved=int(moved.sum()),
+                        partly_open=int(part.sum()), dead=int(dead.sum()), corner=corner, step=step, bound=bound,
+                        da=ea, ds2=es, passed=bool(good)))
+        print(f"  {r['label']}: window {W}, dead zone {LO:g}: gate closed on {int(closed.sum())} faces (the corner "
+              f"exactly: {corner}), partly open on {int(part.sum())}, moved by the window on {int(moved.sum())}; "
+              f"argument step {step:.4f} (bound {bound:.4f}); dumped (a, s2) against the numpy gate and mapping: "
+              f"{ea:.1e}, {es:.1e}: {'PASS' if good else 'FAIL'}")
+    full = all(v > 0 for v in tot.values()) and len(out) > 0
+    print(f"  over the cases: {tot['moved']} faces where the window moves the gate by more than 0.05, "
+          f"{tot['partly_open']} with the gate partly open, {tot['dead']} of the dead zone with a nonzero argument "
+          f"(all required): {'PASS' if full else 'FAIL'}")
+    return dict(rows=out, **tot, passed=bool(ok and full))
+
+
+def gate_waves():
+    """Part 13c (SPEC section 19), the random network net12 on waves.
+    On a single Fourier mode x8 is the same number at every face (to the rounding of the profile: a spread of a few
+    1e-9 on the cell averages of the initial data), so the window changes nothing: on the first step of a wave of 40
+    cells per wavelength, run with startup=0 so that the dose of that step is the network's (x8 = 0.27, the gate
+    partly open), the window mean of the dumped x8 is x8 to that spread (a mean lies between the least and the
+    largest value), the twin's window mean is numpy's (1e-13), and the level and s2 dumped by the C++ with
+    gate8win = 8 are those dumped without the key to 10 times the spread (the gate moves by spread / gate8 at most,
+    the level by twice that, s2 by (0.75 + 3) times that).
+    With the dead zone, alone and with a window (ROUND7LO_KEYS, ROUND7WL_KEYS), a wave whose x8 stays inside it gets
+    the corner: on waves of 100 and 66.7 cells per wavelength (x8 = 0.0015 and 0.118 on the exact profile) the level
+    dumped by the C++ is -1 and s2 the corner 0.75 (1 - x0^2) exactly at every face of the last step, and the final
+    state is S2MAX's on the same host to 1e-9, in the C++ and in the twin (whose mean level over the run is -1 on the
+    steps after the startup steps); with the gate of section 15 the same network leaves the corner on the same waves.
+    On 40 cells per wavelength (above the dead zone) the dose leaves the corner with the dead zone as well."""
+    nets = net_files()
+    nf = len(T.DUMP_FIELDS)
+    rows, ok = [], True
+
+    def corner_everywhere(D):
+        return bool(np.all(D[:, 9] == -1.0) and np.all(D[:, 10] == 0.75 * (1.0 - D[:, 1] * D[:, 1])))
+    # the window on a single mode: the first step
+    base = ["dose=net", f"weights={nets[12]}", "k=5", "amp=0.3", "T=1e-9", "cfl=0.5", "startup=0"]
+    dumps = {}
+    for name, keys in (("window", ROUND7_KEYS), ("face", ROUND4E_KEYS)):
+        cpp = cpp_run("wave", 200, base + keys + FIX2, f"gate_wave_first_{name}", dump=True)
+        dumps[name] = dict(cpp=cpp["dump"], steps=cpp["steps"])
+    Dw, Df = dumps["window"]["cpp"], dumps["face"]["cpp"]
+    x8 = Df[:, nf]
+    spread8 = float(x8.max() - x8.min())
+    d_cpp = float(max(np.max(np.abs(Dw[:, 9] - Df[:, 9])), np.max(np.abs(Dw[:, 10] - Df[:, 10]))))
+    part = bool(0.0 < x8.min() and x8.max() < 0.4)
+    net_dose = bool(np.ptp(Df[:, 9]) > 1e-3 and np.ptp(Df[:, 10]) > 1e-3)      # the network's dose, not the host's
+    xg_np = window_mean_np(x8, GATE8WIN, True)
+    xg_tw = np.asarray(T.gate_window_mean(jnp.asarray(x8), 200, "periodic", GATE8WIN))
+    d_tw = float(np.max(np.abs(xg_tw - xg_np)))
+    d_mean = float(np.max(np.abs(xg_np - x8)))
+    good = (dumps["window"]["steps"] == dumps["face"]["steps"] == 1 and part and net_dose and spread8 <= 1e-8
+            and d_mean <= spread8 and d_tw <= 1e-13 and d_cpp <= 10.0 * spread8 and not corner_everywhere(Dw))
+    ok &= good
+    rows.append(dict(kind="single mode", N=200, k=5, x8_min=float(x8.min()), x8_max=float(x8.max()), spread=spread8,
+                     network_dose=net_dose, dump_diff=d_cpp, window_mean_diff=d_mean, twin_window_diff=d_tw,
+                     passed=bool(good)))
+    print(f"  wave N=200 k=5 (40.0 cells per wavelength), first step with startup=0: x8 in [{x8.min():.6f}, "
+          f"{x8.max():.6f}] (spread {spread8:.1e}; the gate partly open: {part}; the network's dose: {net_dose}); "
+          f"the window mean of the dumped x8 against x8 {d_mean:.1e} (bound: the spread); the twin's window mean "
+          f"against numpy {d_tw:.1e}; dumped (a, s2) with gate8win={GATE8WIN} against those without the key "
+          f"{d_cpp:.1e} (bound: 10 times the spread): {'PASS' if good else 'FAIL'}")
+    # the dead zone, alone and with a window
+    for vname, vkeys in (("dead zone", ROUND7LO_KEYS), ("window 4 and dead zone", ROUND7WL_KEYS)):
+        tagv = "lo" if vkeys is ROUND7LO_KEYS else "wl"
+        for N, k, inside in ((200, 2, True), (200, 3, True), (200, 5, False)):
+            phys = ["dose=net", f"weights={nets[12]}", f"k={k}", "amp=0.3", "T=0.2", "cfl=0.5"] + vkeys + FIX2
+            cpp = cpp_run("wave", N, phys, f"gate_wave_{tagv}_N{N}_k{k}", dump=True)
+            D = cpp["dump"]
+            x8 = D[:, nf]
+            at_corner = corner_everywhere(D)
+            row = dict(kind=vname, N=N, k=k, x8_max=float(x8.max()), x8_min=float(x8.min()), at_corner=at_corner,
+                       steps=cpp["steps"])
+            if inside:
+                old = cpp_run("wave", N, [q for q in phys if not q.startswith(("gate8lo=", "gate8win="))],
+                              f"gate_wave_{tagv}_N{N}_k{k}_gate", dump=True)
+                old_corner = corner_everywhere(old["dump"])
+                ref_keys = [q for q in phys if not q.startswith(("dose=", "weights=", "map4=", "gate8=", "gate8lo=",
+                                                                 "gate8win=", "floornu=", "floorw=",
+                                                                 "floordu="))] + S2MAX
+                ref = cpp_run("wave", N, ref_keys, f"gate_wave_{tagv}_N{N}_k{k}_s2max")
+                d = max(relmax(cpp[f], ref[f]) for f in FIELDS)
+                d_old = max(relmax(old[f], ref[f]) for f in FIELDS)
+                opts, over = T.parse_keys(phys)
+                S0, su = T.init_test("wave", N, **over)
+                S, n, info = T.run(S0, su, opts, T.load_net(nets[12]))
+                opts_s, _ = T.parse_keys(ref_keys)
+                S_s, n_s, _ = T.run(S0, su, opts_s, None)
+                d_tw = max(relmax(np.asarray(u), np.asarray(v)) for u, v in zip(T.primitives(S), T.primitives(S_s)))
+                mean_want = -(n - opts.startup) / n          # the level is 0 on the startup steps, -1 afterwards
+                good = (at_corner and 0.0 < float(x8.max()) <= GATE8LO and d <= 1e-9 and d_tw <= 1e-9
+                        and n == n_s == cpp["steps"] and abs(info["mean_a"] - mean_want) <= 1e-12
+                        and (not old_corner) and d_old > 1e-6)
+                row.update(diff_s2max=d, twin_diff_s2max=d_tw, twin_mean_a=info["mean_a"], twin_mean_a_want=mean_want,
+                           old_gate_at_corner=old_corner, old_gate_diff_s2max=d_old)
+                print(f"  {vname}: wave N={N} k={k} ({N / k:.1f} cells per wavelength), {cpp['steps']} steps: x8 max "
+                      f"{x8.max():.4f} (dead zone up to {GATE8LO}), level -1 and s2 at the corner at every face: "
+                      f"{at_corner}; final state vs S2MAX: C++ {d:.1e}, twin {d_tw:.1e}; twin mean level "
+                      f"{info['mean_a']:+.6f} (want {mean_want:+.6f}); with the gate of section 15: at the corner "
+                      f"{old_corner}, vs S2MAX {d_old:.1e}: {'PASS' if good else 'FAIL'}")
+            else:
+                lev = D[:, 9]
+                n_above = int(np.sum(x8 > GATE8LO))
+                good = (not at_corner) and n_above > 0
+                row.update(above_dead_zone=n_above)
+                print(f"  {vname}: wave N={N} k={k} ({N / k:.1f} cells per wavelength), {cpp['steps']} steps: x8 in "
+                      f"[{x8.min():.3f}, {x8.max():.3f}] on the last step, above the dead zone at {n_above} of "
+                      f"{len(x8)} faces; the dose leaves the corner: {not at_corner} (level in [{lev.min():+.3f}, "
+                      f"{lev.max():+.3f}]): {'PASS' if good else 'FAIL'}")
+            row.update(passed=bool(good))
+            ok &= good
+            rows.append(row)
+    return dict(rows=rows, passed=bool(ok))
+
+
 def front_numpy(rho, q, lam, x4, x5, periodic):
     """x10, x11 of SPEC section 2 at every face and their common factor m, written independently of both
     implementations: m = clamp(10 (x9 - 0.8), 0, 1) clamp(1 - 100 lam (max u - min u), 0, 1) with x9 (x9_numpy) and the
@@ -888,14 +1120,14 @@ def round4_corner(rows, corner="corner9"):
     """Part 10c: the 9-input corner network under map3, and under map4 with the gate, gives S2MAX on the round-4 host
     (C++ final states; the level is -1 and s2 the corner at every face, whatever x8), to 1e-9 on sod and smooth
     (measured at round-off times the runs' sensitivity). Parts 11c and 12c: the same for the 10-input and the
-    12-input corner network (corner='corner10', 'corner12')."""
+    12-input corner network (corner='corner10', 'corner12'); part 13d: the 12-input one with the window gate."""
     out, ok = [], True
     for r in rows:
         if r.get("round4") != corner:
             continue
         keys = [k for k in r["keys"].split()
-                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "floornu=", "floorw=",
-                                     "floordu="))] + S2MAX
+                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "gate8lo=", "gate8win=",
+                                     "floornu=", "floorw=", "floordu="))] + S2MAX
         test, N = r["test"], r["N"]
         ref = cpp_run(test, N, keys, "r4_s2max_" + r["label"].replace(" ", "_").replace("=", "").replace(".", "p"))
         d = max(relmax(r["_states"]["cpp"][f], ref[f]) for f in FIELDS)
@@ -976,7 +1208,16 @@ def round4_refusals():
         # floordu without floornu
         (net + ["map4=1"], ["floordu=1"], "keys"), (net + ["map4=1", "floornu=0"], ["floordu=1"], "keys"),
         (lw, ["floordu=1"], "keys"))
-    out = f"out={os.path.join(OUT, 'refused4.bin')}"
+    return refusals_both(cases, "refused4.bin", hide=(w9,), names={w8: "8 inputs"})
+
+
+def refusals_both(cases, fname, hide=(), names=None):
+    """Refused key sets (base keys, refused keys, where the twin refuses) on sod, N = 50: main_ldo1d exits with status
+    2 on base + keys and the twin raises ValueError (from parse_keys, or from the run where the refusal needs the
+    network: where = 'run'); the base keys alone are accepted by both. hide: base keys left out of the printed
+    line; names: printed names of base keys."""
+    names = names or {}
+    out = f"out={os.path.join(OUT, fname)}"
     rows, ok = [], True
 
     def twin_refuses(keys, where):
@@ -997,13 +1238,39 @@ def round4_refusals():
         T.parse_keys(base)   # accepted
         good = r.returncode == 2 and refused and r0.returncode == 0
         ok &= good
-        shown = " ".join(("8 inputs" if k == w8 else k) for k in base if k != w9 and k not in FIX2)
+        shown = " ".join(names.get(k, k) for k in base if k not in hide and k not in FIX2)
         rows.append(dict(base=shown, keys=" ".join(keys), cpp=r.returncode, valid=r0.returncode, twin_refused=refused,
                          twin_where=where, passed=good))
     print("  refused (C++ exit 2, twin ValueError; the base runs): " + ", ".join(
         f"[{r['base']} + {r['keys']}] {r['cpp']}/{'ValueError' if r['twin_refused'] else 'ACCEPTED'}" for r in rows)
         + f": {'PASS' if ok else 'FAIL'}", flush=True)
     return dict(rows=rows, passed=bool(ok))
+
+
+def round7_refusals():
+    """Part 13e (SPEC section 19): the refused gate8win and gate8lo key sets: a window that is negative, not an
+    integer or malformed; a dead zone that is negative, not finite, malformed or not below gate8; either without a
+    gate; with a dose other than a mapped network; with an 8-input network (the twin refuses when the run
+    starts)."""
+    nets = net_files()
+    w12, w8 = f"weights={nets[12]}", f"weights={nets[1]}"
+    gated = ["dose=net", w12] + FIX2 + ["map4=1", "gate8=0.4"]
+    lw = ["dose=lw"] + FIX2
+    cases = (
+        (gated, ["gate8win=-1"], "keys"), (gated, ["gate8win=1.5"], "keys"), (gated, ["gate8win=nan"], "keys"),
+        (gated, ["gate8win=x"], "keys"),
+        (["dose=net", w12] + FIX2 + ["map4=1"], ["gate8win=8"], "keys"),
+        (["dose=net", w12] + FIX2, ["gate8win=8"], "keys"),
+        (lw, ["gate8win=8"], "keys"), (lw + ["s2=0.75"], ["gate8win=8"], "keys"),
+        (["dose=net", w8] + FIX2 + ["map4=1"], ["gate8=0.4", "gate8win=8"], "run"),
+        (gated, ["gate8lo=-0.1"], "keys"), (gated, ["gate8lo=nan"], "keys"), (gated, ["gate8lo=inf"], "keys"),
+        (gated, ["gate8lo=x"], "keys"), (gated, ["gate8lo=0.4"], "keys"), (gated, ["gate8lo=0.5"], "keys"),
+        (gated + ["gate8win=8"], ["gate8lo=0.4"], "keys"),
+        (["dose=net", w12] + FIX2 + ["map4=1"], ["gate8lo=0.2"], "keys"),
+        (["dose=net", w12] + FIX2, ["gate8lo=0.2"], "keys"),
+        (lw, ["gate8lo=0.2"], "keys"), (lw + ["s2=0.75"], ["gate8lo=0.2"], "keys"),
+        (["dose=net", w8] + FIX2 + ["map4=1"], ["gate8=0.4", "gate8lo=0.2"], "run"))
+    return refusals_both(cases, "refused7.bin", hide=(w12,), names={w8: "8 inputs"})
 
 
 # the refused relaxation keys (SPEC section 13): main_ldo1d exits with status 2 and twin.parse_keys raises ValueError
@@ -1617,6 +1884,8 @@ def run_case(c, cpp, workers=3):
     if c.get("round6"):        # part 12b: the C++ state before the last step, its dt and the C++ dump of that step
         res["_front"] = dict(D=D_cpp, S=base["trace"]["S"][-2], dt=float(base["trace"]["dt"][-2]), dx=float(su.dx),
                              periodic=su.bc == "periodic", bc=su.bc)
+    if c.get("gate7"):         # part 13b: the window and the dead zone of the case's gate
+        res["gate7"] = c["gate7"]
     return res
 
 
@@ -2696,8 +2965,9 @@ def main():
     r4s = sel(round4_list(nets)) if "round4" not in skip else []
     r5s = sel(round5_list(nets)) if "round5" not in skip else []
     r6s = sel(round6_list(nets)) if "round6" not in skip else []
+    r7s = sel(round7_list(nets)) if "round7" not in skip else []
     tests = sorted({(c["test"], c["N"], tuple(sorted(T.parse_keys(c["phys"])[1].items())))
-                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s + r5s + r6s})
+                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s + r5s + r6s + r7s})
     init_rows = initial_data([(t, N, dict(over)) for t, N, over in tests] + [
         ("wave", 64, dict(k=3.0, amp=0.1)), ("wave", 32, dict(k=15.0, amp=1e-6, var="u", M=2.0)),
         ("wave", 32, dict(k=7.0, amp=-1e-7, var="p", M=0.01))])
@@ -2790,6 +3060,25 @@ def main():
         res["round6"] = rows
         ok &= (all(r["passed"] for r in rows) and res["front"]["passed"] and res["round6_corner"]["passed"]
                and res["round6_refused"]["passed"])
+        release_compiled()
+    if r7s:
+        rows = run_cases(r7s, f"13. round 7 (SPEC section 19): the cases of part 12 with the gate on the window mean "
+                              f"of x8 (gate8win={GATE8WIN}); the dead zone (gate8lo={GATE8LO}) alone and with a "
+                              f"window of 4 faces", args.workers)
+        print("== 13b. the gate of each case in the last-step dumps against numpy (window mean, dead zone, mapping) ==")
+        res["gate_faces"] = gate_faces(rows)
+        print("== 13c. waves: the window on a single mode; inside the dead zone the corner and S2MAX (C++ and twin) ==")
+        res["gate_waves"] = gate_waves()
+        print("== 13d. the 12-input corner network with the window gate against S2MAX (C++) ==")
+        res["round7_corner"] = round4_corner(rows, corner="corner12")
+        print("== 13e. refused gate8win and gate8lo keys (SPEC section 19) ==")
+        res["round7_refused"] = round7_refusals()
+        for r in rows:
+            r.pop("_states", None)
+            r.pop("_front", None)
+        res["round7"] = rows
+        ok &= (all(r["passed"] for r in rows) and res["gate_faces"]["passed"] and res["gate_waves"]["passed"]
+               and res["round7_corner"]["passed"] and res["round7_refused"]["passed"])
         release_compiled()
     if "fourier" not in skip:
         res["fourier"] = fourier_test(args.workers)

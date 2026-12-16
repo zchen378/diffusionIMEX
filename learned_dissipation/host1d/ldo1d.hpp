@@ -118,6 +118,13 @@ struct Params {
     double gate8 = 0.0;                   // dose=net with map2|map3|map4 and a network with x8 (section 15): the
                                           // deviation of the outputs from the corner is scaled by min(1, x8 / gate8)
                                           // (0: no gate)
+    int gate8win = 0;                     // with gate8 > 0 (section 19): the gate reads the mean of x8 over the
+                                          // faces within gate8win faces of the face (periodic: face indices modulo
+                                          // N; otherwise the faces 0..N of the domain) in place of x8 of the face
+                                          // itself (0: the gate of section 15, bit for bit)
+    double gate8lo = 0.0;                 // with gate8 > 0 (section 19): a dead zone of the gate, the scale is
+                                          // clamp((x8 - gate8lo) / (gate8 - gate8lo), 0, 1): the corner exactly up to
+                                          // x8 = gate8lo (0: no dead zone, the scale min(1, x8 / gate8) bit for bit)
     bool floornu = false;                 // dose=net with map4 (section 16): the floor in units of a face Courant
                                           // number, mu = clamp(nuw MU4(a), mu_lo, mu_top): a viscosity whatever the
                                           // time step. nuw is the largest x0 among the faces within floorw faces
@@ -272,6 +279,13 @@ inline void check_config(const Params& P) {
         throw std::invalid_argument("ldo1d: gate8 scales the outputs of the network dose under map2, map3 or map4");
     if (P.gate8 > 0.0 && P.net && P.net->n_in < kFeatures9)
         throw std::invalid_argument("ldo1d: gate8 needs a network with x8, its argument (9, 10 or 12 inputs)");
+    if (P.gate8win < 0) throw std::invalid_argument("ldo1d: gate8win must be >= 0");
+    if (P.gate8win > 0 && !(P.gate8 > 0.0))
+        throw std::invalid_argument("ldo1d: gate8win is the window of the gate (gate8 > 0)");
+    if (!(P.gate8lo >= 0.0 && std::isfinite(P.gate8lo)))
+        throw std::invalid_argument("ldo1d: gate8lo must be finite and >= 0");
+    if (P.gate8lo > 0.0 && !(P.gate8 > 0.0 && P.gate8lo < P.gate8))
+        throw std::invalid_argument("ldo1d: gate8lo is the dead zone of the gate: 0 <= gate8lo < gate8 (gate8 > 0)");
     const bool s2f_on = !std::isnan(P.s2_frontier);
     if (s2f_on && !std::isfinite(P.s2_frontier)) throw std::invalid_argument("ldo1d: s2f must be finite");
     if (s2f_on && (P.dose == Dose::net || P.dose == Dose::ev))
@@ -583,6 +597,8 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
     const int nf = use_net ? P.net->n_in : kFeatures;   // 9: with the resolution feature x8; 10: also x9; 12: also
                                                         // the front features x10, x11
     const bool gated = use_net && P.gate8 > 0.0;        // section 15
+    const bool dead = gated && P.gate8lo > 0.0;         // section 19: the gate with a dead zone
+    const double g8den = P.gate8 - P.gate8lo;
     if (gated && nf < kFeatures9)
         throw std::invalid_argument("ldo1d: gate8 needs a network with x8, its argument (9, 10 or 12 inputs)");
     const double mu4_norm = std::expm1(kMu4Kappa);
@@ -615,6 +631,33 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
         }
     }
     const Ext rce{rc, N, H.bc}, uce{uc, N, H.bc}, pce{pc, N, H.bc}, gme{gm, N, H.bc}, gee{ge, N, H.bc};
+    // section 19: the argument of the gate with gate8win > 0, per face: the mean of x8 over the faces within gate8win
+    // faces of it (periodic: face indices modulo N, face N is face 0; otherwise the faces 0..N of the domain). The
+    // sum pairs the faces f-k and f+k, so that the mean is mirror symmetric bit for bit, as x8 is
+    Vec x8w;
+    if (gated && P.gate8win > 0) {
+        Vec x8f(N + 1);
+        for (int f = 0; f <= N; ++f) x8f[f] = face_resolution(rce, f);
+        x8w.resize(N + 1);
+        const bool per = (H.bc == BC::periodic);
+        for (int f = 0; f <= N; ++f) {
+            double sum = x8f[f];
+            int cnt = 1;
+            for (int k = 1; k <= P.gate8win; ++k) {
+                double xl = 0.0, xr = 0.0;
+                if (per) {
+                    xl = x8f[(((f - k) % N) + N) % N];
+                    xr = x8f[(f + k) % N];
+                    cnt += 2;
+                } else {
+                    if (f - k >= 0) { xl = x8f[f - k]; ++cnt; }
+                    if (f + k <= N) { xr = x8f[f + k]; ++cnt; }
+                }
+                sum += xl + xr;
+            }
+            x8w[f] = sum / cnt;
+        }
+    }
     cx.dump_fields = kDumpFields + (nf - kFeatures);
     if (cx.want_dump) cx.dump.assign((size_t)(N + 1) * cx.dump_fields, 0.0);
 
@@ -708,7 +751,12 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
                         a = z[0];
                         double z1 = z[1];
                         // section 15: the deviation from the corner (a, z1) = (-1, 0) scaled by the gate
-                        const double g8 = gated ? std::min(1.0, x[8] / P.gate8) : 1.0;
+                        // (section 19: its argument is the window mean of x8 with gate8win > 0; with gate8lo > 0
+                        // nothing up to gate8lo, all of it from gate8 on)
+                        const double x8g = x8w.empty() ? x[8] : x8w[f];
+                        const double g8 = !gated ? 1.0
+                                        : dead ? std::min(1.0, std::max(0.0, (x8g - P.gate8lo) / g8den))
+                                               : std::min(1.0, x8g / P.gate8);
                         if (gated) z1 = g8 * z1;
                         const double n = 1.0 - x[0] * x[0], sc = 0.75 * n, cap = kS2CapFactor * n;
                         s2 = (z1 >= 0.0) ? sc + n * z1 : sc + (sc - kS2Lo) * z1;
