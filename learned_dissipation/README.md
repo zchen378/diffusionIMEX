@@ -580,10 +580,11 @@ so it is not a held-out test of it. The driver's default stays `pfs=-1` (off).
     python learned_dissipation/learned/golden2_test.py              # phase 3: C++ vs twin2
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train2.py \
         --out learned_dissipation/build/train/p3a [--seed 0] [--iters 400] --sel-alt --save-ckpts
-    python learned_dissipation/learned/evaluate2.py [<weights>] [--label NET] \
+    python learned_dissipation/learned/evaluate2.py [<weights> ...] [--label NET[,NET2,...]] \
         [--keys gate8=0.75,gate8win=8,gate8lo=0.45] --extra-N 100,200,800 --extra-cfl 0.2,0.8 \
         --out learned_dissipation/build/eval/p3.json --md learned_dissipation/build/eval/p3.md
-        # --keys: the ldo2 keys the network was trained with (e.g. its resolution gate)
+        # several weights files: one method each, the non-learned methods run once
+        # --keys: the ldo2 keys the networks were trained with (e.g. their resolution gate)
         # --grestart full (default: GMRES without restart, grestart=N+8) | production (the driver's 30)
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)

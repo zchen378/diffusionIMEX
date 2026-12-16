@@ -1,8 +1,8 @@
 """Evaluate the operator on the second-order host with the C++ (main_ldo1d ldo2, learned/SPEC2.md) on the 1D suite.
 
-    python learned/evaluate2.py [<weights.txt>] [--label NET] [--keys gate8=0.4,gate8win=8] [--out results.json]
-                                [--md table.md] [--extra-N 100,200,800] [--extra-cfl 0.2,0.8] [--jobs 4]
-                                [--timeout 1200] [--grestart full|production|<k>]
+    python learned/evaluate2.py [<weights.txt> ...] [--label NET[,NET2,...]] [--keys gate8=0.4,gate8win=8]
+                                [--out results.json] [--md table.md] [--extra-N 100,200,800] [--extra-cfl 0.2,0.8]
+                                [--jobs 4] [--timeout 1200] [--grestart full|production|<k>]
     python learned/evaluate2.py --from-json results.json [--md table.md]
 
 --grestart: the restart length of the GMRES of the pressure solves. full (default): N + 8, so that GMRES does not
@@ -22,8 +22,9 @@ Methods, run by one copy of build/main_ldo1d (GMRES as --grestart):
   OPT2     the operator's base configuration (experiments/verify_ldo2.BASE: flux form, the box, FCT with relaxed
            bounds and the relative floor, the positivity fail-safe pfs=2, the pressure update) with the non-learned
            dose OPT2 = (m_lo(nu), 0, 1 + nu^2);
-  <label>  the base configuration with dose=net and the given weights (12, 10, 9 or 8 inputs, 3 outputs), and the
-           ldo2 keys of --keys (e.g. the resolution gate of SPEC2 section 10, with which the network was trained).
+  <label>  per weights file: the base configuration with dose=net and those weights (12, 10, 9 or 8 inputs,
+           3 outputs), and the ldo2 keys of --keys (e.g. the resolution gate of SPEC2 section 10, with which the
+           networks were trained); labels from --label, comma-separated (default NET, or NET1, NET2, ...).
 Without weights only the four non-learned methods run.
 
 Every case of experiments/run_suite.py (the same references: exact Riemann solutions, the exact smooth and contact
@@ -72,13 +73,23 @@ GATE2 = re.compile(r"^gate: mean g8=(\S+), closed (\S+)$", re.M)
 PFS2 = re.compile(r"^pfs: cells (\d+), faces (\d+)$", re.M)
 
 
-def methods(weights=None, label="NET", keys=()):
+def methods(weights=(), labels=(), keys=()):
     m = {"host2": ("host2", []), "MEC2": ("mec2", []),
          "host2+P": ("ldo2", ["slope=minmod", "dose=host"] + V2.PRESS),
          "OPT2": ("ldo2", list(V2.BASE))}
-    if weights:
-        m[label] = ("ldo2", [o for o in V2.BASE if o != "dose=opt"] + ["dose=net", f"weights={weights}"] + list(keys))
+    for w, lab in zip(weights, labels, strict=True):
+        m[lab] = ("ldo2", [o for o in V2.BASE if o != "dose=opt"] + ["dose=net", f"weights={w}"] + list(keys))
     return m
+
+
+def net_labels(label, n):
+    """--label: the labels of n networks (comma-separated; default NET, or NET1, NET2, ...)."""
+    if n == 0:
+        return []
+    labs = label.split(",") if label else (["NET"] if n == 1 else [f"NET{i + 1}" for i in range(n)])
+    if len(labs) != n or len(set(labs)) != n or any(not lab or lab in BASE_LABELS for lab in labs):
+        raise SystemExit(f"--label: {n} distinct labels, comma-separated, none of {BASE_LABELS}")
+    return labs
 
 
 def run(test, N, method, opts, outdir, name, binary, timeout=None):
@@ -200,8 +211,9 @@ def net_keys(s):
 def evaluate(args):
     RS.build()
     os.makedirs(RS.RUNS, exist_ok=True)
-    W = os.path.abspath(args.weights) if args.weights else None
-    meths = methods(W, args.label, net_keys(args.keys))
+    W = [os.path.abspath(w) for w in args.weights]
+    nets = net_labels(args.label, len(W))
+    meths = methods(W, nets, net_keys(args.keys))
     cases = suite_cases([int(v) for v in args.extra_N.split(",") if v],
                         [float(v) for v in args.extra_cfl.split(",") if v])
     outdir = tempfile.mkdtemp(prefix="eval2_", dir=RS.RUNS)   # per process: concurrent evaluations do not collide
@@ -229,8 +241,8 @@ def evaluate(args):
         o = row["OPT2"]["L1"]
         print(f"{name:26s} " + "  ".join(f"{lab} {row[lab]['L1']:.4e}" + ("" if row[lab]["ok"] else " (FAILED)")
                                          for lab in labs)
-              + (f"  {args.label} vs OPT2 {100 * (row[args.label]['L1'] / o - 1):+.1f}%" if W else ""), flush=True)
-    return res, W
+              + "".join(f"  {lab} vs OPT2 {100 * (row[lab]['L1'] / o - 1):+.1f}%" for lab in nets), flush=True)
+    return res, W, nets
 
 
 def geo(res, keys, num, den, dedup_contacts=False):
@@ -333,8 +345,8 @@ def write_md(res, labels, summary, path, title):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("weights", nargs="?", default=None)
-    ap.add_argument("--label", default="NET")
+    ap.add_argument("weights", nargs="*", default=[])
+    ap.add_argument("--label", default=None, help="labels of the networks, comma-separated (default NET, NET1, ...)")
     ap.add_argument("--keys", default="", help="ldo2 keys for the network method, comma-separated")
     ap.add_argument("--out", default=None)
     ap.add_argument("--md", default=None)
@@ -345,15 +357,14 @@ def main():
     ap.add_argument("--grestart", default="full", help="GMRES restart: full (N + 8), production (30) or an integer")
     ap.add_argument("--from-json", default=None)
     a = ap.parse_args()
-    if a.label in BASE_LABELS:
-        ap.error(f"--label must not be one of {BASE_LABELS}")
     if a.from_json:
         with open(a.from_json) as f:
             d = json.load(f)
         res, labels, W = d["results"], d["labels"], d.get("weights")
+        W = [W] if isinstance(W, str) else (W or [])     # one weights file (a string) in older results
     else:
-        res, W = evaluate(a)
-        labels = list(BASE_LABELS) + ([a.label] if W else [])
+        res, W, nets = evaluate(a)
+        labels = list(BASE_LABELS) + nets
     summary = summarize(res, labels)
     for key, r in summary.items():
         if key != "failed":
@@ -364,13 +375,12 @@ def main():
     if a.out and not a.from_json:
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
         with open(a.out, "w") as f:
-            json.dump(dict(weights=W, labels=labels, methods=methods(W, a.label, net_keys(a.keys)), summary=summary,
-                           results=res), f,
-                      indent=1)
+            json.dump(dict(weights=W, labels=labels, methods=methods(W, nets, net_keys(a.keys)), summary=summary,
+                           results=res), f, indent=1)
     if a.md:
         os.makedirs(os.path.dirname(os.path.abspath(a.md)), exist_ok=True)
         write_md(res, labels, summary, a.md, f"Second-order host: {', '.join(labels)}"
-                 + (f" ({os.path.basename(W)})" if W else ""))
+                 + (f" ({', '.join(os.path.basename(w) for w in W)})" if W else ""))
 
 
 if __name__ == "__main__":
