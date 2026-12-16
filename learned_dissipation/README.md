@@ -180,8 +180,8 @@ and 3: the level a and the dispersion channel s2) is specified in `learned/SPEC.
 symbol to 1.2e-15, the one-step 3x3 Fourier matrices against the linear model, and the gradients against finite
 differences. Item 2 (FCT bound relaxation at smooth extrema) is round 3's `fctrelax=<kappa>` (`learned/SPEC.md`,
 section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) and a second output mapping
-(`learned/SPEC.md`, sections 2 and 14-18), also off by default: an 8-input network without the new keys runs as in
-round 3, bit for bit.
+(`learned/SPEC.md`, sections 2 and 14-18), and round 7 the gate on a window (section 19), all off by default: an
+8-input network without the new keys runs as in round 3, bit for bit.
 
 **Round 1 result** (`learned/ROUND1.md`, reviewed independently):
 
@@ -321,6 +321,38 @@ round 3, bit for bit.
   The gain is in the `s2` channel.
 * **Not done:** the gate (round 7); the regularisation of the pressure-feature derivative.
 
+**Round 7 result** (`learned/ROUND7.md`):
+
+* **Diagnosis.** The failure at 100 cells per wavelength and cfl 0.1, there since round 4, is a loop through
+  single faces of the gate: a grid-scale perturbation raises `x8` next to the extrema of a resolved wave, where
+  its divisor is small; the gate opens there and passes more of the network's output. At cfl 0.1 it covers 65 to
+  100 cells per wavelength (up to 1.51 times S2MAX's error), and it cost 5 to 7 % on the periodic validation
+  pools. A dead zone (round 4's proposal) or a power of the gate moves the failure and does not remove it.
+* **Operator** (`learned/SPEC.md`, section 19; off by default): `gate8win=8`, the gate reads the mean of `x8`
+  over the faces within 8 faces. A single mode sees the gate of round 4; the guarantees are unchanged.
+* **The gate alone** (the round-6 networks, not retrained; C++, 21 suite cases, round-4 host, relative to S2MAX):
+  - the failing cell at 0.997 (1.47-1.51), no point between 44 and 100 cells per wavelength above S2MAX;
+  - suite 0.847 (0.844-0.851) against 0.857, all of it in the smooth test at cfl 0.4; the Riemann problems, the
+    contacts and the sweeps unchanged (71 runs: 0.844 against 0.847).
+* **Networks trained with the window gate, three seeds:**
+  - suite 0.849 (0.846-0.853), 71 runs 0.846: level with the gate alone, each seed behind the round-6 network of
+    the same seed under the same gate by 0.002 to 0.005 on the suite;
+  - resolved waves 0.611 over the 45 cells of the resolution table (the gate alone 0.663, round 6 0.674, round 5
+    0.647), the periodic validation pools 1 to 2 % better than with the gate alone;
+  - worse than the gate alone on RP0 (0.695 against 0.663) and on the smooth test at N = 100 (0.772 against 0.728
+    at cfl 0.4), and 1 to 3 % above S2MAX on resolved waves of 29 to 67 cells per wavelength at cfl 0.9;
+  - better than S2MAX on 15 of the 21 cases for every seed; Sod (1.010) and TwoRare (1.022) are still worse;
+  - from random weights (one run): suite 0.858, the resolution table 0.615 (the same recipe in round 6: 0.860 and
+    0.665).
+* **Which networks to use:** both sets are in `learned/weights/`: the round-6 networks with `gate8win=8`, or
+  the networks of round 7 (better on periodic problems at small time steps and on short modes, with the losses
+  above).
+* **Not done:** the closed gate returns the operator to the corner, and a scan of constant controls made after
+  the round puts the best `s2` on resolved waves well beyond it at small time steps (cfl 0.1, 100 cells per
+  wavelength: 0.559 of S2MAX's error, the networks 0.990). That control under the closed gate and a term against
+  harm in the objective and the selection are proposed for round 8. The regularisation of the pressure-feature
+  derivative.
+
 ## Layout
 
     bands/FIRST_ORDER.md, SECOND_ORDER.md     derivations, proofs, verification, review notes
@@ -340,8 +372,8 @@ round 3, bit for bit.
     learned/golden_test.py C++ vs twin: initial data, teacher-forced steps, dumps, Fourier tests, gradients, benchmark
     learned/exact.py       exact references of the training problems (Riemann problems, periodic entropy waves)
     learned/bands_jax.py   the exact 1D band in JAX (edges and their derivatives; band_capped for the round-2 mapping)
-    learned/train.py       training, rounds 1-6 (pools, truncated backpropagation, Adam, 4-device shard_map;
-                           rounds 2-6: selection sets run to the final time; --resume, --fct-relax)
+    learned/train.py       training, rounds 1-7 (pools, truncated backpropagation, Adam, 4-device shard_map;
+                           rounds 2-7: selection sets run to the final time; --resume, --fct-relax)
     learned/evaluate.py    C++ suite evaluation of trained weights against host, MEC, LW-FCT, EV-FCT, S2MAX and (round 2)
                            LW+s2f0.85, the best constant on the exact joint set
     learned/distil_front.py  round 6: the hand rule on the front inputs and its distillation into a network
@@ -355,6 +387,8 @@ round 3, bit for bit.
                            gain comes from (a grading of s2 across the front)
     learned/ROUND6.md      round-6 results: the two front inputs, the rule and its distillation, three seeds and
                            a run from random weights
+    learned/ROUND7.md      round-7 results: the loop through the gate, the gate on a window, the round-6 networks
+                           under it and three seeds trained with it
     learned/weights/round1/  the two round-1 checkpoints (not adopted), their configs and training logs
     learned/weights/round2/  the round-2 checkpoints, their configs and training logs
     learned/weights/round3/  the round-3 checkpoints, their configs and training logs
@@ -362,10 +396,11 @@ round 3, bit for bit.
     learned/weights/round5/  the round-5 checkpoints (three seeds), configs and logs
     learned/weights/round6/  the round-6 checkpoints (three seeds, the distilled networks they start from, the
                              run from random weights), configs and logs
+    learned/weights/round7/  the round-7 checkpoints (three seeds, the run from random weights), configs and logs
 
 ## How to run
 
-    python learned_dissipation/experiments/verify_prototype.py      # checks 1-15
+    python learned_dissipation/experiments/verify_prototype.py      # checks 1-16
     python learned_dissipation/experiments/run_suite.py [--quick]
     python learned_dissipation/learned/golden_test.py               # about 40 min, 4 cores (needs jax, float64 on CPU)
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
@@ -397,6 +432,11 @@ round 3, bit for bit.
         --out learned_dissipation/build/train/r6d --iters 300 --sel-alt --save-ckpts   # 12 inputs; ROUND6.md, Commands
     python learned_dissipation/learned/evaluate.py <weights> --round 6 --label R6 --extra-N 100,200,800 \
         --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r6d.json --md learned_dissipation/build/eval/r6d.md
+    XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
+        --round 7 [--seed 1|2] --init-from learned_dissipation/learned/weights/round6/r6dist_s0.txt --lr 1e-3 \
+        --out learned_dissipation/build/train/r7d --iters 300 --sel-alt --save-ckpts   # the gate on a window
+    python learned_dissipation/learned/evaluate.py <weights> --round 7 --label R7 --extra-N 100,200,800 \
+        --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r7d.json --md learned_dissipation/build/eval/r7d.md
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py
