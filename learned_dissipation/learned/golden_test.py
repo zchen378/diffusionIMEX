@@ -555,12 +555,18 @@ ROUND4C_TESTS = (("sod", "sod", (), None), ("smooth", "smooth", (), 0.4), ("rptw
                  ("sod", "sod", (), 0.1))
 ROUND4D_KEYS = ["map4=1", "gate8=0.4", "floornu=1", "floorw=8", "fctrelax=0.25"]
 ROUND4D_TESTS = ROUND4_TESTS + (("sod", "sod", (), 0.1), ("blast", "blast", ("T=0.004",), None))
+# SPEC section 16, floordu: the unit is the velocity range of the window (the final round-4 networks: floorw=FLOORW_DU
+# floordu=1): the tests of floorw=8 (contact: a gas that moves as a whole, the unit is round-off there), and the unit
+# over all faces on the four tests of ROUND4C
+FLOORW_DU = 4
+ROUND4E_KEYS = ["map4=1", "gate8=0.4", "floornu=1", f"floorw={FLOORW_DU}", "floordu=1", "fctrelax=0.25"]
+ROUND4F_KEYS = ["map4=1", "gate8=0.4", "floornu=1", "floordu=1", "fctrelax=0.25"]
 
 
 def round4_list(nets):
     cases = []
     for keys, tests in ((ROUND4_KEYS, ROUND4_TESTS), (ROUND4B_KEYS, ROUND4_TESTS), (ROUND4C_KEYS, ROUND4C_TESTS),
-                        (ROUND4D_KEYS, ROUND4D_TESTS)):
+                        (ROUND4D_KEYS, ROUND4D_TESTS), (ROUND4E_KEYS, ROUND4D_TESTS), (ROUND4F_KEYS, ROUND4C_TESTS)):
         for name, test, extra, cfl in tests:
             for net in (9, "corner9"):
                 if net == "corner9" and test not in ("sod", "smooth"):
@@ -611,7 +617,8 @@ def round4_corner(rows):
         if r.get("round4") != "corner9":
             continue
         keys = [k for k in r["keys"].split()
-                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "floornu=", "floorw="))] + S2MAX
+                if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "floornu=", "floorw=",
+                                     "floordu="))] + S2MAX
         test, N = r["test"], r["N"]
         ref = cpp_run(test, N, keys, "r4_s2max_" + r["label"].replace(" ", "_").replace("=", "").replace(".", "p"))
         d = max(relmax(r["_states"]["cpp"][f], ref[f]) for f in FIELDS)
@@ -688,7 +695,10 @@ def round4_refusals():
         (net, ["floornu=1"], "keys"), (net + ["map2=1"], ["floornu=1"], "keys"),
         (net + ["map3=1"], ["floornu=1"], "keys"), (lw, ["floornu=1"], "keys"),
         (net + ["map4=1"], ["floorw=8"], "keys"), (net + ["map4=1", "floornu=1"], ["floorw=-1"], "keys"),
-        (net + ["map4=1", "floornu=1"], ["floorw=1.5"], "keys"), (net + ["map4=1", "floornu=1"], ["floorw=x"], "keys"))
+        (net + ["map4=1", "floornu=1"], ["floorw=1.5"], "keys"), (net + ["map4=1", "floornu=1"], ["floorw=x"], "keys"),
+        # floordu without floornu
+        (net + ["map4=1"], ["floordu=1"], "keys"), (net + ["map4=1", "floornu=0"], ["floordu=1"], "keys"),
+        (lw, ["floordu=1"], "keys"))
     out = f"out={os.path.join(OUT, 'refused4.bin')}"
     rows, ok = [], True
 
@@ -1907,7 +1917,12 @@ def floor_grad_check(N=50, steps=8):
     the floor is active at every face and the two derivatives agree (1e-13 relative) and are not zero.
     With the floor in units of a face Courant number (SPEC section 16, Opts.floor_nu; twin.floor_pass_at): the same
     on the moving gas, and the active floor on slow gas beside fast gas (the gas at rest has no unit there), with the
-    unit over all faces and within 4 faces (Opts.floor_w; there the floor acts within 4 faces of the fast gas only)."""
+    unit over all faces and within 4 faces (Opts.floor_w; there the floor acts within 4 faces of the fast gas only).
+    With the velocity range as the unit (Opts.floor_du; twin.floor_unit_du): the floor is active between the two
+    gases (a velocity range of 0.8 lam within 4 faces of the jump); on a contact in a uniform flow (level 0.8) the
+    range is round-off: the level has no derivative (1e-10 of the one with the largest x0 as the unit, where the
+    floor is active), and the run is that of the same network with its level at -1, bit for bit (with the largest
+    x0 it is not)."""
     m = jnp.array([0.0, 5e-4, 5e-4, 2e-3, 0.3, 0.3, 0.9])
     lo = jnp.array([0.1, 0.1, 1e-4, 0.1, 0.1, 0.5, 0.1])
     hi = jnp.full_like(m, 0.8)
@@ -1929,12 +1944,19 @@ def floor_grad_check(N=50, steps=8):
     out = dict(unit=bool(unit))
     host = dict(T.HOST_FIX2, fct_relax=0.25)
 
-    def bias_grads(test, over, bias, floor_nu=False, floor_w=0):
+    def bias_grads(test, over, bias, floor_nu=False, floor_w=0, floor_du=False, frontier=False):
         st, su = T.init_test(test, N, **over)
-        params = T.as_params(netio.init_lw9(seed=0, out_bias=(bias, 0.3)))
+        layers = netio.init_lw9(seed=0, out_bias=(bias, 0.3))
+        if frontier:   # the same network with its level at -1
+            Wl, bl = np.array(layers[-1][0]), np.array(layers[-1][1])
+            Wl[:, 0] = 0.0
+            bl[0] = -1.0
+            layers = list(layers[:-1]) + [(Wl, bl)]
+        params = T.as_params(layers)
         res = {}
         for mode in ("exact", "pass"):
-            opts = T.Opts(dose="net", map4=True, floor_nu=floor_nu, floor_w=floor_w, clamp_grad=mode, **host)
+            opts = T.Opts(dose="net", map4=True, floor_nu=floor_nu, floor_w=floor_w, floor_du=floor_du,
+                          clamp_grad=mode, **host)
 
             def loss(prm):
                 S = st
@@ -1948,8 +1970,10 @@ def floor_grad_check(N=50, steps=8):
         same = bool(res["exact_run"][0] == res["pass_run"][0]
                     and all(np.array_equal(a, b) for a, b in zip(res["exact_run"][1], res["pass_run"][1])))
         fe, fp = res["exact"][1], res["pass"][1]
+        release_compiled()   # (two gradients and two runs per call: the memory mappings of the process, see there)
         return dict(same_states=same, exact=res["exact"][0], passed_through=res["pass"][0],
-                    rel_grad_diff=float(np.max(np.abs(fe - fp)) / max(np.max(np.abs(fe)), 1e-300)))
+                    rel_grad_diff=float(np.max(np.abs(fe - fp)) / max(np.max(np.abs(fe)), 1e-300)),
+                    _run=res["exact_run"])
     out["moving_low"] = bias_grads("smooth", {}, -0.97)
     out["moving_high"] = bias_grads("smooth", {}, -0.5)
     out["rest"] = bias_grads("wave", dict(k=5.0, amp=0.3, u0=0.0), -0.5)
@@ -1976,6 +2000,26 @@ def floor_grad_check(N=50, steps=8):
                             and ns["exact"] != 0.0 and ns["rel_grad_diff"] <= 1e-13
                             and nw["same_states"] and nw["exact"] != 0.0 and abs(nw["exact"]) < abs(ns["exact"])
                             and nlw["same_states"] and nlw["exact"] == 0.0 and nlw["passed_through"] != 0.0)
+    # floor_du: the two gases again (velocity range 0.8 lam = 0.2 within 4 faces of the jump: an active floor), and a
+    # contact in a uniform flow at level 0.8 (MU4 = 0.55: with the largest x0 as the unit the floor is active, 0.068
+    # above the frontier 0.016 in the 8 steps at lam |u| = 0.125, and 0.22 above 0.16 in the run at cfl 0.4; the
+    # velocity range is round-off)
+    uni = dict(rL=1.0, uL=0.5, pL=1.0, rR=0.25, uR=0.5, pR=1.0, x0=0.5)
+    out["du_slow"] = bias_grads("rp", two, 0.0, floor_nu=True, floor_w=4, floor_du=True)
+    out["du_uniform"] = bias_grads("rp", uni, 0.8, floor_nu=True, floor_w=4, floor_du=True)
+    out["nu_uniform"] = bias_grads("rp", uni, 0.8, floor_nu=True, floor_w=4)
+    out["du_frontier"] = bias_grads("rp", uni, 0.8, floor_nu=True, floor_w=4, floor_du=True, frontier=True)
+    ds, du, nu_, df = out["du_slow"], out["du_uniform"], out["nu_uniform"], out["du_frontier"]
+    du_same = bool(du["_run"][0] == df["_run"][0] and all(np.array_equal(a, b) for a, b in zip(du["_run"][1], df["_run"][1])))
+    nu_differs = not all(np.array_equal(a, b) for a, b in zip(nu_["_run"][1], df["_run"][1]))
+    out["passed_du"] = bool(ds["same_states"] and ds["exact"] != 0.0 and ds["rel_grad_diff"] <= 1e-13
+                            and du["same_states"] and nu_["same_states"] and nu_["exact"] != 0.0
+                            and abs(du["exact"]) <= 1e-10 * abs(nu_["exact"])
+                            and abs(du["passed_through"]) <= 1e-10 * abs(nu_["exact"]) and du_same and nu_differs)
+    out["du_same_as_frontier"], out["nu_differs_from_frontier"] = du_same, bool(nu_differs)
+    for v in out.values():
+        if isinstance(v, dict):
+            v.pop("_run", None)
     print(f"\n== 5c. floor_pass (round 4, SPEC section 15): values and pass-through {'ok' if out['unit'] else 'WRONG'}; "
           f"map4 runs N={N}, states exact vs pass bit for bit: {ml['same_states']}, {mh['same_states']}, "
           f"{rs['same_states']}; d loss / d(level bias) over {steps} steps: moving gas, level -0.97: exact "
@@ -1992,7 +2036,12 @@ def floor_grad_check(N=50, steps=8):
           f"{nw['exact']:+.2e} (not zero, smaller than {ns['exact']:+.2e}), pass {nw['passed_through']:+.2e}; moving "
           f"gas, level -0.97: exact {nlw['exact']:.2e}, pass {nlw['passed_through']:+.2e}: "
           f"{'PASS' if out['passed_nu'] else 'FAIL'}")
-    out["passed"] = bool(out["passed"] and out["passed_nu"])
+    print(f"   floor_du (the velocity range as the unit): slow gas beside fast gas, level 0: exact {ds['exact']:+.2e}, "
+          f"pass {ds['passed_through']:+.2e}, all gradients agree to {ds['rel_grad_diff']:.1e} (<= 1e-13); contact in a "
+          f"uniform flow, level 0.8: exact {du['exact']:.1e}, pass {du['passed_through']:.1e} (<= 1e-10 of "
+          f"{nu_['exact']:+.2e}, the unit of the largest x0); the run is that of the level -1 bit for bit: {du_same} "
+          f"(with the largest x0 it differs: {bool(nu_differs)}): {'PASS' if out['passed_du'] else 'FAIL'}")
+    out["passed"] = bool(out["passed"] and out["passed_nu"] and out["passed_du"])
     return out
 
 

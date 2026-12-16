@@ -39,9 +39,12 @@ a warning). A fresh run refuses a --out that holds a run (its config.json), unle
     MU4(a) of the upwind dissipation of the fastest gas nearby, whatever the time step. With the floor per step
     (--floor-nu 0) the dissipation per unit time grows like 1/dt: run r4c (--floor-nu 0 --slow 0 --sel-set
     disjoint4), trained at cfl 0.3-0.99, lost a factor 2 to 3 on a contact advected at cfl 0.02-0.08 and 9 % on the
-    suite's blast. nuw is the largest face Courant number within --floor-w faces (8 by default). With the largest of
-    the whole domain (--floor-w 0, run r4e) the floor is not local: the slower of the two waves of the blast gets
-    three times the floor that the same wave gets alone, and loses 9 % again.
+    suite's blast. The unit nuw is the velocity range of the gas within --floor-w faces (4 by default),
+    lam (max u - min u): zero where the gas moves as a whole, so the level cannot act on a contact. With the largest
+    face Courant number as the unit (--floor-du 0, with --floor-w 8 by default: run r4f; of the whole domain,
+    --floor-w 0: run r4e) the network raises the level at the feet of a moving contact as it does behind a shock,
+    and loses 3.5 to 7 % there; and with the unit of the whole domain the floor is not local: the slower of the two
+    waves of the blast gets three times the floor that the same wave gets alone, and loses 9 % again.
   * The network's deviation from the corner is scaled by min(1, x8 / 0.4) (--gate8, SPEC section 15): where the
     density profile is resolved the dose is S2MAX.
   * The FCT bounds relaxed at smooth extrema are part of the host (--fct-relax 0.25 by default; SPEC section 13).
@@ -818,8 +821,12 @@ def main():
                          "Courant number, mu >= numax MU4(a) (twin Opts.floor_nu, SPEC section 16); 0: the floor "
                          "per step, mu >= MU4(a) (runs r4c and r4d)")
     ap.add_argument("--floor-w", type=int, default=None,
-                    help="with --floor-nu 1: the unit of the floor is the largest face Courant number within this many "
-                         "faces (twin Opts.floor_w; default 8 in round 4); 0: the largest of all faces (run r4e)")
+                    help="with --floor-nu 1: the window of the floor's unit in faces (twin Opts.floor_w; default in "
+                         "round 4: 4, and 8 with --floor-du 0); 0: all faces (run r4e)")
+    ap.add_argument("--floor-du", type=int, choices=(0, 1), default=None,
+                    help="with --floor-nu 1: 1 (the round-4 default): the unit of the floor is the velocity range of "
+                         "the window, lam (max u - min u) (twin Opts.floor_du, SPEC section 16); 0: its largest face "
+                         "Courant number (runs r4e and r4f)")
     ap.add_argument("--no-clip-early", action="store_true", help="round 4: without --clip-early, its default there")
     ap.add_argument("--in-scale", default=None,
                     help="rounds 2-4: scales of the network inputs, one per feature, comma separated (e.g. "
@@ -923,9 +930,12 @@ def main():
     if args.floor_nu is not None and (rnd == 1 or (args.floor_nu and level_map != 4)):
         ap.error("--floor-nu scales the floor of --level-map 4 (rounds 2 to 4)")
     floor_nu = bool(args.floor_nu) if args.floor_nu is not None else (rnd >= 4 and level_map == 4)
+    if args.floor_du and not floor_nu:
+        ap.error("--floor-du is the unit of --floor-nu 1")
+    floor_du = bool(args.floor_du) if args.floor_du is not None else (floor_nu and rnd >= 4)
     if args.floor_w is not None and (args.floor_w < 0 or (args.floor_w > 0 and not floor_nu)):
         ap.error("--floor-w is the window of --floor-nu 1, an integer >= 0")
-    floor_w = args.floor_w if args.floor_w is not None else (8 if (floor_nu and rnd >= 4) else 0)
+    floor_w = args.floor_w if args.floor_w is not None else ((4 if floor_du else 8) if (floor_nu and rnd >= 4) else 0)
     if not (math.isfinite(gate8) and gate8 >= 0.0):
         ap.error("--gate8 must be finite and >= 0")
     if gate8 > 0.0 and n_feat != 9:
@@ -1048,7 +1058,7 @@ def main():
         return dataclasses.replace(o, **relax) if relax else o
     opts_net = OPTS_NET if rnd == 1 else host(T.Opts(dose="net", map2=(level_map == 2), map3=(level_map == 3),
                                                      map4=(level_map == 4), gate8=gate8, floor_nu=floor_nu,
-                                                     floor_w=floor_w,
+                                                     floor_w=floor_w, floor_du=floor_du,
                                                      clamp_grad=args.clamp_grad, feat_grad=args.feat_grad,
                                                      **T.HOST_FIX2))
     opts_lw = OPTS_LW if rnd == 1 else host(OPTS_LW2)
@@ -1072,6 +1082,8 @@ def main():
             d.pop("floor_nu", None)
         if not o.floor_w:
             d.pop("floor_w", None)
+        if not o.floor_du:
+            d.pop("floor_du", None)
         return d
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
                opts_net=opts_dict(opts_net), opts_base=opts_dict(base_opts), sizes=sizes_net)
@@ -1099,6 +1111,7 @@ def main():
         defaults["sel_set"] = "disjoint"   # (its default before round 4, where None now stands for the round's own)
         defaults["floor_nu"] = 0           # (runs before the option: the floor per step; resume them with --floor-nu 0)
         defaults["floor_w"] = 0            # (runs before the option: all faces; resume them with --floor-w 0)
+        defaults["floor_du"] = 0           # (runs before the option: the largest x0; resume them with --floor-du 0)
 
         def start_dirs():   # the current directory and every directory above --out, as given and with its links
             # resolved (build/ may be a link to another disk; the run directory may have been renamed)

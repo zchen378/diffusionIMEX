@@ -111,6 +111,10 @@ struct Params {
                                           // time step. nuw is the largest x0 among the faces within floorw faces
     int floorw = 0;                       // window half-width of floornu in faces (periodic: modulo N; otherwise
                                           // the faces of the domain); 0: all faces (the step's Courant number)
+    bool floordu = false;                 // with floornu (section 16): the unit of the floor is the velocity range
+                                          // of the window, nuw = min(1, lam (max u - min u)) over the cells at the
+                                          // faces within floorw faces, in place of the largest x0: zero where the
+                                          // gas moves as a whole, so the level cannot act on a contact
     double s2_frontier = std::numeric_limits<double>::quiet_NaN();   // doses host|lw|lxf|const: s2 = c (1 - x0^2)
                                           // on the exact set, mu raised to mu_min(x0, s2) (NaN: off)
     // FCT bounds at smooth extrema (learned/SPEC.md, section 13)
@@ -249,6 +253,7 @@ inline void check_config(const Params& P) {
         throw std::invalid_argument("ldo1d: floornu scales the floor of map4 (dose=net with map4=1)");
     if (P.floorw < 0) throw std::invalid_argument("ldo1d: floorw must be >= 0");
     if (P.floorw > 0 && !P.floornu) throw std::invalid_argument("ldo1d: floorw is the window of floornu (floornu=1)");
+    if (P.floordu && !P.floornu) throw std::invalid_argument("ldo1d: floordu is the unit of floornu (floornu=1)");
     if (!(P.gate8 >= 0.0 && std::isfinite(P.gate8)))
         throw std::invalid_argument("ldo1d: gate8 must be finite and >= 0");
     if (P.gate8 > 0.0 && !(P.dose == Dose::net && (P.map2 || P.map3 || P.map4)))
@@ -579,29 +584,38 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
 
     // section 16: the unit of the map4 floor with floornu, per face: the largest x0 (face Courant number) among the
     // faces within floorw faces of it (periodic: face indices modulo N; otherwise the faces 0..N of the domain), or
-    // among all faces (floorw = 0, and a window that covers the domain)
+    // among all faces (floorw = 0, and a window that covers the domain). With floordu: the velocity range of the same
+    // window, min(1, lam (max u - min u)) over the cells at its faces (zero where the gas moves as a whole)
     Vec nuw;
     if (use_net && P.map4 && P.floornu) {
-        Vec x0f(N + 1);
-        double numax = 0.0;
+        Vec x0f(N + 1), uhi(N + 1), ulo(N + 1);
+        double numax = 0.0, umax = 0.0, umin = 0.0;
         for (int f = 0; f <= N; ++f) {
             const double uL = q(f - 1) / std::max(r(f - 1), RHO_MIN), uR = q(f) / std::max(r(f), RHO_MIN);
             x0f[f] = std::min(lam * std::max({std::fabs(uL), std::fabs(uR), SMALL}), 1.0);
+            uhi[f] = std::max(uL, uR);
+            ulo[f] = std::min(uL, uR);
             numax = std::max(numax, x0f[f]);
+            umax = (f == 0) ? uhi[f] : std::max(umax, uhi[f]);
+            umin = (f == 0) ? ulo[f] : std::min(umin, ulo[f]);
         }
-        nuw.assign(N + 1, numax);
+        nuw.assign(N + 1, P.floordu ? std::min(lam * (umax - umin), 1.0) : numax);
         const int W = P.floorw;
         const bool per = (H.bc == BC::periodic);
         if (W > 0 && (per ? 2 * W + 1 < N : W < N))
             for (int f = 0; f <= N; ++f) {
-                double m = 0.0;
+                double m = 0.0, uh = 0.0, ul = 0.0;
+                bool first = true;
                 for (int k = -W; k <= W; ++k) {
                     int g = f + k;
                     if (per) g = ((g % N) + N) % N;       // face N is face 0
                     else if (g < 0 || g > N) continue;
                     m = std::max(m, x0f[g]);
+                    uh = first ? uhi[g] : std::max(uh, uhi[g]);
+                    ul = first ? ulo[g] : std::min(ul, ulo[g]);
+                    first = false;
                 }
-                nuw[f] = m;
+                nuw[f] = P.floordu ? std::min(lam * (uh - ul), 1.0) : m;
             }
     }
 

@@ -273,6 +273,10 @@ class Opts:
     floor_w: int = 0              # floorw=<W>: with floor_nu, nuw of a face is the largest x0 among the faces within W
                                   # faces of it (periodic: modulo N; transmissive: the faces of the domain). 0: among
                                   # all faces (the step's Courant number)
+    floor_du: bool = False        # floordu=0|1: with floor_nu, the unit is the velocity range of the window,
+                                  # nuw = min(1, lam (max u - min u)) over the cells at the faces within floor_w
+                                  # faces, in place of the largest x0: zero where the gas moves as a whole, so the
+                                  # level cannot act on a contact
     clamp_grad: str = "exact"     # training only, forward values identical (no C++ key; SPEC section 12): reverse-mode
                                   # derivative of the two clamps of the map2 mapping. exact: the clamp's own (0
                                   # outside); pass: straight-through toward the inside (a gradient that would move the
@@ -327,6 +331,8 @@ class Opts:
             raise ValueError(f"floorw must be an integer >= 0 (got {self.floor_w!r})")
         if self.floor_w > 0 and not self.floor_nu:
             raise ValueError("floorw is the window of floornu (floornu=1)")
+        if self.floor_du and not self.floor_nu:
+            raise ValueError("floordu is the unit of floornu (floornu=1)")
         if self.clamp_grad not in ("exact", "pass"):
             raise ValueError(f"clamp_grad must be 'exact' or 'pass' (got {self.clamp_grad!r})")
         if self.clamp_grad == "pass" and not (self.dose == "net" and mapped):
@@ -468,6 +474,8 @@ def parse_keys(keys):
         if not (0.0 <= v <= 1e6 and v == math.floor(v)):
             raise ValueError(f"floorw must be an integer >= 0 (got {v!r})")
         o["floor_w"] = int(v)
+    if "floordu" in kv:
+        o["floor_du"] = kv.pop("floordu") != "0"
     if "s2f" in kv:
         v = _strtod("s2f", kv.pop("s2f"))
         if not math.isfinite(v):
@@ -794,6 +802,29 @@ def floor_unit(x0, N, bc, W):
     return lax.reduce_window(x0, -jnp.inf, lax.max, (2 * W + 1,), (1,), [(W, W)])
 
 
+def floor_unit_du(uL, uR, lam, N, bc, W):
+    """SPEC section 16: the unit of the map4 floor with floor_du, per face (length N + 1): the velocity range
+    min(1, lam (max u - min u)) over the cells at the faces within W faces of it (uL, uR: the velocities left and
+    right of each face; the window of floor_unit: periodic modulo N, transmissive the faces of the domain, W = 0 or
+    a window that covers the domain: all faces). Zero where the gas moves as a whole (a contact in a uniform flow).
+    No derivative: the unit is a property of the flow, not of the network."""
+    uh = lax.stop_gradient(jnp.maximum(uL, uR))
+    ul = lax.stop_gradient(jnp.minimum(uL, uR))
+    lam = lax.stop_gradient(lam)
+    per = bc == "periodic"
+    if W <= 0 or (2 * W + 1 >= N if per else W >= N):
+        return jnp.ones_like(uh) * jnp.minimum(lam * (jnp.max(uh) - jnp.min(ul)), 1.0)
+    if per:
+        hp, lp = uh[:N], ul[:N]
+        wh = lax.reduce_window(jnp.concatenate([hp[N - W:], hp, hp[:W]]), -jnp.inf, lax.max, (2 * W + 1,), (1,), "VALID")
+        wl = lax.reduce_window(jnp.concatenate([lp[N - W:], lp, lp[:W]]), jnp.inf, lax.min, (2 * W + 1,), (1,), "VALID")
+        d = jnp.minimum(lam * (wh - wl), 1.0)
+        return jnp.concatenate([d, d[:1]])
+    wh = lax.reduce_window(uh, -jnp.inf, lax.max, (2 * W + 1,), (1,), [(W, W)])
+    wl = lax.reduce_window(ul, jnp.inf, lax.min, (2 * W + 1,), (1,), [(W, W)])
+    return jnp.minimum(lam * (wh - wl), 1.0)
+
+
 def mlp(x, layers):
     """SPEC section 3: h_{l+1} = tanh(b_l + h_l W_l) (hidden), z = b_{L-1} + h_{L-1} W_{L-1}."""
     h = x
@@ -1029,8 +1060,11 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
             mu = jnp.minimum(mu_top, lo + (0.5 * (a + 1.0)) * (mu_top - lo))
         elif opts.dose == "net" and opts.map4:   # SPEC section 15: the level is a floor on the dissipation
             m = jnp.expm1((0.5 * MU4_KAPPA) * (a + 1.0)) / MU4_NORM
-            if opts.floor_nu:   # SPEC section 16: the floor in units of the largest face Courant number nearby
-                nuw = floor_unit(x0, N, grid.bc, opts.floor_w)
+            if opts.floor_nu:   # SPEC section 16: the floor in units of the largest face Courant number nearby,
+                if opts.floor_du:   # or of the velocity range nearby
+                    nuw = floor_unit_du(uL, uR, lam, N, grid.bc, opts.floor_w)
+                else:
+                    nuw = floor_unit(x0, N, grid.bc, opts.floor_w)
                 m = nuw * m
                 if opts.clamp_grad == "pass":
                     mu = floor_pass_at(m, lo, mu_top, MU4_PASS * nuw)

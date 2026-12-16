@@ -31,6 +31,10 @@
 //       floorw=<W>      (section 16) with floornu=1: nuw of a face is the largest x0 among the faces within W faces of
 //                       it (periodic: modulo N; otherwise the faces of the domain), the fastest gas nearby; default
 //                       0: among all faces (the step's Courant number, = cfl on a full step); refused without floornu
+//       floordu=0|1     (section 16) with floornu=1: the unit of the floor is the velocity range of the window,
+//                       nuw = min(1, lam (max u - min u)) over the cells at the faces within floorw faces, in place
+//                       of the largest x0: zero where the gas moves as a whole, so that the level cannot act on a
+//                       contact; default 0; refused without floornu
 //       s2f=<c>         constant control on the exact set for the doses host|lw|lxf|const: s2 = c (1 - x0^2) clamped to
 //                       [-3, 1.45 (1 - x0^2)], mu raised to mu_min(x0, s2) where the dose lies below it (dose=lw s2f=0.75 is
 //                       S2MAX to round-off per step); refused with dose=net|ev, with s2=, with picard=2 and with closure=mk
@@ -136,7 +140,7 @@ int main(int argc, char** argv)
     static const std::set<std::string> known = {
         "M", "T", "a", "amp", "bc", "ce", "cev", "cfl", "closure", "dose", "dump", "evmax", "fct", "gmaxit",
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
-        "map2", "map3", "map4", "gate8", "floornu", "floorw", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
+        "map2", "map3", "map4", "gate8", "floornu", "floorw", "floordu", "pos", "prelax", "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights",
         "x0", "fctrelax", "fctratio"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
@@ -352,6 +356,7 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "ldo1d: floorw must be an integer >= 0\n"); return 2; }
             P.floorw = (int)w;
         }
+        P.floordu = get("floordu", "0") != "0";   // round 4 (section 16)
         if (kv.count("s2f")) {   // NaN is Params' "off" value, so check_config cannot refuse s2f=nan: refused here
             if (!num("s2f", 0.0, P.s2_frontier)) return 2;
             if (std::isnan(P.s2_frontier)) { std::fprintf(stderr, "ldo1d: s2f must be finite\n"); return 2; }

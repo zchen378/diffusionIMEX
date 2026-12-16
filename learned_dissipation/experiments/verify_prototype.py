@@ -138,7 +138,19 @@
    e. S2MAX reproduced by the 9-input corner network with floorw=8 (sod, smooth; converged solves, 1e-12);
       floornu=0 writes the same output file as no key, and floorw=0 and floorw=1000 the same as floornu=1 alone;
    f. the refused configurations: floornu without map4 (with map2, with map3, with no mapping, with a dose other
-      than net); floorw without floornu, negative, not an integer, not a number.
+      than net); floorw without floornu, negative, not an integer, not a number; floordu without floornu;
+   g. floordu=1, the velocity range of the window as the unit (the round-4 networks: floorw=4 floordu=1): the two
+      gases of c, mu = min(mu_top, max(mu_lo, nuw MU4(a))) with nuw = min(1, lam (max u - min u)) over the cells at
+      the faces within floorw faces, computed here from the initial velocities (floorw = 1, 3, 4, 40 and 0;
+      transmissive and periodic boundaries): lam 0.8 at the faces within floorw of a jump, nothing elsewhere;
+   h. on the contact of d (a gas that moves as a whole) constant levels 0, 0.5 and 1 give the states of the level
+      -1 bit for bit (cfl 0.4 and 0.025), where the unit of the largest x0 does not; a constant level 0.5 on sod,
+      the step shortened 4 times: the error relative to S2MAX grows by less than 1.05 and stays below 1.05 (per
+      step: by more than 1.2);
+   i. the slower wave of the blast as in d: the same error in the blast and alone with the window (within 2 %,
+      and below 1.05 of S2MAX's), more than 1.5 times with the velocity range of all faces;
+   j. the checks of 11a with floordu; S2MAX reproduced by the corner network (sod, smooth; 1e-12); floordu=0
+      writes the same output file as no key.
 """
 import json
 import os
@@ -833,7 +845,8 @@ def check_round4(check):
 # ------------------------------------------------------------------------------------------------------------------
 MU4_KAPPA = 6.0     # ldo1d::kMu4Kappa
 GATE8 = 0.4         # the gate of the round-4 networks (train.py --gate8)
-FLOORW = 8          # the window of their floor's unit (train.py --floor-w; SPEC section 16)
+FLOORW = 8          # the window of the floor's unit, the largest x0 nearby (train.py --floor-w; SPEC section 16)
+FLOORW_DU = 4       # the window of the round-4 networks, whose unit is the velocity range (floordu=1)
 
 
 def mu4(a):
@@ -1198,8 +1211,136 @@ def check_floornu(check):
           "domain as floornu=1 alone", good and same,
           "max over rho, u, p of max |state - S2MAX| / max |S2MAX|: " + "; ".join(res)
           + f" (tolerance 1e-12, same steps); the key variants: {'identical' if same else 'DIFFERENT'}")
+    # 13g. floordu: the unit is the velocity range of the window, min(1, lam (max u - min u)) over the cells at the
+    # faces within W faces of the face (two gases at 0.2 and 1: lam 0.8 within W faces of a jump, nothing elsewhere;
+    # periodic: the second jump sits at face 0 = face N). The unit is computed here from the initial velocities
+    u_two = np.where(np.arange(N) < N // 2, 0.2, 1.0)
+    res, good = [], True
+    for bc in (None, "periodic"):
+        per = bc == "periodic"
+        lo, hi = two_speeds(-1.0, ["map4=1"], bc=bc), two_speeds(1.0, ["map4=1"], bc=bc)
+        lam_two = float(lo[:, 1].max())      # x0 of the fast gas: lam |u| with |u| = 1
+        uL = np.concatenate([[u_two[-1] if per else u_two[0]], u_two])
+        uR = np.concatenate([u_two, [u_two[0] if per else u_two[-1]]])
+        fhi, flo = np.maximum(uL, uR), np.minimum(uL, uR)
+        for W in (1, 3, FLOORW_DU, 40, 0):
+            unit = np.empty(N + 1)
+            for f in range(N + 1):
+                if W == 0 or ((2 * W + 1 >= N) if per else (W >= N)):
+                    g = list(range(N + 1))
+                elif per:
+                    g = [(f + k) % N for k in range(-W, W + 1)]
+                else:
+                    g = list(range(max(0, f - W), min(N, f + W) + 1))
+                unit[f] = min(1.0, lam_two * (max(fhi[i] for i in g) - min(flo[i] for i in g)))
+            err, differs = 0.0, False
+            for z0 in (-0.5, 0.0, 0.5, 1.0):
+                D = two_speeds(z0, ["map4=1", "floornu=1", "floordu=1"] + ([f"floorw={W}"] if W else []), bc=bc)
+                Dx = two_speeds(z0, ["map4=1", "floornu=1"] + ([f"floorw={W}"] if W else []), bc=bc)
+                assert np.array_equal(D[:, 1], lo[:, 1]) and np.all(D[:, 9] == z0)
+                want = np.minimum(hi[:, 12], np.maximum(lo[:, 12], unit * float(mu4(z0))))
+                err = max(err, float(np.max(np.abs(D[:, 12] - want))))
+                differs |= bool(np.any(D[:, 12] != Dx[:, 12]))
+            n_unit, n_none = int(np.sum(unit > 0.0)), int(np.sum(unit == 0.0))
+            whole = W == 0 or ((2 * W + 1 >= N) if per else (W >= N))
+            n_want = (N + 1 if whole else 2 * (2 * W + 1) + 1 if per
+                      else min(N, N // 2 + W) - max(0, N // 2 - W) + 1)   # the faces within W of a jump
+            good &= bool(err < 1e-15 and differs and n_unit == n_want and n_unit + n_none == N + 1
+                         and abs(float(unit.max()) - 0.8 * lam_two) < 1e-15
+                         and (not per or (unit[0] == unit[N] and D[0, 12] == D[N, 12])))
+            res.append(f"{bc or 'transmissive'} W={W}: {n_unit} faces with the unit {float(unit.max()):.3f}, {n_none} "
+                       f"with none, max |mu - formula| = {err:.1e}")
+    check("floordu: mu = min(mu_top, max(mu_lo, nuw MU4(a))), nuw the velocity range within floorw faces",
+          good, f"rp N={N}, u = 0.2 | 1, one step, 4 levels: " + "; ".join(res)
+          + " (W = 0 and a window that covers the domain: the range of all faces; differs from the unit of the "
+          "largest x0 in every case)")
+    # 13h. floordu on a gas that moves as a whole: the level does nothing (the contact of 13d: the states are those
+    # of the same network with its level at -1 bit for bit; with the largest x0 as the unit they are not), and a
+    # constant level on sod does not gain dissipation as the step shrinks
+    mdu = ["map4=1", "floornu=1", f"floorw={FLOORW_DU}", "floordu=1"]
+
+    def contact_state(z0, keys, cfl):
+        netio.save(cfn, const_net9(z0, 0.0))
+        d = S.run("rp", Nc, "ldo", ["dose=net", f"weights={cfn}"] + keys + host4
+                  + ["rL=1.0", "uL=1.0", "pL=1.0", "rR=0.5", "uR=1.0", "pR=1.0", "x0=0.3", f"T={Tc!r}", f"cfl={cfl!r}"],
+                  "v13_contact_du")
+        return d
+    res, good = [], True
+    for cfl in (0.4, 0.025):
+        front = contact_state(-1.0, mdu, cfl)
+        n_same = 0
+        for z0 in (0.0, 0.5, 1.0):
+            d = contact_state(z0, mdu, cfl)
+            n_same += int(all(np.array_equal(d[k], front[k]) for k in ("rho", "u", "p")) and d["steps"] == front["steps"])
+        dx0 = contact_state(0.5, ["map4=1", "floornu=1", f"floorw={FLOORW_DU}"], cfl)
+        other = not np.array_equal(dx0["rho"], front["rho"])
+        good &= bool(n_same == 3 and other)
+        res.append(f"cfl {cfl:g}: {n_same} of 3 levels give the states of the level -1 bit for bit (the unit of the "
+                   f"largest x0 at level 0.5: {'different' if other else 'THE SAME'})")
+    xs = (np.arange(Nc) + 0.5) / Nc
+    S.ucfg.EPS = 1.0
+    ref_sod = S.exact_riemann.solve(xs, 0.2, 0.5, (1.0, 0.0, 1.0), (0.125, 0.0, 0.1))[0]
+
+    def sod_err(dose, cfl):
+        d = S.run("sod", Nc, "ldo", dose + host4 + [f"cfl={cfl!r}"], "v13_sod_du")
+        return float(np.mean(np.abs(d["rho"] - ref_sod)))
+    netio.save(cfn, const_net9(0.5, 0.0))
+    net = ["dose=net", f"weights={cfn}"]
+    r = {}
+    for cfl in (0.025, 0.00625):
+        e0 = sod_err(["dose=lw", "s2=0.75"], cfl)
+        r[cfl] = (sod_err(net + mdu, cfl) / e0, sod_err(net + ["map4=1"], cfl) / e0)
+    g_du, g_step = r[0.00625][0] / r[0.025][0], r[0.00625][1] / r[0.025][1]
+    good &= bool(g_du < 1.05 and r[0.00625][0] < 1.05 and g_step > 1.2)
+    check(f"floordu floorw={FLOORW_DU}: no floor on a contact in uniform flow; a constant level on sod as the step "
+          "shrinks", good,
+          f"contact N={Nc}, {cells:g} cells crossed, constant levels 0, 0.5, 1: " + "; ".join(res)
+          + f"; sod N={Nc}, constant level 0.5, L1(rho) / S2MAX at cfl 0.025 -> 0.00625: floordu {r[0.025][0]:.3f} -> "
+          f"{r[0.00625][0]:.3f} (x{g_du:.3f}; required < 1.05 and below 1.05), per step {r[0.025][1]:.2f} -> "
+          f"{r[0.00625][1]:.2f} (x{g_step:.2f}; required > 1.2)")
+    # 13i. floordu is local with the window (the slower wave of the blast, as 13d'), not with the range of all faces
+    netio.save(cfn, const_net9(0.5, 0.0))
+    rat, rel = {}, {}
+    et = part("rp", ["dose=lw", "s2=0.75"], tube)[0]
+    for lab, keys in (("window", mdu), ("all faces", ["map4=1", "floornu=1", "floordu=1"])):
+        net = ["dose=net", f"weights={cfn}"] + keys
+        e_in, e_alone = part("blast", net, [f"T={Tb!r}"])[0], part("rp", net, tube)[0]
+        rat[lab], rel[lab] = e_in / e_alone, e_in / eb
+    check(f"floordu floorw={FLOORW_DU}: the floor is local (the slower wave of the blast, in the blast and alone)",
+          abs(rat["window"] - 1.0) < 0.02 and rat["all faces"] > 1.5 and rel["window"] < 1.05,
+          f"blast N={Nb}, T={Tb:g}, constant level 0.5, L1(rho) on 0.6 < x < 1, in the blast / alone: window "
+          f"{rat['window']:.4f} (required within 2 % of 1), range of all faces {rat['all faces']:.3f} (required > 1.5); "
+          f"in the blast relative to S2MAX: window {rel['window']:.3f} (required < 1.05), all faces "
+          f"{rel['all faces']:.3f}")
+    # 13j. floordu: S2MAX reproduced by the corner network; floordu=0 is no key; the bounds of 11a
+    round4_bounds(check, nets9, mdu[:1] + [f"gate8={GATE8}"] + mdu[1:], "v13du")
+    res, good = [], True
+    for test, N_, extra in (("sod", 400, []), ("smooth", 100, ["cfl=0.4"])):
+        keys = host4 + extra + CONVERGED + [f"grestart={N_ + 8}"]
+        ref = run_pos(test, N_, ["dose=lw", "s2=0.75"] + keys, "v13_s2max")
+        d = run_pos(test, N_, ["dose=net", f"weights={corner9}", "map4=1", f"gate8={GATE8}"] + mdu[1:] + keys, "v13_corner_du")
+        A, B = d["state"].reshape(3, -1), ref["state"].reshape(3, -1)
+        rr = float(np.max([np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300) for a, b in zip(A, B)]))
+        good &= rr <= 1e-12 and d["steps"] == ref["steps"]
+        res.append(f"{' '.join([test] + extra)} {rr:.1e}" + ("" if d["steps"] == ref["steps"] else " (steps differ)"))
+    outs = []
+    for j, keys in enumerate((["map4=1", "floornu=1", f"floorw={FLOORW_DU}"],
+                              ["map4=1", "floornu=1", f"floorw={FLOORW_DU}", "floordu=0"],
+                              ["map4=1", "floornu=1", f"floorw={FLOORW_DU}", "floordu=1"])):
+        fnj = os.path.join(S.RUNS, f"v13_samedu{j}.bin")
+        subprocess.run([S.BIN, "sod", "100", "ldo", "dose=net", w, *keys, *host4, f"out={fnj}"], check=True,
+                       capture_output=True)
+        outs.append(open(fnj, "rb").read())
+    same = outs[0] == outs[1] and outs[2] != outs[1]
+    check(f"S2MAX reproduced by the 9-input corner network under map4 gate8={GATE8} floornu=1 floorw={FLOORW_DU} "
+          "floordu=1 (converged solves); floordu=0 writes the same output file as no key", good and same,
+          "max over rho, u, p of max |state - S2MAX| / max |S2MAX|: " + "; ".join(res)
+          + f" (tolerance 1e-12, same steps); the key variants: {'as expected' if same else 'WRONG'}")
     # 13f. refused configurations
     refused = (   # keys, the key whose removal makes the configuration valid, expected message (stderr), exit status
+        (["dose=net", w, "map4=1", "floordu=1"] + S.FIX2, "floordu=1", "floordu is the unit of floornu", 2),
+        (["dose=net", w, "map4=1", "floornu=0", "floordu=1"] + S.FIX2, "floordu=1", "floordu is the unit of floornu", 2),
+        (["dose=lw", "floordu=1"] + S.FIX2, "floordu=1", "floordu is the unit of floornu", 2),
         (["dose=net", w, "floornu=1"] + S.FIX2, "floornu=1", "floornu scales the floor of map4", 2),
         (["dose=net", w, "map2=1", "floornu=1"] + S.FIX2, "floornu=1", "floornu scales the floor of map4", 2),
         (["dose=net", w, "map3=1", "floornu=1"] + S.FIX2, "floornu=1", "floornu scales the floor of map4", 2),

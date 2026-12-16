@@ -1178,7 +1178,8 @@ evaluated as `nuw * (expm1((0.5 kappa) (a + 1.0)) / expm1(kappa))`.
 
 - **The window.** With periodic boundaries the face indices are taken modulo N (face N is face 0); otherwise the
   window holds the faces `0 .. N` of the domain that lie within `W` of `f`. A window that covers the domain (periodic:
-  `2 W + 1 >= N`; otherwise `W >= N`) is `W = 0`. The round-4 networks use `W = 8`.
+  `2 W + 1 >= N`; otherwise `W >= N`) is `W = 0`. The round-4 networks use `W = 4` and the unit of `floordu=1`
+  (below); run `r4f` used this unit with `W = 8`, run `r4e` with `W = 0`.
 - **The level is a viscosity.** The floor's diffusion coefficient is `nuw MU4(a) dx^2 / (2 dt) = MU4(a) u_w dx / 2`
   with `u_w` the speed of the fastest gas within `W` faces: the fraction `MU4(a)` of that gas's upwind dissipation,
   whatever the step. `a = +1` asks for that upwind dissipation (the band allows it: `mu_top >= x0`), no longer for
@@ -1214,13 +1215,74 @@ The measurement of the first list with `floornu=1` (uniform flow: every window h
 `MU4(a)` of the upwind dissipation.
 
 Refused (`check_config`, `Opts.validate`): `floornu=1` without `map4=1` (no mapping, `map2`, `map3`, or a dose other
-than `net`); `floorw` without `floornu=1`; a `floorw` that is not an integer >= 0.
+than `net`); `floorw` without `floornu=1`; a `floorw` that is not an integer >= 0; `floordu=1` without `floornu=1`.
+
+### The velocity range as the unit (`floordu=1`)
+
+Key `floordu=1` (C++ `Params::floordu`, twin `Opts.floor_du`; default 0), with `floornu=1`. The unit of the floor is
+the velocity range of the window in place of its largest `x0`:
+
+    nuw_f = min(1, lam (max u - min u))     over the cells left and right of the faces g with |g - f| <= W
+    mu    = min(mu_top, max(mu_lo, nuw_f MU4(a)))
+
+with `u = q / max(rho, RHO_MIN)` (the ghost cells of the boundary condition at the two end faces), the window of
+`floorw` (`W = 0`, or a window that covers the domain: all faces), evaluated as `min(lam * (umax - umin), 1.0)`. The
+round-4 networks use `floornu=1 floorw=4 floordu=1`.
+
+- **A contact has no unit.** Velocity and pressure are continuous across a contact. Where the gas moves as a whole
+  the range is round-off and so is the floor, whatever the level: the dose there is the frontier's, with the
+  network's `s2`. A shock has the range of its velocity jump, a rarefaction the range of its fan within the window.
+- **Why.** With the largest `x0` as the unit the level acts on a contact in a uniform flow as it does behind a
+  shock, and the features of the two are alike at the foot of the front (`x8 = 1`, a flat pressure). The network of
+  run `r4e` raises the level to 0.5-0.9 at the feet of a moving contact; with its level channel switched off its
+  error there falls from 0.94-0.95 of S2MAX's to 0.88-0.91 (C++, N = 200, three contacts; `learned/ROUND4.md`).
+- **The level is an artificial viscosity.** The floor's diffusion coefficient is
+  `nuw MU4(a) dx^2 / (2 dt) = MU4(a) (max u - min u) dx / 2`: a viscosity proportional to a velocity jump, the form
+  of von Neumann and Richtmyer's, with the learned coefficient `MU4(a)` and the jump taken over the window, since
+  the oscillations behind a shock of this host extend several cells behind it, where the jump of one cell is small.
+  It does not depend on the frame of reference; `lam max |u|` does.
+- **The unit is no larger than the fastest gas's except in a collision.** For a shock that runs into gas at rest,
+  and for a stream stopped at a wall, the range is the largest speed of the window; between two streams that
+  collide head-on it is the sum of their speeds.
+- **Locality** matters more than with the largest `x0`: the range of all faces of the Woodward-Colella blast is
+  the jump of its fast wave everywhere. The slower wave, constant level 0.5 (the measurement of the table above):
+  error in the blast / error alone 0.999 with `W = 4`, 2.60 with `W = 0`.
+- **A constant level costs less.** `L1(rho)` relative to S2MAX with a constant level and no network (C++, N = 200
+  for sod; the blast's slower wave as above):
+
+  | constant level | unit | sod, cfl 0.4, 0.1, 0.025, 0.00625 | slower wave of the blast |
+  |---|---|---|---|
+  | 0.5 | velocity range, `W = 4` | 1.00, 0.99, 0.97, 0.96 | 0.99 |
+  | 0.5 | largest `x0`, `W = 4` | 1.00, 0.99, 0.97, 0.96 | 1.12 |
+  | 0.5 | per step (section 15) | 1.02, 1.16, 1.48, 1.92 | |
+  | 1 | velocity range, `W = 4` | 1.01, 1.00, 0.97, 0.96 | |
+  | 1 | largest `x0`, `W = 4` | 1.05, 1.05, 1.02, 1.01 | |
+
+  and on a contact in a uniform flow the states are those of the level -1 bit for bit, at every level.
+- **A network trained with the other unit**, run `r4e` (the largest `x0` of all faces), evaluated without
+  retraining (C++, round-4 host; geometric means of `L1(rho)` relative to S2MAX):
+
+  | unit of the floor | 17 selection problems, N = 200 | its three contacts | 21 suite cases | suite's blast |
+  |---|---|---|---|---|
+  | largest `x0`, `W = 0` (as trained) | 0.908 | 0.937, 0.942, 0.951 | 0.928 | 1.103 |
+  | largest `x0`, `W = 8` | 0.912 | 0.937, 0.942, 0.951 | | 1.018 |
+  | velocity range, `W = 8` | 0.900 | 0.904, 0.909, 0.881 | 0.911 | 1.004 |
+  | velocity range, `W = 4` | 0.898 | 0.904, 0.909, 0.881 | 0.910 | 0.998 |
+  | velocity range, `W = 0` | 0.902 | 0.904, 0.909, 0.881 | | 1.192 |
+
+  The contacts are those of the same network with its level at -1. Two other units lose a gain of the level:
+  the speed deficit `nuw - x0` of the face (0.925: the tube at cfl 0.1 goes from 0.81 to 0.99, since the gas behind
+  its shock is the fastest of its window) and the range of the speeds `|u|` (0.910: a head-on collision has none).
+- **No derivative**, as for the largest `x0`. Where the range is zero, so are the floor and the threshold of
+  `floor_pass_at`, and the level receives no derivative from that face in either mode of `clamp_grad`.
 
 ### Twin
 
-`Opts.floor_nu`, `Opts.floor_w`; `twin.floor_unit(x0, N, bc, W)` returns `nuw` at the `N + 1` faces (a sliding
-maximum, `lax.reduce_window`; `x0` under `stop_gradient`), one array per problem of a batch. Maxima are exact, so the
-unit agrees with the C++ bit for bit given the same `x0`. Under `Opts.clamp_grad = 'pass'` the floor is
+`Opts.floor_nu`, `Opts.floor_w`, `Opts.floor_du`; `twin.floor_unit(x0, N, bc, W)` returns `nuw` at the `N + 1` faces
+(a sliding maximum, `lax.reduce_window`; `x0` under `stop_gradient`), one array per problem of a batch, and
+`twin.floor_unit_du(uL, uR, lam, N, bc, W)` the velocity range (a sliding maximum of `max(uL, uR)` and a sliding
+minimum of `min(uL, uR)`, all under `stop_gradient`). Maxima and minima are exact, so the unit agrees with the C++
+bit for bit given the same `x0`, or the same velocities and `lam`. Under `Opts.clamp_grad = 'pass'` the floor is
 `floor_pass_at(nuw MU4(a), mu_lo, mu_top, nuw MU4(-0.9))`: the rule of `floor_pass` (section 15) with the threshold
 in the same units, so an inactive floor again passes a request for more dissipation only while `a < -0.9`. The
 threshold receives no derivative.
@@ -1229,8 +1291,9 @@ threshold receives no derivative.
 
 - **Golden test (part 10).** The cases of section 15 with `floornu=1 floorw=8` as well, sod at cfl 0.1 and the blast
   up to T = 0.004 (periodic, two waves of different speeds: the window wraps, and the two units differ); `floornu=1`
-  alone (`W = 0`) on sod at both cfl, smooth and rptwoshocks. Teacher forcing and the dump as in part 2; 10c (the
-  corner network against S2MAX) and 10e (the refusals) include them.
+  alone (`W = 0`) on sod at both cfl, smooth and rptwoshocks; and both sets again with `floordu=1` (`floorw=4`, and
+  `W = 0`). Teacher forcing and the dump as in part 2; 10c (the corner network against S2MAX) and 10e (the
+  refusals) include them.
 - **Golden test (part 5c).** `floor_pass_at`: with the threshold `MU4(-0.9)` the values and derivatives of
   `floor_pass`; with half of it a floor between the two no longer passes; no derivative to the threshold. Runs with
   `floor_nu` whose states with `clamp_grad = 'exact'` and `'pass'` agree bit for bit:
@@ -1238,7 +1301,11 @@ threshold receives no derivative.
     passed one is not;
   - moving gas, level -0.5: both are 0;
   - two gases side by side at speeds 0.2 and 1, level 0 (the floor is active on the slow gas): both are the same
-    nonzero number; with `W = 4` the exact derivative is not zero either.
+    nonzero number; with `W = 4` the exact derivative is not zero either;
+  - `floor_du`, `W = 4`: the two gases, level 0: the same nonzero number in both modes; a contact in a uniform flow,
+    level 0.8 (an active floor with the largest `x0`): both derivatives are below 1e-10 of the one with the largest
+    `x0`, and the run is that of the same network with its level at -1 bit for bit (with the largest `x0` it is
+    not).
 - **verify_prototype (check 13).** On the round-4 host:
   - two random 9-input networks with `map4=1 gate8=0.4 floornu=1`, with and without `floorw=8`, on the cases of
     check 10: the checks of 11a;
@@ -1255,4 +1322,12 @@ threshold receives no derivative.
     `floorw=8`, more than 1.5 times with `W = 0`;
   - S2MAX reproduced by the corner network to 1e-12 (sod, smooth; converged solves); `floornu=0` writes the same
     output file as no key, `floorw=0` and `floorw=1000` the same as `floornu=1` alone;
+  - `floordu=1`: the two gases again, `mu = min(mu_top, max(mu_lo, nuw MU4(a)))` at every face with the velocity
+    range computed from the initial velocities (`W = 1, 3, 4, 40, 0`; transmissive and periodic): `0.8 lam` at the
+    faces within `W` of a jump, nothing elsewhere; on the contact in uniform flow the constant levels 0, 0.5 and 1
+    give the states of the level -1 bit for bit (cfl 0.4 and 0.025), the largest `x0` does not; a constant level 0.5
+    on sod, the step cut by 4: the error relative to S2MAX grows by less than 1.05 and stays below 1.05 (per step:
+    by more than 1.2); the slower wave of the blast: within 2 % in the blast and alone with `floorw=4`, more than
+    1.5 times with the range of all faces; the checks of 11a; the corner network gives S2MAX; `floordu=0` writes
+    the same output file as no key;
   - the refusals.
