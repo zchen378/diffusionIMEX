@@ -86,6 +86,22 @@ at cfl 0.1 (ROUND4.md, section 4.5; ROUND7.md). The mean over the window cannot 
 to the next. Everything else is round 6's. (--gate8lo, a dead zone of the gate, is off: alone it moves the loss to
 the waves at its threshold.)
 
+--round 8 (learned/ROUND8.md): round 7 with two changes of the operator (SPEC section 20); the network and the data
+are round 7's.
+  * The dose from the first step (--sdose 1). In the rounds before, the first five steps of every run took the
+    host's dose (upwind) at the acoustic time step, for the network and for the baselines alike. On a resolved wave
+    at a large time step those five steps carry most of the error of a run to T = 1 (at cfl 0.9 and 100 cells per
+    wavelength 83 % of S2MAX's), so a ratio of two errors compared mostly the same five steps. The problems of the
+    training data, 60 to 360 steps long, start with the same five steps. With --sdose 1 every method of the run
+    takes its own dose from the first step: the network, the loss normalisation, LW-FCT and the selection
+    baselines.
+  * Under the closed gate the dispersion coefficient is the one-step control of a resolved wave,
+    v1(x0, Rw) (1 - x0^2), in place of the corner's 0.75 (1 - x0^2) (--gate-opt 1; Rw is the resolution of the
+    density over the faces within --opt-win 8 faces). The control and its inputs carry no gradient. Where the gate
+    is open the network's output decides alone, as before; in between the two are blended by the gate.
+--baseline s2opt normalises the loss with LW-FCT under that control at every face (S2OPT) in place of S2MAX; the
+default stays s2max, and the selection events log S2OPT's score against S2MAX.
+
 --in-scale, --in-spread, --hidden-bias and --feat-grad are training-only experiments on the first layer (per-input
 scales of its weights and of their Adam steps, initial hidden biases, no derivative through the inputs); no stored
 network uses them.
@@ -196,7 +212,9 @@ OPTS_NET3 = T.Opts(dose="net", map2=True, clamp_grad="pass", **T.HOST_FIX2)   # 
 OPTS_LW2 = T.Opts(dose="lw", **T.HOST_FIX2)
 OPTS_S2MAX2 = T.Opts(dose="lw", s2_const=0.75, **T.HOST_FIX2)
 OPTS_FRONT2 = T.Opts(dose="lw", s2_frontier=0.85, **T.HOST_FIX2)   # the best constant on the exact set
-BASELINES2 = {"lw": OPTS_LW2, "s2max": OPTS_S2MAX2, "front085": OPTS_FRONT2}
+# round 8: LW-FCT with the one-step control at every face (SPEC section 20; its window is set by the run, --opt-win)
+OPTS_S2OPT2 = T.Opts(dose="lw", s2opt=True, **T.HOST_FIX2)
+BASELINES2 = {"lw": OPTS_LW2, "s2max": OPTS_S2MAX2, "front085": OPTS_FRONT2, "s2opt": OPTS_S2OPT2}
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -227,6 +245,8 @@ SLOW_CFL = (0.02, 0.3)
 # which perturbations of 1e-5 of a resolved wave's amplitude raise at the wave's extrema: on waves of 65 to 100 cells
 # per wavelength at cfl 0.1 it opened by itself, in patches (ROUND4.md, section 4.5).
 GATE8WIN7 = 8
+# Round 8 (SPEC section 20, learned/ROUND8.md): the window of the resolution Rw of the one-step control, in faces
+OPTWIN8 = 8
 
 
 def _slow_cfl(rng, cfl_max=1.0):
@@ -461,8 +481,9 @@ def gen_long(rng, N, S, slow=0.0):
 GENERATORS = {1: (gen_periodic, gen_riemann), 2: (gen_periodic2, gen_riemann2), 3: (gen_periodic3, gen_riemann3),
               4: (gen_periodic3, gen_riemann3),   # round 4: round 3's families in the four buckets it shares with
               5: (gen_periodic3, gen_riemann3),   # it, and slow problems in every bucket (make_pool's slow); rounds
-              6: (gen_periodic3, gen_riemann3),   # 5, 6 and 7: round 4's data
-              7: (gen_periodic3, gen_riemann3)}
+              6: (gen_periodic3, gen_riemann3),   # 5 to 8: round 4's data
+              7: (gen_periodic3, gen_riemann3),
+              8: (gen_periodic3, gen_riemann3)}
 
 
 def make_pool(bucket, n, seed, rnd=1, periodic=None, riemann=None, slow=0.0):
@@ -821,8 +842,10 @@ def main():
     ap.add_argument("--val-every", type=int, default=50)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--round", type=int, choices=(1, 2, 3, 4, 5, 6, 7), default=3,
-                    help="7: round 6 with the gate on the window mean of x8 (--gate8win 8); "
+    ap.add_argument("--round", type=int, choices=(1, 2, 3, 4, 5, 6, 7, 8), default=3,
+                    help="8: round 7 with the dose from the first step (--sdose 1) and the one-step control under "
+                         "the closed gate (--gate-opt 1, --opt-win 8); "
+                         "7: round 6 with the gate on the window mean of x8 (--gate8win 8); "
                          "6: round 5 with the front features x10, x11 (the 12-32-32-2 network); 5: round 4 with the "
                          "monotonicity feature x9 (the 10-32-32-2 network); 4: round 3 with the resolution feature "
                          "x8, the level as a dissipation floor (map4), the "
@@ -831,27 +854,27 @@ def main():
                          "periodic mix with 1-3 low modes and the Riemann mix with stagnation problems; 2: round-2 "
                          "host, map2, round-2 data and loss, selection set; 1: reproduces round 1")
     ap.add_argument("--clamp-grad", choices=("exact", "pass"), default=None,
-                    help="rounds 2-7: gradient of the map2 clamps (twin Opts.clamp_grad; default pass from round 3 on, "
+                    help="rounds 2-8: gradient of the map2 clamps (twin Opts.clamp_grad; default pass from round 3 on, "
                          "exact in round 2)")
     ap.add_argument("--periodic", type=int, choices=(2, 3), default=None,
-                    help="rounds 2-7: the periodic data of round 2 or 3 (default: the round's own; round 4 uses 3's)")
+                    help="rounds 2-8: the periodic data of round 2 or 3 (default: the round's own; round 4 uses 3's)")
     ap.add_argument("--riemann", type=int, choices=(2, 3), default=None,
-                    help="rounds 2-7: the Riemann data of round 2 or 3 (round 3 adds stagnation problems; round 4 "
+                    help="rounds 2-8: the Riemann data of round 2 or 3 (round 3 adds stagnation problems; round 4 "
                          "uses 3's)")
     ap.add_argument("--slow", type=float, default=None,
-                    help="rounds 3-7: the probability that a problem of any bucket draws its cfl log-uniformly from "
+                    help="rounds 3-8: the probability that a problem of any bucket draws its cfl log-uniformly from "
                          "[0.02, 0.3] (SLOW_CFL) instead of its family's range (default 0.25 in round 4, 0 before; "
                          "0 is the data of run r4c)")
     ap.add_argument("--features", type=int, choices=(8, 9, 10, 12), default=None,
-                    help="rounds 2-7: the network's inputs: 8 (x0..x7), 9 with the resolution feature x8, 10 with "
+                    help="rounds 2-8: the network's inputs: 8 (x0..x7), 9 with the resolution feature x8, 10 with "
                          "the monotonicity feature x9 as well, or 12 with the front features x10 and x11 too "
                          "(default 12 in round 6, 10 in round 5, 9 in round 4, 8 before)")
     ap.add_argument("--level-map", type=int, choices=(2, 3, 4), default=None,
-                    help="rounds 2-7: the level mapping: 2 (map2: the host level at a = 0), 3 (map3: linear over the "
+                    help="rounds 2-8: the level mapping: 2 (map2: the host level at a = 0), 3 (map3: linear over the "
                          "whole band, live at stagnation) or 4 (map4: a floor on the dissipation, on an exponential "
                          "scale; default in round 4)")
     ap.add_argument("--gate8", type=float, default=None,
-                    help="rounds 2-7, with --features 9, 10 or 12: the deviation of the network outputs from the "
+                    help="rounds 2-8, with --features 9, 10 or 12: the deviation of the network outputs from the "
                          "corner is scaled by min(1, x8 / this) (twin Opts.gate8; 0: no gate; default 0.4 with map4 "
                          "from round 4 on, 0 otherwise)")
     ap.add_argument("--gate8win", type=int, default=None,
@@ -862,6 +885,18 @@ def main():
                     help="with a gate (--gate8 > 0): its dead zone, the scale is clamp((x8 - this) / (gate8 - this), "
                          "0, 1), so that the dose is S2MAX up to x8 = this (twin Opts.gate8lo, SPEC section 19; "
                          "default 0: no dead zone)")
+    ap.add_argument("--sdose", type=int, choices=(0, 1), default=None,
+                    help="rounds 2-8: 1: the dose of the operator from the first step on, for every method of the "
+                         "run: the network, the loss normalisation, LW-FCT and the selection baselines (twin "
+                         "Opts.startup_dose, SPEC section 20; default 1 in round 8); 0: the host's dose in the "
+                         "first `startup` steps (the default before round 8)")
+    ap.add_argument("--gate-opt", type=int, choices=(0, 1), default=None,
+                    help="with a gate (--gate8 > 0): 1: under the closed gate the dispersion coefficient is the "
+                         "one-step control v1(x0, Rw) (1 - x0^2) in place of the corner's (twin Opts.gate_opt, SPEC "
+                         "section 20; default 1 in round 8, 0 before)")
+    ap.add_argument("--opt-win", type=int, default=None,
+                    help="with --gate-opt 1 or --baseline s2opt: the window of the resolution Rw of the one-step "
+                         "control, in faces (twin Opts.opt_win, SPEC section 20; default 8)")
     ap.add_argument("--floor-nu", type=int, choices=(0, 1), default=None,
                     help="with --level-map 4: 1 (the round-4 default): the floor in units of the step's largest face "
                          "Courant number, mu >= numax MU4(a) (twin Opts.floor_nu, SPEC section 16); 0: the floor "
@@ -875,7 +910,7 @@ def main():
                          "Courant number (runs r4e and r4f)")
     ap.add_argument("--no-clip-early", action="store_true", help="round 4: without --clip-early, its default there")
     ap.add_argument("--in-scale", default=None,
-                    help="rounds 2-7: scales of the network inputs, one per feature, comma separated (e.g. "
+                    help="rounds 2-8: scales of the network inputs, one per feature, comma separated (e.g. "
                          "10,200,200,200,4,4,4,4,6 for x0..x8). The initial first-layer weights of input i are "
                          "multiplied by its scale and their Adam steps too, which is training on the inputs "
                          "scale_i x_i with the weights file holding the plain network (first_layer_scale). Without "
@@ -886,11 +921,11 @@ def main():
                          "hidden unit (log-uniform about the feature's scale, drawn from the seed; default 0 for "
                          "every feature), for features with a wide range of magnitudes")
     ap.add_argument("--hidden-bias", type=float, default=0.0,
-                    help="rounds 2-7: the initial biases of the hidden layers are uniform in [-this, this] (drawn "
+                    help="rounds 2-8: the initial biases of the hidden layers are uniform in [-this, this] (drawn "
                          "from the seed; default 0, the biases of netio.init_lw), so that the hidden units switch at "
                          "different input values from the start")
     ap.add_argument("--feat-grad", choices=("exact", "frozen"), default="exact",
-                    help="rounds 2-7: twin Opts.feat_grad: 'frozen' takes no derivative through the network inputs "
+                    help="rounds 2-8: twin Opts.feat_grad: 'frozen' takes no derivative through the network inputs "
                          "(the loss gradient is then the effect of each step's dose with the later doses held "
                          "fixed); with scaled inputs the derivative through the smoothness and jump features is what "
                          "explodes")
@@ -899,12 +934,12 @@ def main():
                          "of netio.SIZES; not a file this run or a --resume of it overwrites or deletes in --out, nor "
                          "one linked to such a file) instead of netio.init_lw; "
                          "with --init-s2-corner the s2 channel's output weights and bias are set to 0, i.e. s2 = s2_c "
-                         "under map2 (rounds 2-7; e.g. round 1's R2: its level channel, which adds dissipation behind "
+                         "under map2 (rounds 2-8; e.g. round 1's R2: its level channel, which adds dissipation behind "
                          "strong shocks, with the corner). --init-bias, --init-bias-s2 and --init-gain do not apply "
                          "(refused; config.json records them as null)")
-    ap.add_argument("--init-s2-corner", action="store_true", help="see --init-from (rounds 2-7)")
+    ap.add_argument("--init-s2-corner", action="store_true", help="see --init-from (rounds 2-8)")
     ap.add_argument("--clip-early", action="store_true",
-                    help="rounds 2-7: clip from the first iterations: per-problem clipping from iteration 1 (its cap "
+                    help="rounds 2-8: clip from the first iterations: per-problem clipping from iteration 1 (its cap "
                          "from the batch's own median there, then from >= 16 norms), global clipping from iteration 2, "
                          "with the clipped norms in the history (an outlier cannot raise the cap). Without it, as in "
                          "runs r2b-r3: per-problem clipping after 64 norms, global after 20, so an outlier gradient in "
@@ -920,30 +955,30 @@ def main():
                          "resume.pkl, ckpt/itNNNNN.txt) are deleted first, config.json last. Without it a fresh run "
                          "refuses a --out that holds a run's config.json")
     ap.add_argument("--init-bias", type=float, default=None,
-                    help="output bias of the level channel (default: -4 in round 1 (a = tanh), -1 in rounds 2-7 "
+                    help="output bias of the level channel (default: -4 in round 1 (a = tanh), -1 in rounds 2-8 "
                          "(a = z0))")
     ap.add_argument("--init-bias-s2", type=float, default=None, help="output bias of the s2 channel (default 0)")
     ap.add_argument("--init-gain", type=float, default=None,
-                    help="scale of the initial output weights (default 0.05 in round 1; 0 in rounds 2-7: the initial "
+                    help="scale of the initial output weights (default 0.05 in round 1; 0 in rounds 2-8: the initial "
                          "network outputs the corner at every face, so each step is S2MAX's to round-off)")
     ap.add_argument("--baseline", choices=sorted(BASELINES2), default=None,
-                    help="normalisation of the loss: lw (LW-FCT), s2max (LW-FCT with s2 at the corner at every face) or "
-                         "front085 (rounds 2-7: s2f = 0.85 on the exact set); default lw in round 1, s2max in rounds "
-                         "2-4")
+                    help="normalisation of the loss: lw (LW-FCT), s2max (LW-FCT with s2 at the corner at every face), "
+                         "front085 (rounds 2-8: s2f = 0.85 on the exact set) or s2opt (rounds 2-8: the one-step "
+                         "control at every face, SPEC section 20); default lw in round 1, s2max from round 2 on")
     ap.add_argument("--buckets", default=None,
                     help="the buckets, comma separated (default: all of the round's; round 4 adds long200)")
-    ap.add_argument("--sel-N", type=int, default=200, help="rounds 2-7: resolution of the selection set")
+    ap.add_argument("--sel-N", type=int, default=200, help="rounds 2-8: resolution of the selection set")
     ap.add_argument("--sel-set", choices=sorted(SELECTION_SETS), default=None,
-                    help="rounds 2-7: the selection set that chooses best.txt: disjoint (no problem of the evaluation "
+                    help="rounds 2-8: the selection set that chooses best.txt: disjoint (no problem of the evaluation "
                          "suite; the default up to round 3), disjoint4 (disjoint and two stagnation problems; run "
                          "r4c), disjoint4s (disjoint4 and two slow problems; the default in round 4) or suite (run "
                          "r2b: suite problems, not held out)")
     ap.add_argument("--sel-alt", action="store_true",
-                    help="rounds 2-7: also score every checkpoint on the other selection set (diagnostic, logged as "
+                    help="rounds 2-8: also score every checkpoint on the other selection set (diagnostic, logged as "
                          "sel_alt)")
     ap.add_argument("--save-ckpts", action="store_true", help="save the weights at every validation (ckpt/itNNNNN.txt)")
     ap.add_argument("--fct-relax", type=float, default=None,
-                    help="rounds 2-7: relax the FCT bounds at smooth extrema by this kappa (SPEC section 13; twin "
+                    help="rounds 2-8: relax the FCT bounds at smooth extrema by this kappa (SPEC section 13; twin "
                          "Opts.fct_relax) for every method of the run: the network, the loss normalisation, LW-FCT and "
                          "the selection baselines (0: off, the runs of r2b-r3 and the default up to round 3; default "
                          "0.25 in round 4)")
@@ -953,7 +988,7 @@ def main():
     rnd = args.round
     if rnd == 1 and (args.clamp_grad is not None or args.periodic is not None or args.riemann is not None
                      or args.features is not None or args.level_map is not None or args.gate8 is not None):
-        ap.error("--clamp-grad, --periodic, --riemann, --features, --level-map and --gate8 apply to rounds 2 to 7")
+        ap.error("--clamp-grad, --periodic, --riemann, --features, --level-map and --gate8 apply to rounds 2 to 8")
     if args.clamp_grad is None:
         args.clamp_grad = "pass" if rnd >= 3 else "exact"
     if args.no_clip_early and (rnd < 4 or args.clip_early):
@@ -965,16 +1000,16 @@ def main():
     if args.sel_set is None:
         args.sel_set = "disjoint4s" if rnd >= 4 else "disjoint"
     if args.slow is not None and (rnd < 3 or not (0.0 <= args.slow <= 1.0)):
-        ap.error("--slow is a probability and applies to rounds 3 to 7")
+        ap.error("--slow is a probability and applies to rounds 3 to 8")
     slow = args.slow if args.slow is not None else (0.25 if rnd >= 4 else 0.0)   # (not written back, as below)
     if slow > 0.0 and (args.periodic == 2 or args.riemann == 2):
         ap.error("slow problems need the round-3 generators: add --slow 0 to --periodic 2 or --riemann 2")
     # (not written back into args: the configurations of the runs before these options have no such keys)
-    n_feat = args.features if args.features is not None else {4: 9, 5: 10, 6: 12, 7: 12}.get(rnd, 8)
+    n_feat = args.features if args.features is not None else {4: 9, 5: 10, 6: 12, 7: 12, 8: 12}.get(rnd, 8)
     level_map = args.level_map if args.level_map is not None else (4 if rnd >= 4 else 2)
     gate8 = args.gate8 if args.gate8 is not None else (0.4 if (rnd >= 4 and level_map == 4 and n_feat >= 9) else 0.0)
     if args.floor_nu is not None and (rnd == 1 or (args.floor_nu and level_map != 4)):
-        ap.error("--floor-nu scales the floor of --level-map 4 (rounds 2 to 7)")
+        ap.error("--floor-nu scales the floor of --level-map 4 (rounds 2 to 8)")
     floor_nu = bool(args.floor_nu) if args.floor_nu is not None else (rnd >= 4 and level_map == 4)
     if args.floor_du and not floor_nu:
         ap.error("--floor-du is the unit of --floor-nu 1")
@@ -993,6 +1028,17 @@ def main():
     gate8lo = args.gate8lo if args.gate8lo is not None else 0.0
     if not (math.isfinite(gate8lo) and gate8lo >= 0.0) or (gate8lo > 0.0 and not gate8lo < gate8):
         ap.error("--gate8lo is the dead zone of the gate: 0 <= gate8lo < gate8")
+    # round 8 (not written back into args either)
+    if rnd == 1 and (args.sdose is not None or args.gate_opt is not None or args.opt_win is not None):
+        ap.error("--sdose, --gate-opt and --opt-win apply to rounds 2 to 8")
+    sdose = bool(args.sdose) if args.sdose is not None else (rnd >= 8)
+    gate_opt = bool(args.gate_opt) if args.gate_opt is not None else (rnd >= 8 and gate8 > 0.0)
+    if gate_opt and not gate8 > 0.0:
+        ap.error("--gate-opt 1 sets the value under the closed gate (--gate8 > 0)")
+    opt_on = gate_opt or args.baseline == "s2opt"
+    opt_win = args.opt_win if args.opt_win is not None else (OPTWIN8 if opt_on else 0)
+    if opt_win < 0 or (opt_win > 0 and not opt_on):
+        ap.error("--opt-win is the window of --gate-opt 1 and of --baseline s2opt, an integer >= 0")
     sizes_net = {8: netio.SIZES, 9: netio.SIZES9, 10: netio.SIZES10, 12: netio.SIZES12}[n_feat]
     if args.resume and args.overwrite:
         ap.error("--overwrite and --resume exclude each other (resume a run started with --overwrite without it)")
@@ -1013,7 +1059,7 @@ def main():
             if not os.path.exists(os.path.join(args.out, name)):
                 raise SystemExit(f"--resume: no {os.path.join(args.out, name)}, which a resume needs")
     if rnd == 1 and (args.clip_early or args.init_s2_corner):
-        ap.error("--clip-early and --init-s2-corner apply to rounds 2 to 7")
+        ap.error("--clip-early and --init-s2-corner apply to rounds 2 to 8")
     if args.init_s2_corner and not args.init_from:
         ap.error("--init-s2-corner needs --init-from")
     if args.init_from:   # the output layer comes from the file: the init_lw options do not apply
@@ -1029,9 +1075,9 @@ def main():
     if args.baseline is None:
         args.baseline = "lw" if rnd == 1 else "s2max"
     if rnd == 1 and args.baseline not in BASELINES:
-        ap.error("--baseline front085 needs --round 2 to 5")
+        ap.error("--baseline front085 and s2opt need --round 2 to 8")
     if rnd == 1 and args.fct_relax != 0.0:
-        ap.error("--fct-relax applies to rounds 2 to 7")
+        ap.error("--fct-relax applies to rounds 2 to 8")
     if not (args.fct_relax >= 0.0 and math.isfinite(args.fct_relax)) or not (0.0 <= args.fct_ratio <= 1.0):
         ap.error("--fct-relax must be finite and >= 0, --fct-ratio in [0, 1]")
     if args.fct_relax == 0.0 and args.fct_ratio != 0.5:
@@ -1046,7 +1092,7 @@ def main():
     in_scale = in_spread = None
     if args.in_scale is not None or args.in_spread is not None or args.hidden_bias != 0.0 or args.feat_grad != "exact":
         if rnd == 1:
-            ap.error("--in-scale, --in-spread, --hidden-bias and --feat-grad apply to rounds 2 to 7")
+            ap.error("--in-scale, --in-spread, --hidden-bias and --feat-grad apply to rounds 2 to 8")
         if args.init_from and (args.in_scale is not None or args.hidden_bias != 0.0):
             ap.error("--in-scale and --hidden-bias shape the initial network: not with --init-from")
         if args.in_spread is not None and args.in_scale is None:
@@ -1107,16 +1153,22 @@ def main():
         if sizes != list(sizes_net):
             ap.error(f"--init-from {args.init_from}: layer sizes {sizes}, the training needs {list(sizes_net)}")
 
-    def host(o):   # the run's host: the round-2 host, with the relaxed FCT bounds if asked (SPEC section 13)
-        return dataclasses.replace(o, **relax) if relax else o
+    def host(o):   # the run's host: the round-2 host, with the relaxed FCT bounds if asked (SPEC section 13) and
+        # with the operator's dose from the first step if asked (SPEC section 20)
+        o = dataclasses.replace(o, **relax) if relax else o
+        return dataclasses.replace(o, startup_dose=True) if sdose else o
     opts_net = OPTS_NET if rnd == 1 else host(T.Opts(dose="net", map2=(level_map == 2), map3=(level_map == 3),
                                                      map4=(level_map == 4), gate8=gate8, gate8win=gate8win,
                                                      gate8lo=gate8lo, floor_nu=floor_nu,
                                                      floor_w=floor_w, floor_du=floor_du,
+                                                     gate_opt=gate_opt, opt_win=(opt_win if gate_opt else 0),
                                                      clamp_grad=args.clamp_grad, feat_grad=args.feat_grad,
                                                      **T.HOST_FIX2))
     opts_lw = OPTS_LW if rnd == 1 else host(OPTS_LW2)
+    opts_s2opt = None if rnd == 1 else host(dataclasses.replace(OPTS_S2OPT2, opt_win=opt_win if opt_on else OPTWIN8))
     base_opts = (BASELINES if rnd == 1 else {k: host(v) for k, v in BASELINES2.items()})[args.baseline]
+    if args.baseline == "s2opt":
+        base_opts = opts_s2opt
     rho_w = (rnd >= 2)
     os.makedirs(args.out, exist_ok=True)
     buckets = [b for b in round_buckets if b.name in args.buckets.split(",")]
@@ -1142,6 +1194,14 @@ def main():
             d.pop("floor_w", None)
         if not o.floor_du:
             d.pop("floor_du", None)
+        if not o.startup_dose:
+            d.pop("startup_dose", None)
+        if not o.s2opt:
+            d.pop("s2opt", None)
+        if not o.gate_opt:
+            d.pop("gate_opt", None)
+        if not o.opt_win:
+            d.pop("opt_win", None)
         return d
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
                opts_net=opts_dict(opts_net), opts_base=opts_dict(base_opts), sizes=sizes_net)
@@ -1332,10 +1392,16 @@ def main():
             lwe = selection_errors(probs, host(OPTS_LW2))
             if not np.all(np.isfinite(base) & (base > 0.0)):   # a ratio to an inf or 0 baseline is no score
                 raise RuntimeError(f"S2MAX run of the selection set {which!r} failed: errors {base.tolist()}")
+            opt = {}
+            if opt_on:   # round 8: the one-step control at every face (S2OPT) against S2MAX, problem by problem
+                oe = selection_errors(probs, opts_s2opt)
+                opt = dict(s2opt_vs_s2max=float(np.exp(np.mean(np.log(oe / base)))),
+                           s2opt_ratios=[round(float(v), 4) for v in oe / base])
             emit(dict(event="selection" if role == "sel" else "selection_alt", set=which,
                       labels=[p[0] for p in probs], s2max=base.tolist(), lw=lwe.tolist(),
                       front085_vs_s2max=float(np.exp(np.mean(np.log(front / base)))),
-                      lw_vs_s2max=float(np.exp(np.mean(np.log(lwe / base)))), time=round(time.time() - t0, 1)))
+                      lw_vs_s2max=float(np.exp(np.mean(np.log(lwe / base)))), **opt,
+                      time=round(time.time() - t0, 1)))
             if role == "sel":
                 sel, sel_base = probs, base
             else:
