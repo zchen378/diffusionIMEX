@@ -159,6 +159,7 @@ DOSES = ("host", "lw", "lxf", "const", "net")
 DUMP_FIELDS = ("f", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "a", "s2", "alpha", "mu_eff", "s2_eff", "nu")
 DUMP_FIELDS9 = DUMP_FIELDS + ("x8",)   # with a 9-input network (round 4): the resolution feature appended
 DUMP_FIELDS10 = DUMP_FIELDS9 + ("x9",)   # with a 10-input network (round 5): also the monotonicity feature
+DUMP_FIELDS12 = DUMP_FIELDS10 + ("x10", "x11")   # with a 12-input network (round 6): also the two front features
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -673,13 +674,14 @@ def as_params(layers):
     return params
 
 
-N_FEATURES = (8, 9, 10)   # x0..x7 (SPEC section 2); with x8, the resolution feature of round 4; with x8 and x9, the
-#                           monotonicity feature of round 5
+N_FEATURES = (8, 9, 10, 12)   # x0..x7 (SPEC section 2); with x8, the resolution feature of round 4; with x8 and x9,
+#                               the monotonicity feature of round 5; with x8, x9 and the front features x10, x11 of
+#                               round 6
 
 
 def check_net(params):
-    """The network of Dose::net: 8, 9 or 10 inputs (N_FEATURES: 9 adds the resolution feature x8, 10 also the
-    monotonicity feature x9), 2 outputs, W_l of shape
+    """The network of Dose::net: 8, 9, 10 or 12 inputs (N_FEATURES: 9 adds the resolution feature x8, 10 also the
+    monotonicity feature x9, 12 also the front features x10 and x11), 2 outputs, W_l of shape
     (n_in, n_out) with b_l of shape (n_out,) and each layer's input size equal to the previous output size
     (ldo1d::Net::load and advective_flux check the same)."""
     if not params:
@@ -689,7 +691,7 @@ def check_net(params):
         if W.ndim != 2 or b.ndim != 1 or W.shape[1] != b.shape[0]:
             raise ValueError(f"layer {l}: W {W.shape} and b {b.shape} do not form a dense layer")
         if l == 0 and W.shape[0] not in N_FEATURES:
-            raise ValueError(f"layer 0: {W.shape[0]} inputs, expected 8, 9 or 10")
+            raise ValueError(f"layer 0: {W.shape[0]} inputs, expected 8, 9, 10 or 12")
         if l > 0 and W.shape[0] != n_prev:
             raise ValueError(f"layer {l}: {W.shape[0]} inputs, expected {n_prev}")
         n_prev = W.shape[1]
@@ -843,6 +845,9 @@ def mlp(x, layers):
 # operator pieces
 # ------------------------------------------------------------------------------------------------------------
 X9_W = 8    # ldo1d kX9Window: x9 compares the density over the faces within this many faces of the face
+X10_LO = 0.8       # ldo1d kX10Lo, kX10Slope: the front mask of x10, x11 rises from 0 at x9 = 0.8 to 1 at x9 = 0.9 ...
+X10_SLOPE = 10.0
+X10_FLOW = 100.0   # ldo1d kX10Flow: ... and falls to 0 where lam times the velocity range of the x9 window reaches 0.01
 
 
 @functools.lru_cache(maxsize=None)
@@ -955,9 +960,28 @@ def monotonicity(v, ix):
     return lax.stop_gradient(jnp.minimum(1.0, jnp.abs(w[2 * X9_W + 1] - w[0]) / (tv + t)))
 
 
+def front_mask(x9, uc, lam, ix):
+    """SPEC section 2 (round 6), the common factor of x10 and x11 (ldo1d::face_front_mask): m = ramp(x9) cu with
+    ramp(x9) = clamp(X10_SLOPE (x9 - X10_LO), 0, 1) and cu = clamp(1 - X10_FLOW lam (max u - min u), 0, 1) over the
+    2 W + 2 cells f-W-1..f+W of the x9 window.  1 at the faces of an isolated monotone density front carried by a
+    uniform flow, 0 where the density has an extremum within the window, in a compression or an expansion and on a
+    constant state.  Under stop_gradient, as x8 and x9 (a switch, not a quantity to differentiate)."""
+    w = [uc[c] for c in ix["w9"]]      # w[k]: the cell f - W - 1 + k
+    m = X9_W + 1
+    uh, ul = jnp.maximum(w[m - 1], w[m]), jnp.minimum(w[m - 1], w[m])
+    for k in range(1, X9_W + 1):
+        uh = jnp.maximum(uh, jnp.maximum(w[m - 1 - k], w[m + k]))
+        ul = jnp.minimum(ul, jnp.minimum(w[m - 1 - k], w[m + k]))
+    ramp = jnp.minimum(1.0, jnp.maximum(0.0, X10_SLOPE * (x9 - X10_LO)))
+    cu = jnp.minimum(1.0, jnp.maximum(0.0, 1.0 - X10_FLOW * (lam * (uh - ul))))
+    return lax.stop_gradient(ramp * cu)
+
+
 def features(rc, uc, pc, lam, ix, n_feat=8):
     """SPEC section 2: per-face features x0..x7, shape (N+1, 8); with n_feat >= 9 also x8 (resolution(rc)), with
-    n_feat = 10 also x9 (monotonicity(rc)).
+    n_feat >= 10 also x9 (monotonicity(rc)), with n_feat = 12 also the front features x10 = m (1 - x5) and
+    x11 = m (1 - x4), m = front_mask(x9, uc, lam): the departure of the downwind and of the upwind density smoothness
+    from 1 at isolated monotone fronts in a uniform flow.
     rc = max(rho, RHO_MIN), uc = q / rc,
     pc = pres_state(S, eps, opts) per cell (pres() without positivity).  x4..x7 weight the two smoothness values with
     the upwind weight wu = (1 + r)/2, wd = (1 - r)/2, r = u_f / smax (continuous, mirror symmetric)."""
@@ -980,8 +1004,11 @@ def features(rc, uc, pc, lam, ix, n_feat=8):
         sm += [wu * pL + wd * pR, wu * pR + wd * pL]
     if n_feat >= 9:
         sm.append(resolution(rc, ix))
-    if n_feat == 10:
+    if n_feat >= 10:
         sm.append(monotonicity(rc, ix))
+    if n_feat == 12:
+        m = front_mask(sm[5], uc, lam, ix)             # sm: x4, x5, x6, x7, x8, x9
+        sm += [m * (1.0 - sm[1]), m * (1.0 - sm[0])]   # x10 (downwind foot), x11 (upwind foot)
     return jnp.stack(out + sm, axis=-1)
 
 
@@ -1046,7 +1073,7 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
             gated = float(opts.gate8) > 0.0
             if gated:   # SPEC section 15: the deviation from the corner (a, z1) = (-1, 0) scaled by the gate
                 if n_feat < 9:
-                    raise ValueError("gate8 needs a network with 9 or 10 inputs (the gate is a function of x8)")
+                    raise ValueError("gate8 needs a network with x8, its argument (9, 10 or 12 inputs)")
                 g8 = jnp.minimum(1.0, lax.stop_gradient(feats[:, 8]) / float(opts.gate8))
                 z1 = g8 * z1
             n = 1.0 - x0 * x0
@@ -1598,7 +1625,7 @@ def step(state, dt, consts, grid, opts, params=None, steps=0, diag=False):
 def _dump(info, N):
     f = jnp.arange(N + 1, dtype=jnp.float64)
     cols = [f] + [info["feats"][:, k] for k in range(8)] + [info[k] for k in DUMP_FIELDS[9:]]
-    for k in range(8, info["feats"].shape[1]):   # DUMP_FIELDS9, DUMP_FIELDS10: x8, x9 appended
+    for k in range(8, info["feats"].shape[1]):   # DUMP_FIELDS9, DUMP_FIELDS10, DUMP_FIELDS12: x8..x11 appended
         cols.append(info["feats"][:, k])
     return jnp.stack(cols, axis=-1)
 

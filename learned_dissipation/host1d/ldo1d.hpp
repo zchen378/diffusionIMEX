@@ -66,11 +66,20 @@ enum class Dose { host, lw, lxf, constant, ev, net };
 
 constexpr int kFeatures = 8;     // face features x0..x7 (learned/SPEC.md, section 2), the input of Dose::net
 constexpr int kFeatures9 = 9;    // with x8, the resolution feature (round 4): the input of a 9-input network
-constexpr int kFeaturesMax = 10; // with x8 and x9, the monotonicity feature (round 5): a 10-input network
-constexpr int kDumpFields = 15;  // per-face dump record: f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu; with a 9-input
-                                 // network x8 is appended, with a 10-input one x8 and x9 (kDumpFields + 1 or + 2
-                                 // doubles per face, Ctx::dump_fields)
+constexpr int kFeatures10 = 10;  // with x8 and x9, the monotonicity feature (round 5): a 10-input network
+constexpr int kFeaturesMax = 12; // with x8, x9 and the front features x10, x11 (round 6): a 12-input network
+constexpr int kDumpFields = 15;  // per-face dump record: f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu; the features
+                                 // beyond x7 are appended (x8 with a 9-input network, x8 and x9 with a 10-input one,
+                                 // x8..x11 with a 12-input one: kDumpFields + 1, + 2 or + 4 doubles per face,
+                                 // Ctx::dump_fields)
 constexpr int kX9Window = 8;     // x9: the density is compared over the faces within this many faces of the face
+constexpr double kX10Lo = 0.8;       // x10, x11: the front mask rises from 0 at x9 = kX10Lo to 1 at x9 = 0.9 (slope
+constexpr double kX10Slope = 10.0;   // kX10Slope) ...
+constexpr double kX10Flow = 100.0;   // ... and falls from 1 in a uniform flow to 0 where lam times the velocity range
+                                     // of the x9 window reaches 1 / kX10Flow
+
+// Network input sizes of Dose::net: 8, 9 (x8), 10 (x8, x9) or 12 (x8..x11).
+inline bool valid_inputs(int n) { return n == kFeatures || n == kFeatures9 || n == kFeatures10 || n == kFeaturesMax; }
 constexpr double kX8Octaves = 10.0;          // x8 falls from 1 to 0 over this many octaves of sin^2(k dx / 2)
 constexpr double kX8Floor = 1.0 / 1024.0;    // 2^-kX8Octaves: x8 = 0 at and below it (100 cells per wavelength)
 constexpr double kMu4Kappa = 6.0;            // map4 (section 15): the level is a dissipation floor on an exponential
@@ -262,7 +271,7 @@ inline void check_config(const Params& P) {
     if (P.gate8 > 0.0 && !(P.dose == Dose::net && (P.map2 || P.map3 || P.map4)))
         throw std::invalid_argument("ldo1d: gate8 scales the outputs of the network dose under map2, map3 or map4");
     if (P.gate8 > 0.0 && P.net && P.net->n_in < kFeatures9)
-        throw std::invalid_argument("ldo1d: gate8 needs a network with 9 or 10 inputs (the gate is a function of x8)");
+        throw std::invalid_argument("ldo1d: gate8 needs a network with x8, its argument (9, 10 or 12 inputs)");
     const bool s2f_on = !std::isnan(P.s2_frontier);
     if (s2f_on && !std::isfinite(P.s2_frontier)) throw std::invalid_argument("ldo1d: s2f must be finite");
     if (s2f_on && (P.dose == Dose::net || P.dose == Dose::ev))
@@ -376,11 +385,34 @@ inline double face_monotonicity(const Ext& rc, int f) {
     return std::min(1.0, std::fabs(rc(f + kX9Window) - rc(f - kX9Window - 1)) / (tv + t));
 }
 
+// Front mask of face f (learned/SPEC.md, section 2; round 6), the common factor of x10 and x11: m = ramp(x9) cu, with
+// ramp(x9) = clamp(kX10Slope (x9 - kX10Lo), 0, 1) (0 where the density has an extremum within the x9 window, 1 where
+// it is monotone there) and cu = clamp(1 - kX10Flow lam (max u_c - min u_c), 0, 1) over the same 2 W + 2 cells
+// f-W-1..f+W (1 where the gas moves as a whole, 0 where lam times the velocity range reaches 1 / kX10Flow: in a
+// compression or an expansion). m is 1 at the faces of an isolated monotone density front carried by a uniform flow
+// (a contact) and 0 on a constant state. Mirror symmetric bit for bit: x -> -x, u -> -u swaps max and -min, so the
+// range is the same number; the loop pairs the cells f-1-k and f+k.
+inline double face_front_mask(const Ext& uc, int f, double lam, double x9) {
+    double uh = std::max(uc(f - 1), uc(f)), ul = std::min(uc(f - 1), uc(f));
+    for (int k = 1; k <= kX9Window; ++k) {
+        const double a = uc(f - 1 - k), b = uc(f + k);
+        uh = std::max(uh, std::max(a, b));
+        ul = std::min(ul, std::min(a, b));
+    }
+    const double ramp = std::min(1.0, std::max(0.0, kX10Slope * (x9 - kX10Lo)));
+    const double cu = std::min(1.0, std::max(0.0, 1.0 - kX10Flow * (lam * (uh - ul))));
+    return ramp * cu;
+}
+
 // Face features x[0..7] of face f (learned/SPEC.md, section 2) from the per-cell primitive values
 // rho_c = max(rho, RHO_MIN), u_c = q / rho_c, p_c = cell_pressure(S, c, P) (imex1d::pres without positivity; learned/
 // SPEC.md, section 11), read through Ext on the stencil
 // c_k = f-2+k, k = 0..3. nu = lam * max(|u_1|, |u_2|, SMALL). With nf >= 9 also x[8] = face_resolution(rc, f), with
-// nf = 10 also x[9] = face_monotonicity(rc, f).
+// nf >= 10 also x[9] = face_monotonicity(rc, f), with nf = 12 also the front features x[10] = m (1 - x[5]) and
+// x[11] = m (1 - x[4]), m = face_front_mask(uc, f, lam, x[9]): the departure of the downwind (x10) and of the upwind
+// (x11) density smoothness from 1, kept at isolated monotone fronts in a uniform flow only. Both vanish where the
+// density is smooth on both sides (x4 = x5 = 1), near an extremum and in a compression or an expansion; x10 marks
+// the downwind foot of a front (the flat side ahead of it), x11 the upwind foot.
 inline void face_features(const Ext& rc, const Ext& uc, const Ext& pc, int f, double lam, double nu,
                           double x[kFeaturesMax], int nf = kFeatures)
 {
@@ -406,7 +438,12 @@ inline void face_features(const Ext& rc, const Ext& uc, const Ext& pc, int f, do
     up_dn(r0, r1, r2, r3, x[4], x[5]);
     up_dn(p0, p1, p2, p3, x[6], x[7]);
     if (nf >= kFeatures9) x[8] = face_resolution(rc, f);
-    if (nf == kFeaturesMax) x[9] = face_monotonicity(rc, f);
+    if (nf >= kFeatures10) x[9] = face_monotonicity(rc, f);
+    if (nf == kFeaturesMax) {
+        const double m = face_front_mask(uc, f, lam, x[9]);
+        x[10] = m * (1.0 - x[5]);
+        x[11] = m * (1.0 - x[4]);
+    }
 }
 
 // Violation of the explicit joint admissible set at one face: max(lo - mu_eff, mu_eff - min(hi, mu_upper), 0) with
@@ -493,7 +530,7 @@ struct Ctx {
     Stats st;
     bool want_dump = false;   // keep the per-face records of the latest step in `dump`
     Vec dump;                 // (N+1) records of dump_fields doubles: f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu
-                              // and, with a 9-input network, x8; with a 10-input one, x8 and x9
+                              // and the network inputs beyond x7 (x8; x8, x9; x8..x11)
     int dump_fields = kDumpFields;   // kDumpFields plus the features beyond x7 (set by advective_flux)
     // optional observer (main_ldo1d trace=): run() calls it with the state, t and dt before every step, and once
     // with dt = 0 after the last step; it only reads the state, so it changes no result
@@ -541,12 +578,13 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
 
     const bool startup = cx.steps < P.startup;
     const bool use_net = (P.dose == Dose::net);
-    if (use_net && (!P.net || P.net->n_in < kFeatures || P.net->n_in > kFeaturesMax || P.net->n_out != 2))
-        throw std::invalid_argument("ldo1d: Dose::net needs a network with 8, 9 or 10 inputs and 2 outputs");
-    const int nf = use_net ? P.net->n_in : kFeatures;   // 9: with the resolution feature x8; 10: also x9
+    if (use_net && (!P.net || !valid_inputs(P.net->n_in) || P.net->n_out != 2))
+        throw std::invalid_argument("ldo1d: Dose::net needs a network with 8, 9, 10 or 12 inputs and 2 outputs");
+    const int nf = use_net ? P.net->n_in : kFeatures;   // 9: with the resolution feature x8; 10: also x9; 12: also
+                                                        // the front features x10, x11
     const bool gated = use_net && P.gate8 > 0.0;        // section 15
     if (gated && nf < kFeatures9)
-        throw std::invalid_argument("ldo1d: gate8 needs a network with 9 or 10 inputs (the gate is a function of x8)");
+        throw std::invalid_argument("ldo1d: gate8 needs a network with x8, its argument (9, 10 or 12 inputs)");
     const double mu4_norm = std::expm1(kMu4Kappa);
 
     // local Mach number per cell, M_c = |u_c| / c_c with c_c = sqrt(gamma p_c / (eps rho_c)) (as in run()), for the
@@ -650,7 +688,7 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
         const double mu_hi = mu_upper(P, nu);
 
         // --- features and s2 range ---
-        double x[kFeaturesMax] = {std::min(nu, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        double x[kFeaturesMax] = {std::min(nu, 1.0)};   // the other entries zero
         if (feats) face_features(rce, uce, pce, f, lam, nu, x, nf);
         double s2_lo = 0.0, s2_hi = 0.0;
         s2_range(P, x[0], s2_lo, s2_hi);
@@ -754,8 +792,7 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
             D[0] = f;
             for (int k = 0; k < kFeatures; ++k) D[1 + k] = x[k];
             D[9] = a; D[10] = s2;
-            if (nf >= kFeatures9) D[kDumpFields] = x[8];
-            if (nf == kFeaturesMax) D[kDumpFields + 1] = x[9];
+            for (int k = kFeatures; k < nf; ++k) D[kDumpFields + (k - kFeatures)] = x[k];
         }
     }
 

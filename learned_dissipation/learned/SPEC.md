@@ -1,4 +1,4 @@
-# Learned dose, rounds 1-5: specification
+# Learned dose, rounds 1-6: specification
 
 This file is the contract between the C++ operator (`host1d/ldo1d.hpp`, `host1d/ldo_net.hpp`, `host1d/main_ldo1d.cpp`)
 and the differentiable JAX twin (`learned/twin.py`). Both must implement exactly what is written here; the golden test
@@ -12,7 +12,8 @@ feature `x8` (section 2), and a level mapping that acts at rest as well: first l
 then, for the networks of the round, as a floor on the dissipation with a gate that removes the network's deviation
 from the corner where the density profile is resolved (section 15), the floor in units of the Courant number of
 the fastest gas nearby (section 16); its host includes the relaxed FCT bounds. Round 5 gives the network a tenth
-input, the monotonicity feature `x9` (sections 2 and 17); the operator and its keys are those of round 4.
+input, the monotonicity feature `x9` (sections 2 and 17), and round 6 two more, the front features `x10` and `x11`
+(sections 2 and 18); the operator and its keys are those of round 4.
 Everything learned runs on the first-order host with the host fix
 (`ce=1 jacobi=1 warm=1 picard=3`) and its Mach guard (section 4), which is on by default with the host fix.
 
@@ -32,7 +33,7 @@ Face quantities (identical to the existing operator):
 
     smax = max(|u_1|, |u_2|, SMALL),   lam = dt/dx,   nu = lam * smax
 
-## 2. Features `x[0..7]`, `x[8]` (round 4) and `x[9]` (round 5)
+## 2. Features `x[0..7]`, `x[8]` (round 4), `x[9]` (round 5) and `x[10]`, `x[11]` (round 6)
 
     x0 = min(nu, 1)
     x1 = clamp(lam * (u_2 - u_1), -1, 1)                 compression (< 0) / expansion (> 0) per step
@@ -103,7 +104,7 @@ the stencil cells of section 1, `v_m = v(f-3)`, `v_4 = v(f+2)`):
 
 ### Monotonicity feature `x9` (round 5)
 
-Evaluated only for a network with 10 inputs (section 3). Every feature above reads at most the six cells
+Evaluated only for a network with 10 or 12 inputs (section 3). Every feature above reads at most the six cells
 `f-3 .. f+2`. On them the flank of a pulse a dozen cells wide and a contact between two plateaus look alike (the
 same jump, the same smoothness, `x8` near 1), and the two want different doses (section 17). `x9` says whether the
 density is monotone over the faces within `W = 8` faces of the face (C++ `kX9Window`, twin `X9_W`). With
@@ -132,6 +133,47 @@ the net change of the density over the 17 faces as a fraction of its total varia
   of the numerator).
 - **No derivative.** The twin evaluates `x9` under `stop_gradient`, as `x8`.
 
+### Front features `x10`, `x11` (round 6)
+
+Evaluated only for a network with 12 inputs (section 3). `x4` and `x5` say on which side of a face the density
+flattens out. At the feet of an isolated front that is what a graded dispersion dose needs (section 18); next to
+an extremum, on a wave and behind a shock the same values mean something else, and the grading is wrong there.
+`x10` and `x11` are the departures of the two smoothness values from 1, kept at the faces of a monotone density
+front in a gas that moves as a whole and set to zero elsewhere. With `x9` as above, `W = 8` and the velocities
+`u_c` on the cells `f-W-1 .. f+W` of the `x9` window (through `Ext`):
+
+    ramp = clamp(10 (x9 - 0.8), 0, 1)                        kX10Slope, kX10Lo (twin X10_SLOPE, X10_LO)
+    cu   = clamp(1 - 100 (lam (max u_c - min u_c)), 0, 1)    kX10Flow (twin X10_FLOW)
+    m    = ramp * cu                                         ldo1d::face_front_mask, twin.front_mask
+    x10  = m (1 - x5)                                        downwind foot
+    x11  = m (1 - x4)                                        upwind foot
+
+- **Values.** Both lie in [0, 2] (`x4`, `x5` in [-1, 1]). They are 0 where the density is smooth on both sides
+  (`x4 = x5 = 1`: inside a smeared front, on a ramp), 1 where the density is flat on that side, and up to 2 where
+  its differences change sign there while `x9` stays above 0.8 (a ripple at the foot of a front that is small
+  against its jump).
+- **A front in a uniform flow.** `m = 1` (to `1e-5` for a jump of order 1). At the downwind foot of a smeared front
+  the density is flat ahead and `(x10, x11)` is about `(1, 0)`; at the upwind foot `(0, 1)`; inside `(0, 0)`; on the
+  two plateaus within 8 faces of the front `(1, 1)`, where the density has no difference for the dose to act on. A
+  jump between two constant states gives `(1, 1)` at the 17 faces within 8 faces of it and 0 at every other face.
+- **The two factors of the mask.** `ramp` is 0 where the non-monotone part of the density over the window is a
+  fifth of its total variation or more (`x9 <= 0.8`; with the numbers of the `x9` paragraph: the faces within 6
+  faces of the peak of a Gaussian pulse up to 5 cells wide, every face of a wave of 25 cells per wavelength or
+  fewer, both edges of a box of up to 8 cells) and on a constant state (`x9 = 0`); it is 1 from `x9 = 0.9` on. `cu`
+  is 1 where the 18 cells move at one speed, 1/2 where `lam` times their velocity range is 0.005, and 0 from 0.01
+  on: within 8 faces of a shock, in a rarefaction and in an acoustic wave of that strength. A density jump whose
+  two sides move at speeds that differ by `lam du` = 0.002, 0.005, 0.025 has `m` = 0.8, 0.5, 0 at its 17 faces.
+- **Resolved waves.** On the monotone flanks of a density wave carried by a uniform flow `m = 1` and the features
+  are the curvature terms `1 - x5`, `1 - x4`: at most 0.018 on a wave of 200 cells per wavelength and amplitude
+  0.3, 0.005 at 32 cells per wavelength (where `m > 0` on 20 of 65 faces). The gate of section 15 removes the
+  network's deviation from the corner there in any case.
+- **Boundaries.** As `x9`: periodic modulo `N`; transmissive: the window ends at the boundary.
+- **Invariances.** Dimensionless; invariant under `rho -> c rho`; the mask depends on the velocity through
+  differences only; mirror symmetric bit for bit (`x -> -x`, `u -> -u` maps `max u` to `-min u`, so the range is
+  the same number, and leaves `x4`, `x5` and `x9` unchanged; the loop pairs the cells `f-1-k` and `f+k`).
+- **Derivative.** The twin evaluates `m` under `stop_gradient` (a switch, as `x8` and `x9`); the factors `1 - x5`
+  and `1 - x4` are differentiated as `x4` and `x5` are.
+
 ## 3. Network
 
 Layers `(W_l, b_l)`, `l = 0..L-1`, `W_l` of shape `(n_in, n_out)`:
@@ -139,8 +181,10 @@ Layers `(W_l, b_l)`, `l = 0..L-1`, `W_l` of shape `(n_in, n_out)`:
     h_0 = x,   h_{l+1}[k] = tanh(b_l[k] + sum_m h_l[m] W_l[m][k])  (l < L-1),   z = b_{L-1} + h_{L-1} W_{L-1}
 
 Default sizes 8-32-32-2 (1410 parameters); round 4: 9-32-32-2 (1442 parameters, `netio.SIZES9`); round 5: 10-32-32-2
-(1474 parameters, `netio.SIZES10`). The number of inputs of the network decides which features are evaluated (8:
-`x0..x7`; 9: with `x8`; 10: with `x8` and `x9`), in the C++ and in the twin; any other number of inputs is refused. C++ accumulates `b[k]` first, then `m = 0, 1, ...` in order (as in
+(1474 parameters, `netio.SIZES10`); round 6: 12-32-32-2 (1538 parameters, `netio.SIZES12`). The number of inputs of
+the network decides which features are evaluated (8: `x0..x7`; 9: with `x8`; 10: with `x8` and `x9`; 12: with `x8`
+to `x11`), in the C++ and in the twin; any other number of inputs is refused. C++ accumulates `b[k]` first, then
+`m = 0, 1, ...` in order (as in
 `mec_correction.hpp`). The twin may use `jnp.dot` (round-off level differences are expected and allowed).
 
 ## 4. Output mapping (always inside the admissible set)
@@ -263,9 +307,9 @@ anything but blank lines after the last layer.
   section 4; ignored with a warning for `dose=net`); `dump=<file>`: per-face records of the LAST step, `N+1` records
   of 15 doubles: `f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu` (raw native float64, no header; N = number of cells,
   `2 N` for blast; `a` clamped to [-1, 1]); with a 9-input network 16 doubles, `x8` appended; with a 10-input
-  network 17, `x8` and `x9`;
+  network 17, `x8` and `x9`; with a 12-input network 19, `x8` to `x11`;
   `mguard=0|1` (Mach guard, section 4.1). Refused configurations: section 4.1. A weights file whose network does not
-  have 8, 9 or 10 inputs and 2 outputs is refused with exit status 1, like an unreadable or malformed file.
+  have 8, 9, 10 or 12 inputs and 2 outputs is refused with exit status 1, like an unreadable or malformed file.
 * Keys of the golden test (they change no result): `startup=<n>` (startup steps, default 5); `trace=<file>`: the
   state before every step and after the last one, records of `3 + 4 N` doubles `steps t dt rho q E p` (the last
   record holds the final state and `dt = 0`); test `wave` (entropy wave on [0, 1], periodic, eps = 1:
@@ -297,8 +341,8 @@ anything but blank lines after the last layer.
   used as the first Picard iterate, exactly as `State::p`).
 * `run`: replicates `ldo1d::run` (acoustic CFL for the first `startup` steps, `dt = min(cfl dx / spd, T - t)`, the
   Mach guard of section 4.1, loop while `t < T - 1e-13`) and the `Stats` of section 6; refuses what section 4.1
-  refuses (`Opts` validation; `cfl` outside (0, 1]); checks the network shapes (8, 9 or 10 inputs, 2 outputs, consistent
-  layers).
+  refuses (`Opts` validation; `cfl` outside (0, 1]); checks the network shapes (8, 9, 10 or 12 inputs, 2 outputs,
+  consistent layers).
 * Training rollout: `lax.scan` over a fixed maximum number of steps (static; a rollout stops there even if t < T:
   check `reached(t, consts)`, size it with `steps_needed()`, bucket problems by step count, since masked steps cost as
   much as active ones), steps with `t >= T` masked (identity, with the safe dummy `dt = min(cfl dx / max(|u| + c),
@@ -1114,7 +1158,7 @@ may differ from it in the last place).
 ### Gate (`gate8=<g>`)
 
 Key `gate8=<g>`: C++ `Params::gate8`, twin `Opts.gate8`; default 0, no gate. It applies to `dose=net` with `map2`,
-`map3` or `map4` and a network with `x8` (9 or 10 inputs). With `x8` the resolution feature of section 2 and
+`map3` or `map4` and a network with `x8` (9, 10 or 12 inputs). With `x8` the resolution feature of section 2 and
 `(z0, z1)` the network outputs:
 
     g8 = min(1, x8 / g)
@@ -1375,6 +1419,11 @@ round-3 `s2` only where the density is monotone over the faces within 8 faces an
 contact gain of round 3 and the pulse gain of round 4 at once on the training objective (twin; ROUND4.md, section 5).
 Round 5 gives the network the indicator that separates the two, `x9` of section 2, and nothing else.
 
+(Corrected after round 5, ROUND5.md: the round-3 policy at a contact is not an `s2` well above the corner. On the
+steep faces of the front its `s2` is lower than round 4's; what carries the gain is a grading of `s2` across the
+front, high at the downwind foot and low at the upwind foot. Round 5's networks did not learn it from `x9`; section
+18.)
+
 - **Operator.** No new key. A 10-input network gets `x8` and `x9` (section 3); the mapping, the gate and the floor
   are those of the round-4 networks, `map4=1 gate8=0.4 floornu=1 floorw=4 floordu=1` on the round-4 host
   (`fctrelax=0.25`). `x9` enters the dose only through the network: the gate still reads `x8` alone, and the
@@ -1403,3 +1452,48 @@ Round 5 gives the network the indicator that separates the two, `x9` of section 
   within 7 faces of an extremum, below 0.2 on 8 cells per wavelength. The dumped `(a, s2)` against `netio.forward`
   on `x0..x9`, the gate and the mapping of section 15. S2MAX reproduced by the 10-input corner network (1e-12). A
   widened 9-input network writes the 9-input network's output file. An 11-input network is refused with status 1.
+
+## 18. The front features in the network (round 6)
+
+The gain of round 3 on isolated contacts is a grading of `s2` across the front (ROUND5.md): above the corner at
+the downwind foot, where the density flattens out ahead of the front (`x5` small), below it at the upwind foot
+(`x4` small), about the corner inside. The round-3 network reads the grading off `x4` and `x5`. Every training on
+the round-4 host (relaxed FCT bounds) removed it (runs r3x, r4h, r5h), with or without `x9` among the inputs; why
+is not measured (ROUND5.md, section 6). Added by hand at the faces of isolated fronts only, to the dose of a
+round-5 network,
+
+    s2 / (1 - x0^2)  +=  0.5 (1 - x5) - 0.35 (1 - x4)      where x9 >= 0.9 and lam (max u - min u) < 1e-3 over the window
+
+takes the three contacts of the selection set from 0.89-0.91 to 0.75-0.76 of S2MAX's error and changes none of
+the other 14 problems by more than 0.9 % (twin; ROUND5.md). Round 6 gives the network the two terms of that rule
+as inputs, `x10` and `x11` of section 2, with a continuous mask in place of the two thresholds, and nothing else:
+the grading is then a linear function of the inputs that vanishes away from such fronts.
+
+- **Operator.** No new key. A 12-input network gets `x8` to `x11` (section 3); the mapping, the gate and the floor
+  are those of the round-4 networks, `map4=1 gate8=0.4 floornu=1 floorw=4 floordu=1` on the round-4 host
+  (`fctrelax=0.25`). `x10` and `x11` enter the dose only through the network; the guarantees of sections 12 to 16
+  hold for any network outputs, hence for any input.
+- **A 10-input network in 12 inputs.** Two rows of zeros appended to `W_0` (`netio.widen`) give a 12-input network
+  with the outputs of the 10-input one bit for bit.
+- **Twin.** `twin.front_mask(x9, uc, lam, ix)` (the same operations in the same order as `ldo1d::face_front_mask`);
+  `features(..., n_feat=12)`; the dump of a 12-input network has the fields `DUMP_FIELDS12`. `netio.SIZES12`, and
+  `netio.init_lw12(seed)`: the 10-input initial network of the same seed with two more rows of `W_0` from a stream
+  of their own.
+- **Training.** `train.py --round 6`: round 5 with `--features 12`.
+
+### Tests
+
+- **Golden test (part 12).** A random 12-input network on the tests of part 11 and on rpcontact, and the 12-input
+  corner network on sod and smooth, with the keys above: teacher forcing and the 19-field dump as in part 2. On the
+  last step of every case, `x10` and `x11` of the C++ dump against an independent numpy evaluation on the C++ state
+  before that step, and the twin's mask against the numpy mask (1e-12); the cases must hold faces with a nonzero
+  front feature. The mask mirrored bit for bit (periodic and transmissive). The corner network against S2MAX
+  (1e-9). Networks with 11 and 13 inputs are refused by both; a 10-input network with two zero rows gives the
+  10-input network's C++ output file, and the twin's one-step dump to 1e-12.
+- **verify_prototype (check 15).** Two random 12-input networks on the cases of check 10: the checks of 11a. The
+  dumped `x10`, `x11` of initial states after one step of a given `lam` against an independent numpy
+  implementation: density waves in a uniform flow, jumps at rest, and density jumps whose sides move apart by
+  `lam du` = 0.002, 0.005, 0.025 (mask 0.8, 0.5, 0); on a single jump in a gas that moves as a whole both are 1 at
+  the 17 faces within 8 of it and 0 elsewhere. The dumped `(a, s2)` against `netio.forward` on `x0..x11`, the gate
+  and the mapping of section 15. S2MAX reproduced by the 12-input corner network (1e-12). A widened 10-input
+  network writes the 10-input network's output file. Networks with 11 and 13 inputs are refused with status 1.

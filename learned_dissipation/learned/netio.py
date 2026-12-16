@@ -8,6 +8,7 @@ Hidden layers use tanh, the last layer is linear: h_{l+1} = tanh(h_l @ W_l + b_l
     init_lw(sizes, seed)          small random weights, output biases (-2.5, 0): a ~ -0.99, s2 ~ 0 (close to LW-FCT)
     init_lw9(seed)                the same for the 9-input network of round 4 (SIZES9)
     init_lw10(seed)               the same for the 10-input network of round 5 (SIZES10)
+    init_lw12(seed)               the same for the 12-input network of round 6 (SIZES12)
     widen(layers, n_in)           a network with zero rows appended to W_0 (more inputs, the same function)
     init_random(sizes, seed, ...) larger random weights for tests (outputs spread over their whole range)
     forward(x, layers)            numpy reference forward pass, x of shape (..., n_in)
@@ -186,6 +187,19 @@ def init_lw10(seed=0, gain=0.5, out_bias=(-2.5, 0.0), out_gain=0.05):
     W0, b0 = layers[0]
     row = np.random.default_rng([seed, 10]).normal(0.0, gain / np.sqrt(SIZES[0]), size=(1, W0.shape[1]))
     layers[0] = (np.vstack([W0, row]), b0)
+    return layers
+
+
+SIZES12 = (12, 32, 32, 2)   # round 6: with x8, x9 and the front features x10, x11 (SPEC section 2)
+
+
+def init_lw12(seed=0, gain=0.5, out_bias=(-2.5, 0.0), out_gain=0.05):
+    """init_lw for the 12-input network: the 10-input network of the same seed (init_lw10) with two more rows of W_0,
+    the weights of x10 and x11, drawn from a stream of their own."""
+    layers = init_lw10(seed, gain, out_bias, out_gain)
+    W0, b0 = layers[0]
+    rows = np.random.default_rng([seed, 12]).normal(0.0, gain / np.sqrt(SIZES[0]), size=(2, W0.shape[1]))
+    layers[0] = (np.vstack([W0, rows]), b0)
     return layers
 
 

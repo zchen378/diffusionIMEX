@@ -6,10 +6,10 @@
         --only <s,...>   run only the cases whose label contains one of the substrings (the LeBlanc check of part 7:
                          label 'leblanc cfl=0.9 N=400 host pos'; part 8: e.g. 'map2', 's2f=', 'netcorner'; part 9:
                          'fctrelax'; part 10: 'net9', 'netcorner9', 'map3', 'map4'; part 11: 'net10',
-                         'netcorner10')
+                         'netcorner10'; part 12: 'net12', 'netcorner12')
         --skip <part,..> skip parts: cases, upstream, pos (part 7, LeBlanc included), map2 (part 8), relax (part 9),
-                         round4 (part 10), round5 (part 11), fourier, matrix, grad (part 5 with 5b and 5c, the
-                         clamp_grad and floor_pass checks), bench
+                         round4 (part 10), round5 (part 11), round6 (part 12), fourier, matrix, grad (part 5 with 5b
+                         and 5c, the clamp_grad and floor_pass checks), bench
         --json <file>    where to write every number (default build/golden/golden_results.json)
         --workers <n>    parallel C++ runs (default 3)
 
@@ -292,6 +292,9 @@ def relmax(a, b):
 # ------------------------------------------------------------------------------------------------------------------
 # C++ runs
 # ------------------------------------------------------------------------------------------------------------------
+DUMP_NAMES = {len(f): f for f in (T.DUMP_FIELDS, T.DUMP_FIELDS9, T.DUMP_FIELDS10, T.DUMP_FIELDS12)}   # by record size
+
+
 def cpp_run(test, N, keys, tag, trace=False, dump=False, timeout=600):
     out = os.path.join(OUT, f"{tag}.bin")
     args = [BIN, test, str(N), "ldo", *keys, f"out={out}"]
@@ -325,11 +328,11 @@ def cpp_run(test, N, keys, tag, trace=False, dump=False, timeout=600):
     if trace:
         R = np.fromfile(os.path.join(OUT, tag + ".trace")).reshape(-1, 3 + 4 * n)
         d["trace"] = dict(steps=R[:, 0].astype(np.int64), t=R[:, 1], dt=R[:, 2], S=R[:, 3:].reshape(-1, 4, n))
-    if dump:   # 15 doubles per face; 16 with a 9-input network (x8 appended), 17 with a 10-input one (x8 and x9;
-        # SPEC section 8)
+    if dump:   # 15 doubles per face; 16 with a 9-input network (x8 appended), 17 with a 10-input one (x8 and x9),
+        # 19 with a 12-input one (x8..x11; SPEC section 8)
         raw = np.fromfile(os.path.join(OUT, tag + ".dump"))
         nrec = raw.size // (n + 1)
-        if raw.size != (n + 1) * nrec or nrec not in (len(T.DUMP_FIELDS), len(T.DUMP_FIELDS9), len(T.DUMP_FIELDS10)):
+        if raw.size != (n + 1) * nrec or nrec not in DUMP_NAMES:
             raise RuntimeError(f"{tag}: a dump of {raw.size} doubles for {n + 1} faces")
         d["dump"] = raw.reshape(-1, nrec)
     return d
@@ -377,6 +380,12 @@ def net_files():
     fn = os.path.join(OUT, "net_corner10.txt")   # part 11: the corner with 10 inputs (label 'netcorner10')
     netio.save(fn, netio.init_lw10(**CORNER2))
     files["corner10"] = fn
+    fn = os.path.join(OUT, "net_random12.txt")   # part 12: a random 12-input network (x8..x11; label 'net12')
+    netio.save(fn, netio.init_random(sizes=netio.SIZES12, seed=1))
+    files[12] = fn
+    fn = os.path.join(OUT, "net_corner12.txt")   # part 12: the corner with 12 inputs (label 'netcorner12')
+    netio.save(fn, netio.init_lw12(**CORNER2))
+    files["corner12"] = fn
     return files
 
 
@@ -698,6 +707,153 @@ def round5_refusals():
                 passed=bool(good))
 
 
+ROUND6_TESTS = ROUND4D_TESTS + (("rpcontact", "rpcontact", (), None),)
+
+
+def round6_list(nets):
+    """Part 12 (SPEC sections 2 and 18): the random 12-input network on the tests of part 11 and on rpcontact (a
+    contact at rest between two states: the front features x10, x11 are nonzero on contact, rpcontact and at the
+    contact of sod, lax and toro3) and the 12-input corner network on sod and smooth, with the keys of the round-4
+    networks (ROUND4E_KEYS) on their host."""
+    cases = []
+    for name, test, extra, cfl in ROUND6_TESTS:
+        for net in (12, "corner12"):
+            if net == "corner12" and test not in ("sod", "smooth"):
+                continue
+            c = make_case(test, 200, ["dose=net"] + ROUND4E_KEYS, True, cfl=cfl, net=net, nets=nets, extra=extra,
+                          name=name, pos="fix2")
+            c.update(round4=net, round6=True)
+            cases.append(c)
+    return cases
+
+
+def front_numpy(rho, q, lam, x4, x5, periodic):
+    """x10, x11 of SPEC section 2 at every face and their common factor m, written independently of both
+    implementations: m = clamp(10 (x9 - 0.8), 0, 1) clamp(1 - 100 lam (max u - min u), 0, 1) with x9 (x9_numpy) and the
+    velocity range over the cells f-9..f+8 (periodic: modulo N; else the boundary cell repeated), x10 = m (1 - x5),
+    x11 = m (1 - x4) with the features x4, x5 given (those of the C++ dump, which part (c) of the case checks)."""
+    n, W = len(rho), T.X9_W
+    u = q / np.maximum(rho, T.RHO_MIN)
+    x9 = x9_numpy(rho, periodic)
+    m = np.zeros(n + 1)
+    for f in range(n + 1):
+        idx = [(c % n) if periodic else min(max(c, 0), n - 1) for c in range(f - W - 1, f + W + 1)]
+        du = float(u[idx].max() - u[idx].min())
+        m[f] = min(1.0, max(0.0, 10.0 * (x9[f] - 0.8))) * min(1.0, max(0.0, 1.0 - 100.0 * (lam * du)))
+    return m, m * (1.0 - x5), m * (1.0 - x4)
+
+
+def front_checks(rows):
+    """Part 12b: on the last step of every case of part 12, x10 and x11 of the C++ dump (19 fields) against
+    front_numpy on the C++ state before that step, 1e-12, and the twin's front_mask on the same state against the
+    numpy mask, 1e-12 (the twin's x10, x11 against the dump: part (c) of the case, 1e-10); the number of faces with a
+    nonzero front feature (the check is empty on a test without any); and the mask mirrored (the twin on random
+    monotone densities with nearly uniform velocities and on their mirror images, bit for bit, with both boundary
+    conditions; some of the values must lie strictly between 0 and 1)."""
+    out, ok = [], True
+    i4, i5 = T.DUMP_FIELDS12.index("x4"), T.DUMP_FIELDS12.index("x5")
+    i9, i10, i11 = (T.DUMP_FIELDS12.index(k) for k in ("x9", "x10", "x11"))
+    active = 0
+    for r in rows:
+        fr = r.pop("_front", None)
+        if fr is None:
+            continue
+        D, S = fr["D"], fr["S"]
+        lam = fr["dt"] / fr["dx"]
+        rho, q = S[0], S[1]
+        m, x10, x11 = front_numpy(rho, q, lam, D[:, i4], D[:, i5], fr["periodic"])
+        ec = float(max(np.max(np.abs(D[:, i10] - x10)), np.max(np.abs(D[:, i11] - x11))))
+        rc = jnp.asarray(np.maximum(rho, T.RHO_MIN))
+        ix = T._indices(len(rho), fr["bc"])
+        mt = np.asarray(T.front_mask(T.monotonicity(rc, ix), jnp.asarray(q) / rc, lam, ix))
+        et = float(np.max(np.abs(mt - m)))
+        nz = int(np.sum((D[:, i10] != 0.0) | (D[:, i11] != 0.0)))
+        active += nz
+        good = D.shape[1] == len(T.DUMP_FIELDS12) and ec <= 1e-12 and et <= 1e-12
+        ok &= good
+        out.append(dict(label=r["label"], faces=int(D.shape[0]), nonzero=nz, mask_max=float(m.max()),
+                        x10_max=float(np.max(np.abs(D[:, i10]))), x11_max=float(np.max(np.abs(D[:, i11]))),
+                        err_cpp=ec, err_twin_mask=et, passed=good))
+        print(f"  {r['label']:42s} faces with a nonzero front feature {nz:3d} of {D.shape[0]}, max |x10| "
+              f"{np.max(np.abs(D[:, i10])):.3f}, |x11| {np.max(np.abs(D[:, i11])):.3f}; C++ vs numpy {ec:.1e}, "
+              f"twin mask vs numpy {et:.1e}: {'PASS' if good else 'FAIL'}")
+    some = active > 0
+    ok &= some
+    print(f"  faces with a nonzero front feature over all cases: {active}: {'PASS' if some else 'FAIL (empty check)'}")
+    mirror, partial = True, 0
+    for bc in ("periodic", "transmissive"):
+        for n in (97, 16, 40):
+            rng = np.random.default_rng([6, n])
+            v = 1.0 + np.sort(rng.uniform(size=n))             # monotone: x9 = 1 away from the periodic wrap (with
+            #                                                    16 periodic cells every window holds the wrap: m = 0)
+            u = 0.3 + 2e-3 * rng.uniform(size=n)               # lam (max u - min u) of the order of 1 / X10_FLOW
+            ix = T._indices(n, bc)
+            vm, um = jnp.asarray(v[::-1].copy()), jnp.asarray(-u[::-1])
+            a = np.asarray(T.front_mask(T.monotonicity(jnp.asarray(v), ix), jnp.asarray(u), 2.0, ix))
+            b = np.asarray(T.front_mask(T.monotonicity(vm, ix), um, 2.0, ix))
+            mirror &= bool(np.array_equal(a, b[::-1]))
+            partial += int(np.sum((a > 0.0) & (a < 1.0)))
+    mirror &= partial > 0
+    ok &= mirror
+    print(f"  the front mask of random monotone densities with a nearly uniform velocity and of their mirror "
+          f"images agree bit for bit (periodic and transmissive, 97, 16 and 40 cells; {partial} of the values lie "
+          f"strictly between 0 and 1): {'PASS' if mirror else 'FAIL'}")
+    return dict(rows=out, active=active, mirror=mirror, mirror_partial=partial, passed=bool(ok))
+
+
+def round6_refusals():
+    """Part 12d: networks with 11 and 13 inputs are refused by both implementations (C++: main_ldo1d exits with status
+    1; twin: ValueError from check_net) and the 12-input network runs; and the 10-input random network with two rows
+    of zeros appended to W_0 (netio.widen) gives the result of the 10-input network: the C++ output file bit for bit
+    (a product with a zero weight adds an exact zero), the twin's dump of one step from the initial data to 1e-12 (on
+    contact, where x10 and x11 are nonzero; infinity if they were not)."""
+    nets = net_files()
+    out = f"out={os.path.join(OUT, 'refused6.bin')}"
+    base = [BIN, "sod", "50", "ldo", "dose=net"] + ROUND4E_KEYS + FIX2 + [out]
+    status, twin_ref = {}, {}
+    for n in (11, 13):
+        fn = os.path.join(OUT, f"net_random{n}.txt")
+        netio.save(fn, netio.init_random(sizes=(n, 32, 32, 2), seed=1))
+        r = subprocess.run(base + [f"weights={fn}"], capture_output=True, text=True)
+        status[n] = (r.returncode, "inputs" in r.stderr)
+        try:
+            T.check_net(T.as_params(netio.load(fn)))
+            twin_ref[n] = False
+        except ValueError:
+            twin_ref[n] = True
+    r12 = subprocess.run(base + [f"weights={nets[12]}"], capture_output=True, text=True)
+    try:
+        T.check_net(T.as_params(netio.load(nets[12])))
+        twin12 = True
+    except ValueError:
+        twin12 = False
+    refused = all(status[n] == (1, True) and twin_ref[n] for n in (11, 13)) and r12.returncode == 0 and twin12
+    print(f"  11 and 13 inputs: C++ status {status[11][0]} and {status[13][0]}, twin refuses: {twin_ref[11]} and "
+          f"{twin_ref[13]}; 12 inputs: C++ status {r12.returncode}, twin accepts: {twin12}: "
+          f"{'PASS' if refused else 'FAIL'}")
+    wide = os.path.join(OUT, "net_random10_wide12.txt")
+    netio.save(wide, netio.widen(netio.load(nets[10]), 12))
+    keys = ["dose=net"] + ROUND4E_KEYS + FIX2
+    a = cpp_run("contact", 200, keys + [f"weights={nets[10]}"], "zero6_net10", dump=True)
+    b = cpp_run("contact", 200, keys + [f"weights={wide}"], "zero6_wide12", dump=True)
+    n10 = len(T.DUMP_FIELDS10)
+    cpp_same = a["bytes"] == b["bytes"] and bool(np.array_equal(a["dump"], b["dump"][:, :n10]))
+    used = int(np.sum(b["dump"][:, n10:] != 0.0))
+    opts, over = T.parse_keys(keys)
+    S0, su = T.init_test("contact", 200, **over)
+    dt = T._dt_cfl(S0, su.consts, 10, opts, su.grid)      # a step after the startup steps, from the initial data
+    da = np.asarray(T.step(S0, dt, su.consts, su.grid, opts, T.load_net(nets[10]), steps=10, diag=True)[1])
+    db = np.asarray(T.step(S0, dt, su.consts, su.grid, opts, T.load_net(wide), steps=10, diag=True)[1])
+    et = float(np.max(np.abs(da - db[:, :n10]))) if np.any(db[:, n10:] != 0.0) else float("inf")
+    zero = cpp_same and used > 0 and et <= 1e-12
+    print(f"  net10 with two zero rows (12 inputs) on contact: C++ output and the first 17 dump fields bit for bit: "
+          f"{cpp_same}; nonzero x10, x11 entries in its dump: {used}; twin one-step dumps differ by {et:.1e}: "
+          f"{'PASS' if zero else 'FAIL'}")
+    return dict(cpp_status={n: status[n][0] for n in status}, twin_refuses=twin_ref, cpp_status_12=r12.returncode,
+                twin_accepts_12=twin12, zero_rows_cpp=cpp_same, zero_rows_nonzero=used, zero_rows_twin=et,
+                passed=bool(refused and zero))
+
+
 def x8_single_mode():
     """Part 10b: x8 of both implementations on a single Fourier mode (test wave, the dump of a one-step run, whose
     features are those of the initial data) against 1 + log2(sin^2(pi k / N)) / 10 clamped to [0, 1], at every face;
@@ -731,8 +887,8 @@ def x8_single_mode():
 def round4_corner(rows, corner="corner9"):
     """Part 10c: the 9-input corner network under map3, and under map4 with the gate, gives S2MAX on the round-4 host
     (C++ final states; the level is -1 and s2 the corner at every face, whatever x8), to 1e-9 on sod and smooth
-    (measured at round-off times the runs' sensitivity). Part 11c: the same for the 10-input corner network
-    (corner='corner10')."""
+    (measured at round-off times the runs' sensitivity). Parts 11c and 12c: the same for the 10-input and the
+    12-input corner network (corner='corner10', 'corner12')."""
     out, ok = [], True
     for r in rows:
         if r.get("round4") != corner:
@@ -1370,7 +1526,7 @@ def run_case(c, cpp, workers=3):
     tf = teacher_forcing(su, opts, params, base["trace"], TOL_STEP_RHO, tol_qep)
     D_cpp = base["dump"]
     D_tw, D_op = tf["dump_last"], tf["dump_op"]
-    dump_names = {len(f): f for f in (T.DUMP_FIELDS, T.DUMP_FIELDS9, T.DUMP_FIELDS10)}[D_cpp.shape[1]]   # (x8, x9 last)
+    dump_names = DUMP_NAMES[D_cpp.shape[1]]   # (the features beyond x7 last)
     if D_tw.shape != D_cpp.shape or D_op.shape != D_cpp.shape:
         raise RuntimeError(f"{c['label']}: dump shapes differ (C++ {D_cpp.shape}, twin {D_tw.shape}, {D_op.shape})")
     # jit dump: every field on every face, except the alpha-dependent fields on FMA-degenerate faces (jit and op-by-op
@@ -1458,6 +1614,9 @@ def run_case(c, cpp, workers=3):
     if c.get("round4"):        # part 10: the C++ final state, for the comparison of the corner network with S2MAX
         res["_states"] = dict(cpp={f: np.asarray(base[f]) for f in FIELDS})
         res["round4"] = c["round4"]
+    if c.get("round6"):        # part 12b: the C++ state before the last step, its dt and the C++ dump of that step
+        res["_front"] = dict(D=D_cpp, S=base["trace"]["S"][-2], dt=float(base["trace"]["dt"][-2]), dx=float(su.dx),
+                             periodic=su.bc == "periodic", bc=su.bc)
     return res
 
 
@@ -2536,8 +2695,9 @@ def main():
     relaxs = sel(relax_list(nets)) if "relax" not in skip else []
     r4s = sel(round4_list(nets)) if "round4" not in skip else []
     r5s = sel(round5_list(nets)) if "round5" not in skip else []
+    r6s = sel(round6_list(nets)) if "round6" not in skip else []
     tests = sorted({(c["test"], c["N"], tuple(sorted(T.parse_keys(c["phys"])[1].items())))
-                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s + r5s})
+                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s + r5s + r6s})
     init_rows = initial_data([(t, N, dict(over)) for t, N, over in tests] + [
         ("wave", 64, dict(k=3.0, amp=0.1)), ("wave", 32, dict(k=15.0, amp=1e-6, var="u", M=2.0)),
         ("wave", 32, dict(k=7.0, amp=-1e-7, var="p", M=0.01))])
@@ -2612,6 +2772,24 @@ def main():
         res["round5"] = rows
         ok &= (all(r["passed"] for r in rows) and res["x9"]["passed"] and res["round5_corner"]["passed"]
                and res["round5_refused"]["passed"])
+        release_compiled()
+    if r6s:
+        rows = run_cases(r6s, "12. round 6 (SPEC sections 2 and 18): the 12-input network net12 (features x8 to x11) "
+                              "and the 12-input corner network with the keys of the round-4 networks on the round-4 "
+                              "host", args.workers)
+        print("== 12b. the front features x10, x11 on the last step (C++ dump and the twin's mask against numpy) and "
+              "the mask mirrored ==")
+        res["front"] = front_checks(rows)
+        print("== 12c. the 12-input corner network against S2MAX (C++) ==")
+        res["round6_corner"] = round4_corner(rows, corner="corner12")
+        print("== 12d. networks with 11 and 13 inputs are refused; zero rows for x10, x11 change nothing ==")
+        res["round6_refused"] = round6_refusals()
+        for r in rows:
+            r.pop("_states", None)
+            r.pop("_front", None)
+        res["round6"] = rows
+        ok &= (all(r["passed"] for r in rows) and res["front"]["passed"] and res["round6_corner"]["passed"]
+               and res["round6_refused"]["passed"])
         release_compiled()
     if "fourier" not in skip:
         res["fourier"] = fourier_test(args.workers)

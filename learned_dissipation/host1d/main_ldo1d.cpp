@@ -6,8 +6,9 @@
 //       jacobi=0|1  warm=0|1  p2cap=0|1  picard=<n>  cfl=<C>  T=<t_end>  gtol=  grestart=  gmaxit=  out=<file>
 // keys of the learned dose (method ldo; learned/SPEC.md):
 //       weights=<file>  dose=net (required): network weights in the text format of learned/netio.py
-//                       (8 inputs, 9 with the resolution feature x8, 10 with x8 and the monotonicity feature x9;
-//                       2 outputs); the network gives the level a and the dispersion coefficient s2
+//                       (8 inputs, 9 with the resolution feature x8, 10 with x8 and the monotonicity feature x9,
+//                       12 with x8, x9 and the front features x10, x11; 2 outputs); the network gives the level a
+//                       and the dispersion coefficient s2
 //       s2=<value>      constant dispersion coefficient of the doses host|lw|lxf|const|ev, clamped per face into
 //                       [s2_lo, s2_hi] ([-3, 0.75 (1 - min(nu,1)^2)], or [-2, 0] with picard=2 and p2cap=1);
 //                       default 0 (no dispersion term, the results of the operator without the channel bit for bit);
@@ -40,7 +41,8 @@
 //                       S2MAX to round-off per step); refused with dose=net|ev, with s2=, with picard=2 and with closure=mk
 //       dump=<file>     per-face records of the last step: N+1 records of 15 doubles (raw native float64, no header),
 //                       f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu  (a = s2 = 0 if the last step is a startup step);
-//                       with a 9-input network 16 doubles, x8 appended; with a 10-input one 17, x8 and x9
+//                       with a 9-input network 16 doubles, x8 appended; with a 10-input one 17, x8 and x9; with
+//                       a 12-input one 19, x8..x11
 // keys of the golden test (method ldo; learned/golden_test.py), none of them changes a result:
 //       startup=<n>     number of startup steps (acoustic CFL and host dose; default 5, as upstream)
 //       trace=<file>    the state before every step and after the last one (raw native float64, no header):
@@ -324,9 +326,9 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "%s\n", e.what());
                 return 1;
             }
-            if (net.n_in < ldo1d::kFeatures || net.n_in > ldo1d::kFeaturesMax || net.n_out != 2) {
-                std::fprintf(stderr, "%s: the network must have %d to %d inputs and 2 outputs (has %d and %d)\n",
-                             kv["weights"].c_str(), ldo1d::kFeatures, ldo1d::kFeaturesMax, net.n_in, net.n_out);
+            if (!ldo1d::valid_inputs(net.n_in) || net.n_out != 2) {
+                std::fprintf(stderr, "%s: the network must have 8, 9, 10 or 12 inputs and 2 outputs (has %d and %d)\n",
+                             kv["weights"].c_str(), net.n_in, net.n_out);
                 return 1;
             }
             P.net = &net;
