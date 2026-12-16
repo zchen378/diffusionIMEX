@@ -15,6 +15,56 @@ Round 7 measures the loop, tries the candidates that could cut it, and changes t
   round 6's.
 - **Weights, configurations and logs** of every run reported here: `learned/weights/round7/`.
 
+## Two notes added after the first version
+
+**Corrections.** An independent check of this text against the data found no wrong number in the result blocks
+of the Summary, in the table of section 9 or in the tables of sections 5 to 7. It found statements of the text
+that the data do not carry. They are corrected in place:
+- the gain on the periodic pools without retraining: 5.5 to 6.3 % for the round-6 networks; the 5 to 7 % are
+  the distilled networks' (Summary, sections 5.3 and 9);
+- the numbers of section 2.3 at the last full step;
+- the mean of `x8` on the waves run: within 0.011 of the profile's own value at cfl 0.1 and within 0.014 at cfl
+  0.9 (sections 7.5, 8 and 9);
+- the smooth test at cfl 0.95 and N = 100 among the runs that are behind the gate alone (Summary);
+- which runs of round 6 are above S2MAX (section 7.3), and the two runs of Sod and TwoRare that are below it
+  (Summary, sections 7.3 and 8);
+- the round-6 networks under the window gate at cfl 0.9: at most 0.8 % above S2MAX, not without loss (section 9);
+- single digits and references in sections 3.2, 5.1, 6.3, 7.1, 7.5 and 9, and wording where a mean could be
+  read as a statement about every network or every range.
+
+**Round 8: the startup steps, and what they do to the cells at cfl 0.9.** In every run of this file the first
+five steps take the host's dose (upwind) at the acoustic time step (`SPEC.md`, section 4). Round 8 measured
+what that costs on a resolved entropy wave at `eps = 1` (`SPEC.md`, section 20): with the corner in those five
+steps S2MAX's error at T = 1 and cfl 0.9 is lower by 91, 83, 66 and 40 % at 200, 100, 50 and 25 cells per
+wavelength (by 57 to 2 % at cfl 0.5, by 7 % or less at cfl 0.1). At cfl 0.9 a ratio to S2MAX at T = 1
+therefore compares mostly the same five steps. The three cells that this file reports above S2MAX are that
+effect (C++, N = 200, `eps = 1`, cfl 0.9; `sdose=1` is round 8's key for the operator's dose from the first
+step, set for the network and for S2MAX):
+
+| `L1 / L1(S2MAX)` | 66.7 cells | 50 cells | 33.3 cells |
+|---|---|---|---|
+| r7d / r7ds1 / r7ds2, T = 1 (the runs of this file) | 1.007 / 1.007 / 1.007 | 1.020 / 1.020 / 1.017 | 1.029 / 1.030 / 1.022 |
+| T = 4 | 0.960 / 0.961 / 0.960 | 0.919 / 0.925 / 0.923 | 0.799 / 0.801 / 0.799 |
+| T = 16 | 0.845 / 0.837 / 0.838 | 0.743 / 0.735 / 0.731 | 0.572 / 0.550 / 0.531 |
+| T = 1, `sdose=1` | 0.812 / 0.802 / 0.808 | 0.678 / 0.674 / 0.675 | 0.531 / 0.530 / 0.531 |
+| T = 4, `sdose=1` | 0.815 / 0.798 / 0.806 | 0.684 / 0.662 / 0.662 | 0.522 / 0.502 / 0.502 |
+| r6d / r6ds1 / r6ds2 under the window gate, T = 1 | 0.999 / 1.001 / 1.003 | 0.999 / 1.004 / 1.007 | 0.981 / 0.992 / 0.998 |
+| the same, T = 1, `sdose=1` | 0.903 / 0.891 / 0.867 | 0.815 / 0.796 / 0.768 | 0.667 / 0.640 / 0.606 |
+
+- **The `s2` that the training raised at cfl 0.9 is a gain.** With the dose from the first step the networks of
+  round 7 are at 0.802-0.812, 0.674-0.678 and 0.530-0.531 of S2MAX's error in the three cells, ahead of the
+  round-6 networks under the same gate (0.867-0.903, 0.768-0.815, 0.606-0.667); with the startup steps left in,
+  the ratio falls below 1 as the run gets longer.
+- **What to read differently below.** "Losses that came with the training ... at cfl 0.9" (Summary), "three
+  cells are above S2MAX" and "that loss is in the `s2` channel" (section 7.5), "it added losses" (section 8) and
+  the first open point of section 9 describe runs to T = 1 with the host's dose in the first five steps. The
+  measurements themselves stand. The losses at cfl 0.5 (33 and 25 cells per wavelength) and on RP0 were not
+  measured again with the dose from the first step.
+- **The scan of constant controls in section 9** has the same origin at cfl 0.9: there the best constant is the
+  corner down to 50 cells per wavelength only because of the five steps. With the dose from the first step the
+  best constant of the scan is `v = 0.80` at 200 and 100 cells per wavelength (0.877 and 0.811 of S2MAX's
+  error), 0.85 at 50 (0.658) and 0.90 at 25 (0.458).
+
 ## Summary
 
 - **The failure is a band of resolutions, not a cell (section 1).** At cfl 0.1 every round-6 network is worse
@@ -22,55 +72,61 @@ Round 7 measures the loop, tries the candidates that could cut it, and changes t
   (1.38-1.43 at T = 4).
 - **The loop (section 2).** `x8` divides third and fourth differences of the density by first and second ones,
   and near an extremum of a resolved wave the divisor is nine times smaller than at mid-slope. At 100 cells per
-  wavelength the gate passes 0.4 % of the network's output; the grid-scale difference that makes (2e-4 of the
-  amplitude after 103 steps) raises `x8` from 0.0015 to 0.31 at faces next to the extrema, where the gate then
-  passes 77 %. The open region spreads to 44-48 of 200 faces. The dose becomes a pattern locked to the wave
-  (wavenumbers 2k, 4k) and adds the harmonics 3k and 5k to the error.
+  wavelength the gate passes 0.4 % of the network's output; the grid-scale difference that makes (6.6e-5 of the
+  amplitude after 43 steps, 2e-4 after 103) raises `x8` from 0.0015 to 0.31 at faces next to the extrema, where
+  the gate then passes 77 %. The open region spreads to 44-48 of 200 faces. The dose becomes a pattern locked to
+  the wave (wavenumbers 2k, 4k) and adds the harmonics 3k and 5k to the error.
 - **What cuts it (section 3).** A gate of the face's own `x8` moves the failure, whatever its shape: a dead zone,
   round 4's proposal, to where the gate starts (1.09 to 1.14), the square to 66.7 cells per wavelength (1.31).
   The mean of `x8` over the faces within 8 faces cuts it: `x8` stays at the profile's own value to T = 4, and the
   gains from 66.7 cells per wavelength down stay.
 - **The gate on a window (section 4).** `gate8win=8`. A single mode sees the gate of round 4; the gate cannot
-  change by more than 0.147 from a face to the next; the guarantees are unchanged. In both implementations, with
-  tests (`golden_test.py`, part 13; `verify_prototype.py`, check 16).
+  change by more than 0.147 from a face to the next (0.25 where a boundary cuts the window); the guarantees are
+  unchanged. In both implementations, with tests (`golden_test.py`, part 13; `verify_prototype.py`, check 16).
 - **The gate alone (section 5): the round-6 networks, not retrained, with the window gate.**
   - The failing cell is at 0.997 for each network (gate of round 4: 1.47-1.51), and no point of a scan from 44 to
     100 cells per wavelength is above S2MAX.
   - Suite 0.847 (0.844-0.851) against 0.857, all of it in the smooth test at cfl 0.4 (0.73 against 0.86 at
     N = 100). The Riemann problems, the contacts and the sweeps do not move (71 runs: 0.844 against 0.847).
-  - The periodic validation pools are 5 to 7 % better. The well-resolved Fourier family, above 1 in rounds 5
-    and 6, is at 0.92 (N = 100) and 0.99 (N = 200).
+  - The periodic validation pools are 5.5 to 6.3 % better (the distilled networks that the fine-tunes start
+    from: 5 to 7 %). The well-resolved Fourier family, above 1 in rounds 5 and 6, is at 0.92-0.93 (N = 100) and
+    0.99 (N = 200).
   - It costs at 33 and 25 cells per wavelength at cfl 0.5 (0.693 against 0.648, 0.572 against 0.548).
 - **Training with the window gate (section 6).** r7d, r7ds1, r7ds2, **the networks of the round**: the three
   fine-tunes of round 6 with that one change. Selection set 0.8527 / 0.8540 / 0.8523 (round 6: 0.8545 / 0.8547 /
   0.8542). On the periodic pools training adds 0.9 to 2.3 % to what the gate gave (in round 6: 0.2 to 1.0 %), and
-  the mean is better in every range of the Courant number. 17 of the 256 periodic problems are above S2MAX by
-  more than 0.3 % for each network; the round-6 networks under the same gate have 5, 9 and 10.
-  From random weights (r7c, one seed; r6c with the window gate): selection 0.8539 against 0.8547, the two periodic
-  buckets at 0.800 and 0.844 against 0.868 and 0.911.
+  the mean is better in 9 of the 10 ranges of the Courant number and level in the tenth. 17 of the 256 periodic
+  problems are above S2MAX by more than 0.3 % for each network; the round-6 networks under the same gate have 5,
+  9 and 10.
+  From random weights (r7c, one seed: r6c's recipe with the window gate; against r6c): selection 0.8539 against
+  0.8547, the two periodic buckets at 0.800 and 0.844 against 0.868 and 0.911.
 - **Result, three seeds (section 7; C++, round-4 host, relative to S2MAX).**
   - Suite **0.849** (0.846-0.853); the gate alone 0.847; round 6 0.857; round 5 0.912. **The gain on the suite is
     the gate's: training under it adds nothing there.** Each seed is behind the round-6 network of the same seed
     under the same gate, by 0.002, 0.002 and 0.005. Over the suite and the sweeps (71 runs): 0.846, 0.844 and
     0.847.
   - Against the gate alone, every seed against every seed by more than 0.003: Toro3 is better (0.888 against
-    0.911); RP0 (0.695 against 0.663) and the smooth test at N = 100 (0.772 against 0.728 at cfl 0.4) and at
-    N = 400 (1.011 against 1.001) are worse.
+    0.911; Toro4 and Toro5 are better for each seed against the same seed); RP0 (0.695 against 0.663) and the
+    smooth test are worse: at cfl 0.4 with N = 100 (0.772 against 0.728) and with N = 400 (1.011 against 1.001),
+    and at cfl 0.95 with N = 100 (1.017 against 1.009).
   - **Resolved waves: 0.611 over the 45 cells of the resolution table** (the gate alone 0.663, round 6 0.674,
     round 5 0.647). The failing cell is at 0.986 / 0.992 / 0.991, and the modes of 12.5 and 8 cells per
     wavelength, which round 6 had lost, are ahead of round 5 (0.447 against 0.493).
   - **Losses that came with the training**: three cells of that table are above S2MAX, at cfl 0.9 (1.007,
     1.019, 1.027; up to 1.030 between the columns), in the `s2` channel with the gate holding; 33 and 25 cells
-    per wavelength at cfl 0.5 are behind rounds 5 and 6 (0.735, 0.628).
+    per wavelength at cfl 0.5 are behind rounds 5 and 6 (0.735, 0.628). *Round 8: the three cells at cfl 0.9 are
+    an effect of the five startup steps on a run to T = 1, not a loss of the dose (the note above).*
   - Better than S2MAX on 15 of the 21 cases for every seed, better than FRONT on 16, 17 and 15. Sod (1.010) and
-    TwoRare (1.022) are still worse than S2MAX. Of the 71 runs 13 / 12 / 13 are above S2MAX by more than 0.3 %
-    (the gate alone: 11 / 11 / 12).
+    TwoRare (1.022) are still worse than S2MAX (of their 12 runs in the sweeps two are below it: Sod at cfl 0.2,
+    TwoRare at N = 100). Of the 71 runs 13 / 12 / 13 are above S2MAX by more than 0.3 % (the gate alone: 11 /
+    11 / 12).
   - The run from random weights (r7c): suite 0.858 (r6c: 0.860), 71 runs 0.8605 (0.8564), the resolution table
     0.615 (0.665) with the failing cell at 0.979 (1.509); RP0 0.757 (0.697). Behind every seed of the fine-tunes
     on the suite and on the 71 runs.
 - **Limits (section 8).** The window and its width were chosen on runs of the round-6 networks, the suite of one
   of them included. The three seeds repeat round 6's and share its starts. Why training under the window raises
-  `s2` on resolved waves at cfl 0.9, and what RP0 lost, were not examined beyond the channel.
+  `s2` on resolved waves at cfl 0.9, and what RP0 lost, were not examined beyond the channel (*round 8: at cfl
+  0.9 the raised `s2` is a gain; the note above*).
 - **Next (section 9).** A scan of constant controls made after the runs of this round: on resolved waves the best
   constant `s2` depends on the Courant number and on the resolution, and at small time steps it is well beyond
   the corner that the closed gate returns to (at cfl 0.1 and 100 cells per wavelength: 0.559 of S2MAX's error,
@@ -194,9 +250,10 @@ average, at mid-slope 1.7e-2: **near an extremum a perturbation of a given size 
 ### 2.3 What the open gate does
 
 The last step of the run to T = 1 (2003 steps; `x8` and the dose from the dump of that step), the three round-6
-networks. The last step of a run is cut to end at the final time: here its Courant number is 0.093 instead of 0.1,
-and the numbers of the table are the same to the digits shown, except the largest level, at the last full step
-(1.35, 1.35 and 1.22).
+networks. The last step of a run is cut to end at the final time: here its Courant number is 0.093 instead of
+0.1. At the last full step (2002 steps) the rows of `x8`, `s2` and the level change by at most 0.003 (the mean
+level of r6d becomes 0.30), except the largest level (1.35, 1.34 and 1.22); the count of faces and the
+wavenumbers of `x8` are the same.
 
 | | r6d | r6ds1 | r6ds2 |
 |---|---|---|---|
@@ -316,7 +373,7 @@ brackets):
 
 - **With W = 8 the mean holds `x8` at the profile's own value**: below 0.01 up to T = 4 (8003 steps).
 - **With W = 4 the loop still runs, slowly**: `x8` is at 0.26 at single faces by T = 4. The error is lower than
-  S2MAX's there (0.95), as it is for the ratio of sums with W = 8 (0.90, `x8` at 0.25): a gate that is partly open
+  S2MAX's there (0.95), as it is for the ratio of sums with W = 8 (0.90, `x8` at 0.26): a gate that is partly open
   on this wave raises `s2`, and a larger `s2` helps at cfl 0.1. Neither is the gate doing what it was built for,
   and the gate of round 4 shows what the same loop gives when it runs to its end.
 - W = 6 was run to T = 1 only: at 100 cells per wavelength the mean gives 0.995-0.996 and the ratio of sums
@@ -353,7 +410,8 @@ derivative in the twin.
   25 cells per wavelength down and closed from 100.5 up, as before.
 - **The gate cannot follow a single face.** `x8` lies in [0, 1], so `x8w` changes by at most `1 / (2 W + 1)` from a
   face to the next (`1 / (W + 2)` where the window is cut at a boundary), and `g8` by that over `g`: 0.147 per
-  face with `W = 8`, `g = 0.4`. A perturbation that raises `x8` at `n` faces raises `x8w` by at most `n / 17`.
+  face with `W = 8`, `g = 0.4` (0.25 at a boundary). A perturbation that raises `x8` at `n` faces raises `x8w`
+  by at most `n / 17`.
 - **Where `x8 = 0` on the whole window the dose is the corner exactly.**
 - **The guarantees do not change.** The gate scales the network's raw outputs before the mapping, so every pair
   `(mu, s2)` is in the admissible set of `SPEC.md`, section 12, for any window.
@@ -382,12 +440,13 @@ complete run: 698 checks, none failing).
 ## 5. The round-6 networks under the window gate, without retraining
 
 The three networks of round 6 (r6d, r6ds1, r6ds2) run with `gate8win=8` and nothing else changed. They were
-trained with the gate of round 4.
+trained with the gate of round 4. Section 5.3 is on the distilled networks that the fine-tunes of rounds 6 and 7
+start from, with the round-6 networks' own numbers next to them.
 
 ### 5.1 Resolved waves
 
 The table of `ROUND4.md`, section 4.5 (C++, N = 200, one period, `L1(rho)` relative to S2MAX), mean of the three
-networks with the window gate; the same networks with the gate of round 4 in brackets (`ROUND6.md`, section 4.4):
+networks with the window gate; the same networks with the gate of round 4 in brackets (`ROUND6.md`, section 4.5):
 
 | cells per wavelength | 200 | 100 | 66.7 | 50 | 33.3 | 25 | 16.7 | 12.5 | 8 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -455,8 +514,9 @@ C++, 21 cases and 50 sweep runs, relative to S2MAX; the same networks with the g
 | FRONT | 0.778 | 0.862 | 1.042 |
 
 - **The suite goes from 0.857 to 0.847, and all of it is the smooth test at cfl 0.4**: 0.73 against 0.86 at
-  N = 100 and 0.91 against 0.99 at N = 200, for each network. The test is `rho = 2 + sin^4(pi x)` on [-1, 1]:
-  wavelengths of 50 and 25 cells at N = 100, of 100 and 50 at N = 200. All run checks pass for the three networks.
+  N = 100 and 0.91 against 0.99 at N = 200 in the mean of the three networks, and each network improves at both.
+  The test is `rho = 2 + sin^4(pi x)` on [-1, 1]: wavelengths of 50 and 25 cells at N = 100, of 100 and 50 at
+  N = 200. All run checks pass for the three networks.
 - **Nothing else moves by more than 0.005**, except MovingSod at cfl 0.8 (0.966 against 0.973). Over the 71 runs
   and the three networks the runs that move by more than 0.002 are, beside these four, DoubleRare123 at N = 200
   (better by 0.003 to 0.004), at cfl 0.8 (worse by 0.003 to 0.004) and at cfl 0.2, MovingSod, Toro5 at N = 800 and
@@ -479,11 +539,15 @@ window gate:
 | seed 2, window | 0.8597 | 0.9171 | **0.8430** | **0.8584** | 0.9690 | 0.9749 | 0.8037 |
 
 - **The two periodic buckets are 5 to 7 % better with the window** (per100: 6.8, 5.8, 5.3 %; per200: 6.8, 5.6,
-  7.4 %), before any training.
+  7.4 %), before any training. These are the distilled networks. The round-6 networks themselves (r6d / r6ds1 /
+  r6ds2, on the pools of seed 0): per100 0.821 / 0.811 / 0.810 with the window against 0.869 / 0.863 / 0.863
+  with the gate of round 4 (5.5, 6.0 and 6.2 %), per200 0.858 / 0.852 / 0.850 against 0.910 / 0.908 / 0.907
+  (5.7, 6.2 and 6.3 %).
 - **Nothing else moves**: the Riemann buckets, the long bucket and both selection sets agree to 0.0001.
 
-The loop was not confined to single modes at one time step: it cost 5 to 7 % of the loss on the periodic pools,
-which hold Fourier data of up to 8 modes, boxes and pulses at every time step of the training range.
+The loop was not confined to single modes at one time step: it cost 5 to 7 % of the loss on the periodic pools
+(the round-6 networks: 5.5 to 6.3 %), which hold Fourier data of up to 8 modes, boxes and pulses at every time
+step of the training range.
 
 Split by family on the pools of seed 0 (128 problems each; the three distilled networks, mean loss relative to
 S2MAX; the Fourier families by the highest wavenumber in the data):
@@ -499,8 +563,9 @@ S2MAX; the Fourier families by the highest wavenumber in the data):
 | all | 128 | 0.871 / 0.867 / 0.869 | 0.812 / 0.814 / 0.810 | 128 | 0.916 / 0.912 / 0.916 | 0.854 / 0.855 / 0.852 |
 
 - **The well-resolved Fourier family, above 1 in rounds 5 and 6, is below 1**: 0.92 at N = 100 and 0.99 at
-  N = 200 for each of the three networks. With the gate of round 4 it is at 1.010-1.025 and 1.070-1.083, before
-  and after the fine-tune of round 6 (`ROUND6.md`, section 5.3).
+  N = 200 for each of the three networks (the round-6 networks under the window: 0.927 / 0.920 / 0.919 and
+  0.988 / 0.986 / 0.986). With the gate of round 4 it is at 1.010-1.025 and 1.070-1.083, before and after the
+  fine-tune of round 6 (`ROUND6.md`, section 5.3).
 - **Fourier data and pulses gain 7 to 13 %**; boxes do not move (0.000 for boxes alone, 0.002 to 0.005 for
   Fourier data with boxes).
 
@@ -633,7 +698,7 @@ bucket with a cfl below 0.3, whatever their family.
 - **A pulse on a Fourier background**, which round 6 had made worse than round 5 at N = 200 (0.781 against
   0.763), is at 0.703.
 - **A box on a Fourier background keeps what the distilled networks have** (0.928 and 0.920), where the training
-  of round 6 lost 0.005 and 0.008 (0.936 and 0.932). At N = 100 it is still behind round 5 (0.917; N = 200:
+  of round 6 lost 0.006 and 0.008 (0.936 and 0.932). At N = 100 it is still behind round 5 (0.917; N = 200:
   0.919).
 - **Boxes alone gain what they gained in round 6**: 0.893 and 0.843 against 0.895 and 0.844; the gate does not
   move them (section 5.3).
@@ -661,8 +726,9 @@ round 7 better than every one of the others by more than 0.003.
 |  | 0.85 and above (12) | 0.908 / 0.901 / 0.895 | **0.886 / 0.885 / 0.885** | 1 / 2 / 2 | 2 / 2 / 2 |
 |  | **all** (128) | 0.858 / 0.852 / 0.850 | **0.842 / 0.841 / 0.841** | 1 / 3 / 4 | 8 / 8 / 8 |
 
-- **The mean is better in every range of the Courant number**, in 9 of the 10 rows for every network against
-  every round-6 network under the same gate by more than 0.003 (not at cfl 0.7 to 0.85 at N = 200).
+- **The mean is better in 9 of the 10 ranges of the Courant number**, there for every network against every
+  round-6 network under the same gate by more than 0.003; at cfl 0.7 to 0.85 at N = 200 it is level (0.902
+  against 0.903).
 - **More single problems are above S2MAX.** Of the 256 problems 17 are above 1.003 for each network of round 7,
   the same 17 for the three, all at a cfl of 0.45 and above. The round-6 networks under the same gate have 5, 9
   and 10, the distilled networks at the start 14, 10 and 13. Above 1.01: 12, 12 and 11 against 4, 5 and 5 (the
@@ -778,8 +844,8 @@ Geometric means of `L1(rho)` relative to S2MAX:
   4 by 1.1, 0.9 and 0.6 %.
 - **By group** (round 7; the gate alone; round 6): smooth flow 0.947; 0.935; 0.975. The Riemann problems 0.824;
   0.826; 0.826. The contacts 0.683; 0.680; 0.680. The pulses and the blast 0.989; 0.986; 0.985.
-- Against FRONT round 7 is at 0.874 (0.870-0.877), against LW-FCT at 0.618 (0.616-0.621). With the three
-  near-identical contacts counted once: 0.869 (0.865-0.872); the gate alone 0.866, round 6 0.878.
+- Against FRONT round 7 is at 0.874 (0.870-0.877), against LW-FCT at 0.618 (0.616-0.621). With one of the three
+  near-identical contacts kept (19 cases): 0.869 (0.865-0.872); the gate alone 0.866, round 6 0.878.
 - **Better than S2MAX on 15 of 21 cases for every seed**, better than FRONT on 16, 17 and 15.
 
 ### 7.2 Case by case
@@ -863,15 +929,19 @@ three seeds; the round-6 networks with the window gate in brackets.
   Toro5 gain 1.7 to 2.6 % at N = 400, and with Lax 1.5 to 3.4 % at cfl 0.2. RP0 loses 1.9 to 6.4 % at the four
   resolutions and 6.0 % at cfl 0.2, Toro5 7.6 % at N = 800. RP0 is still far ahead of round 5 (0.903 at
   N = 400).
-- **Sod is still worse than S2MAX** at every resolution (1.010-1.033) and better at cfl 0.2 (0.985). The runs
-  worse than S2MAX by more than 2 % in the mean of the seeds, over the 71: Sod at N = 100, 200 and 800 (1.033,
-  1.033, 1.024), TwoRare (1.022) and TwoRare at cfl 0.2 (1.023). The worst single run is Sod at N = 100 and 200:
-  1.034.
+- **Sod is still worse than S2MAX** at every resolution (1.010-1.033) and better at cfl 0.2 (0.985); TwoRare is
+  worse in five of its six runs (1.004-1.023) and better at N = 100 (0.994). The runs worse than S2MAX by more than
+  2 % in the mean of the seeds, over the 71: Sod at N = 100, 200 and 800 (1.033, 1.033, 1.024), TwoRare (1.022) and
+  TwoRare at cfl 0.2 (1.023). The worst single run is Sod at N = 100 and 200: 1.034.
 - **Runs above S2MAX, of the 71** (by more than 0.3 %; the three seeds): round 7 13 / 12 / 13, the gate alone
   11 / 11 / 12, round 6 13 / 12 / 13, round 5 14 / 14 / 15. By more than 1 %: 11 / 9 / 11, 8 / 8 / 10, 8 / 9 / 11
-  and 13 / 12 / 12. For every network of rounds 6 and 7 ten of these runs are Sod and TwoRare (five each); the
-  others are the smooth test (two runs for each network of round 7, at cfl 0.95 with N = 100 and at cfl 0.4 with
-  N = 400; one for the gate alone) and, for three of the nine networks, DoubleRare123 at cfl 0.8 (1.003-1.004).
+  and 13 / 12 / 12. For every network of rounds 6 and 7 ten of these runs are Sod and TwoRare (five each: every
+  run of the two but Sod at cfl 0.2 and TwoRare at N = 100, which are below S2MAX). The others are the smooth
+  test and DoubleRare123. Round 7: the smooth test at cfl 0.95 with N = 100 and at cfl 0.4 with N = 400 for each
+  network, DoubleRare123 at cfl 0.8 for r7d and r7ds2 (1.003, 1.004). The gate alone: the smooth test at cfl 0.95
+  with N = 100 for each network, DoubleRare123 at cfl 0.8 for r6ds2 (1.004). Round 6 with its own gate: the
+  smooth test at cfl 0.95 with N = 100 and at cfl 0.4 with N = 400 for each network and at cfl 0.4 with N = 200
+  for r6d, DoubleRare123 at N = 200 for r6ds2 (1.003).
 
 ### 7.4 Small Courant numbers
 
@@ -942,14 +1012,17 @@ mean of the three seeds; the round-6 networks with the window gate in brackets (
   0.990. At 25 cells round 7 is at 0.989 (0.949). Between the columns: 1.030 / 1.030 / 1.024 at 40 cells and
   1.017 / 1.021 / 1.013 at 28.6 (the gate alone: 0.996 / 1.003 / 1.008 and 0.960 / 0.974 / 0.981); at 20 cells
   0.88 (0.87-0.88). **The largest value found is 1.030.**
-- **That loss is in the `s2` channel, and the gate holds.** With the level alone each network is at 1.000 at
-  66.7, 50, 40, 33.3 and 25 cells per wavelength; with `s2` alone it has the values of the full network (1.007;
-  1.017-1.020; 1.024-1.030; 1.022-1.030; 0.986-0.990). At the last full step (the last step of a run is cut to
-  end at the final time; these runs end one step earlier) the mean of `x8` over the faces is 0.120-0.126,
-  0.205-0.213 and 0.323-0.332 at 66.7, 50 and 33.3 cells (the pure mode: 0.118, 0.201, 0.318), so the gate has
-  not opened itself; `s2 / (1 - x0^2)` is raised by 0.042-0.043, 0.073-0.075 and 0.119-0.121 on average, where
-  r6ds2 under the same gate raises it by 0.033, 0.058 and 0.098. A larger constant `s2` costs at this time step
-  as well: FRONT is at 1.097, 1.071 and 1.005 in the three cells.
+- **That loss is in the `s2` channel, and the gate holds.** With the level alone each network is at 1.000 at 66.7,
+  50, 40, 33.3 and 25 cells per wavelength; with `s2` alone it has the values of the full network (1.007;
+  1.017-1.020; 1.024-1.030; 1.022-1.030; 0.986-0.990). At the last full step (the last step of a run is cut to end
+  at the final time; these runs end one step earlier) the mean of `x8` over the faces is 0.120-0.126, 0.205-0.213
+  and 0.323-0.332 at 66.7, 50 and 33.3 cells (the pure mode: 0.118, 0.201, 0.318), so the gate has not opened
+  itself; `s2 / (1 - x0^2)` is raised by 0.041-0.043, 0.073-0.075 and 0.119-0.121 on average, where r6ds2 under the
+  same gate raises it by 0.033, 0.058 and 0.098. A larger constant `s2` costs at this time step as well: FRONT is
+  at 1.097, 1.071 and 1.005 in the three cells. *Round 8: this is the effect of the five startup steps on runs
+  to T = 1. At T = 4 and 16, and at T = 1 with the dose from the first step, the same networks are below S2MAX
+  in these cells (the note at the top); with the dose from the first step FRONT is at 0.66 and 0.61 at 50 and
+  33.3 cells per wavelength (T = 4).*
 - **At cfl 0.5 the cells at 33 and 25 cells per wavelength are worse than in rounds 5 and 6** (`eps = 1`):
   0.735 and 0.628, where the gate alone has 0.693 and 0.572, round 6 0.648 and 0.548, round 5 0.676 and 0.569
   (every seed against every seed in each case). At cfl 0.1 the cells at 25 and 16.7 cells per wavelength are
@@ -975,7 +1048,7 @@ Between the columns at cfl 0.1 (`eps = 1`; the scan of sections 1.2 and 5.1):
 | 50 cells | 0.423 / 0.438 / 0.442 | 0.394 / 0.416 / 0.419 | 0.389 / 0.413 / 0.411 |
 
 - **No point of the scan is above S2MAX**: 0.98-0.99 at 100 cells per wavelength, 0.86-0.87 at 87, 0.74-0.76 at
-  75, 0.55-0.57 at 60, 0.34-0.35 at 44; every point is below the gate alone (section 5.1), and from 60 cells down
+  75, 0.54-0.57 at 60, 0.34-0.35 at 44; every point is below the gate alone (section 5.1), and from 60 cells down
   below FRONT. Above 100.5 cells per wavelength the networks are S2MAX (1.0000 at the six points from 110 to
   200).
 - **The values hold in time**: from T = 1 to T = 4 they fall by 0.005 to 0.034.
@@ -1042,8 +1115,9 @@ run each.
   N = 800 and MovingSod at cfl 0.2 are behind the gate alone (sections 7.2, 7.3 and 7.5). Of the cause this much
   is measured: the loss at cfl 0.9 is in the `s2` channel with the gate at the profile's own value, and RP0's is
   in the `s2` channel and is there without the front inputs. Why the training raises `s2` there was not examined.
-  On the periodic pools the mean improves in every range of the Courant number while the number of problems above
-  S2MAX grows (section 6.3).
+  On the periodic pools the mean improves in 9 of the 10 ranges of the Courant number while the number of
+  problems above S2MAX grows (section 6.3). *Round 8: the waves at cfl 0.9 are above S2MAX at T = 1 because of
+  the five startup steps; the raised `s2` is a gain there (the note at the top).*
 - **The window was chosen on the round-6 networks, with one network's suite in hand.** The candidates of section
   3 were run on r6ds2 over the resolution table (section 3.1 shows its row at cfl 0.1) and to T = 4, the windows
   also on the two other networks at cfl 0.1, and four of them on the suite of r6ds2 (section 3.2). The mean with
@@ -1053,9 +1127,9 @@ run each.
 - **No candidate was retrained.** The dead zone, the powers and the other windows were run on networks trained
   with the gate of round 4. A network trained under a dead zone could behave differently; none was trained.
 - **The window's bound is not a proof that no loop is left.** The gate cannot change by more than 0.147 per
-  face. On the waves run (cfl 0.1 to T = 4; the other rows of the table to T = 1) the mean of `x8` stays within
-  0.011 of the profile's own value. At 66.7 cells per wavelength the retrained networks show a slow drift (section
-  7.5), and nothing longer than T = 4 was run.
+  face (0.25 where a boundary cuts the window). On the waves run the mean of `x8` stays within 0.011 of the
+  profile's own value at cfl 0.1 (to T = 4) and within 0.014 at cfl 0.9 (T = 1; section 7.5). At 66.7 cells per
+  wavelength the retrained networks show a slow drift (section 7.5), and nothing longer than T = 4 was run.
 - **Why the loop closes at small time steps was not measured.** Round 4's reading, that the corner damps
   grid-scale perturbations slowly there, fits section 2.4; the damping itself was not measured.
 - **Above 100.5 cells per wavelength the gate is closed and the networks are S2MAX**, at every time step, also
@@ -1068,9 +1142,10 @@ run each.
   same level on the suite (0.858 against 0.860); it does not say how far such runs scatter.
 - **The round-6 networks under the window gate are at checkpoints selected with the gate of round 4.** Another
   checkpoint of those runs could score differently under the window; that was not looked at.
-- **Sod and TwoRare are still worse than S2MAX** (1.010-1.033 and 1.004-1.023 over the sweeps), TwoRare in the
-  `s2` channel. On the validation pools the general problems and expansions are at 1.02 at N = 200 and the
-  collisions near stagnation at 1.03-1.04 at N = 100 (section 6.3), as in round 6.
+- **Sod and TwoRare are still worse than S2MAX** in 10 of their 12 runs (Sod 1.010-1.033, and 0.985 at cfl 0.2;
+  TwoRare 1.004-1.023, and 0.994 at N = 100), TwoRare in the `s2` channel. On the validation pools the general
+  problems and expansions are at 1.02 at N = 200 and the collisions near stagnation at 1.03-1.04 at N = 100
+  (section 6.3), as in round 6.
 - **The pressure-feature derivative is still not regularised.**
 - **The suite is not a held-out test of the design of rounds 4 to 7** (`ROUND4.md`, section 6). In round 7 the
   window was chosen with the suite of one network in hand (above); the checkpoints were chosen on the selection
@@ -1090,24 +1165,26 @@ run each.
    measured (sections 1 and 2).
 2. **Reshaping the gate at the face does not cut the loop; a window does.** A dead zone, round 4's proposal,
    moves the failure to where the gate starts. The mean of `x8` over 17 faces holds the gate at the profile's own
-   value to T = 4 for the round-6 networks and within 0.011 of it for the retrained ones (sections 3, 5.1 and
-   7.5).
-3. **The window gate is worth 1.1 to 1.3 % on the suite and 5 to 7 % on the periodic validation pools without
-   any retraining**, and it takes nothing measurable from the Riemann problems and the contacts. The loop had
-   cost well beyond the one cell of the table: on Fourier data, on pulses and on the smooth test at cfl 0.4.
+   value to T = 4 for the round-6 networks, and for the retrained ones within 0.011 of it at cfl 0.1 (to T = 4)
+   and within 0.014 at cfl 0.9 (T = 1) (sections 3, 5.1 and 7.5).
+3. **The window gate is worth 1.1 to 1.3 % on the suite and 5.5 to 6.3 % on the periodic validation pools without
+   any retraining**, and it takes nothing measurable from the Riemann problems and the contacts. The loop had cost
+   well beyond the one cell of the table: on Fourier data, on pulses and on the smooth test at cfl 0.4.
 4. **Training under the window improves what its objective measures, and not the suite.** The selection set by
    0.1 to 0.2 %, the periodic pools by 1 to 2 %, single modes at small time steps and the shortest modes (0.611
    against 0.663 over the resolution table). The suite and the 71 runs are level with the gate alone, and
-   resolved waves at cfl 0.9, RP0 and the smooth test at N = 100 are worse.
+   resolved waves at cfl 0.9 (*at T = 1 only: the note at the top*), RP0 and the smooth test at N = 100 are
+   worse.
 5. **The loop is in the gate, whatever the network**: with the gate of round 4 the retrained networks fail in the
    same cell, further (1.75-1.78).
 
 **Open after round 7**
-- **The losses that come with training**: resolved waves at cfl 0.9 (1 to 3 %, the `s2` channel), 33 and 25
-  cells per wavelength at cfl 0.5, RP0, Toro5 at N = 800, the smooth test at N = 100. In rounds 6 and 7 training
-  improved the mean of its objective and put single problems above S2MAX.
-- **Sod and TwoRare**, 1 to 3 % worse than S2MAX since round 4; expansions and collisions near stagnation above
-  1 on the validation pools.
+- **The losses that come with training**: resolved waves at cfl 0.9 (1 to 3 %, the `s2` channel; *round 8: an
+  effect of the startup steps, the note at the top*), 33 and 25 cells per wavelength at cfl 0.5, RP0, Toro5 at
+  N = 800, the smooth test at N = 100. In rounds 6 and 7 training improved the mean of its objective and put
+  single problems above S2MAX.
+- **Sod and TwoRare**, 1 to 3 % worse than S2MAX since round 4 (in 10 of their 12 runs); expansions and
+  collisions near stagnation above 1 on the validation pools.
 - **On resolved waves the networks are behind the best constant control, most where the gate closes.** A scan
   made after the runs of this round: constant controls `dose=lw s2f=v` (`s2 = v (1 - x0^2)`, the level raised to
   the least the exact set allows; v = 0.5, 0.6, 0.7, then 0.75 to 1.1 in steps of 0.05, then 1.2, 1.3, 1.45) on
@@ -1128,15 +1205,17 @@ run each.
 
   The best constant is chosen per cell, with the wavelength known: a yardstick, not a control. It is ahead of the
   networks' mean by more than 0.003 in 18 of the 27 cells and behind in 5 (16.7 and 12.5 cells per wavelength at
-  cfl 0.5 and 0.9, 8 cells at cfl 0.1). The best v falls with the Courant number and with the resolution, down to
-  the corner (0.75): beyond the corner the exact set asks for a level above `x0^2`, a second-order diffusion
-  that costs most on long waves and at large time steps. At cfl 0.1 the best constant is at 0.782, 0.559 and
-  0.413 at 200, 100 and 66.7 cells per wavelength, where the gate holds the networks at 1.000, 0.990 and 0.655:
-  **above 100 cells per wavelength the networks are S2MAX by construction, and S2MAX is not the best there at
-  small time steps.** At cfl 0.9 the best constant is the corner down to 50 cells per wavelength, where the
-  networks raise `s2`. At 50 cells per wavelength the networks' `s2 / (1 - x0^2)` falls with the Courant number
-  (0.894-0.900 at cfl 0.1, 0.855-0.859 at cfl 0.5, 0.823-0.825 at cfl 0.9; last full step), in the direction of
-  the best constant (0.95, 0.85, 0.75) and short of it at both ends.
+  cfl 0.5 and 0.9, 8 cells at cfl 0.1). The best v falls with the Courant number (except at 8 cells per wavelength)
+  and with the resolution, down to the corner (0.75): beyond the corner the exact set asks for a level above
+  `x0^2`, a second-order diffusion that costs most on long waves and at large time steps. At cfl 0.1 the best
+  constant is at 0.782, 0.559 and 0.413 at 200, 100 and 66.7 cells per wavelength, where the gate holds the
+  networks at 1.000, 0.990 and 0.655: **above 100 cells per wavelength the networks are S2MAX by construction, and
+  S2MAX is not the best there at small time steps.** At cfl 0.9 the best constant is the corner down to 50 cells
+  per wavelength, where the networks raise `s2`. At 50 cells per wavelength the networks' `s2 / (1 - x0^2)` falls
+  with the Courant number (0.894-0.900 at cfl 0.1, 0.855-0.858 at cfl 0.5, 0.823-0.825 at cfl 0.9; last full step),
+  in the direction of the best constant (0.95, 0.85, 0.75) and short of it at both ends. *Round 8: the rows at cfl
+  0.9, and those at cfl 0.5 on the longest waves, carry the five startup steps; with the dose from the first step
+  the best constant at cfl 0.9 is 0.80 to 0.90 (the note at the top).*
 - **From round 6**: Toro4 is at 0.878 (round 6: 0.893; round 5: 0.854); a box on a Fourier background at N = 100
   is behind round 5 (0.928 against 0.917); more seeds from random weights; the pressure-feature derivative.
   Closed in this round: single modes of 12.5 cells per wavelength and below (0.447; round 5: 0.493) and a pulse on
@@ -1151,17 +1230,19 @@ run each.
   round 8: that control of a single mode, from the exact symbol, as the value under the closed gate, with the
   network's output on top where the gate opens. Two things are open: `x8` is zero from 100.5 cells per
   wavelength up, so the resolution has to be measured over a wider range without bringing back the loop of
-  section 2; and every v above 0.75 loses to the corner on a long enough wave, so the fallback has to return
-  to the corner there.
+  section 2; and in this scan a v above 0.75 loses to the corner on the longest wave at cfl 0.3 and above
+  (v = 0.8 at 200 cells per wavelength: 1.003 to 1.068), so the fallback has to return to the corner there.
+  *Round 8: with the dose from the first step v = 0.8 is ahead of the corner at 200 cells per wavelength at
+  every time step run (0.80, 0.83 and 0.88 at cfl 0.1, 0.5 and 0.9); the corner is the limit of long waves.*
 - **A term against harm, in the objective and in the selection.** The objective is the mean of the per-problem
   loss ratios and the selection score a geometric mean of ratios: a gain on one problem pays for a loss on
   another. A hinge on the ratio above 1 in the loss, `r + lambda max(0, r - 1)`, its counterpart in the
   selection score, and the number of runs above S2MAX reported next to the means. The test is whether the losses
   that came with this round's training go away without giving back its gains.
 - **Which networks to use until then.** Both sets are in `learned/weights/`. The round-6 networks with
-  `gate8win=8`: the suite at 0.847, the fewest runs above S2MAX, no loss on resolved waves at cfl 0.9. The
-  networks of round 7: level on the suite, better on periodic problems at small time steps and on the shortest
-  modes.
+  `gate8win=8`: the suite at 0.847, the fewest runs above S2MAX, at most 0.8 % above S2MAX on resolved waves at
+  cfl 0.9. The networks of round 7: level on the suite, better on periodic problems at small time steps and on
+  the shortest modes.
 
 ## Commands
 

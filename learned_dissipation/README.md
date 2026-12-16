@@ -326,7 +326,7 @@ section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) an
 * **Diagnosis.** The failure at 100 cells per wavelength and cfl 0.1, there since round 4, is a loop through
   single faces of the gate: a grid-scale perturbation raises `x8` next to the extrema of a resolved wave, where
   its divisor is small; the gate opens there and passes more of the network's output. At cfl 0.1 it covers 65 to
-  100 cells per wavelength (up to 1.51 times S2MAX's error), and it cost 5 to 7 % on the periodic validation
+  100 cells per wavelength (up to 1.51 times S2MAX's error), and it cost 5.5 to 6.3 % on the periodic validation
   pools. A dead zone (round 4's proposal) or a power of the gate moves the failure and does not remove it.
 * **Operator** (`learned/SPEC.md`, section 19; off by default): `gate8win=8`, the gate reads the mean of `x8`
   over the faces within 8 faces. A single mode sees the gate of round 4; the guarantees are unchanged.
@@ -340,7 +340,11 @@ section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) an
   - resolved waves 0.611 over the 45 cells of the resolution table (the gate alone 0.663, round 6 0.674, round 5
     0.647), the periodic validation pools 1 to 2 % better than with the gate alone;
   - worse than the gate alone on RP0 (0.695 against 0.663) and on the smooth test at N = 100 (0.772 against 0.728
-    at cfl 0.4), and 1 to 3 % above S2MAX on resolved waves of 29 to 67 cells per wavelength at cfl 0.9;
+    at cfl 0.4), and 1 to 3 % above S2MAX on resolved waves of 29 to 67 cells per wavelength at cfl 0.9 in runs
+    to T = 1. Round 8 found the cause of the last: the first five steps of every run take the host's dose, and
+    at cfl 0.9 they carry most of S2MAX's error at T = 1. With the operator's dose from the first step the same
+    networks are at 0.80-0.81, 0.67-0.68 and 0.53 of S2MAX's error at 66.7, 50 and 33.3 cells per wavelength
+    (the note at the top of `learned/ROUND7.md`);
   - better than S2MAX on 15 of the 21 cases for every seed; Sod (1.010) and TwoRare (1.022) are still worse;
   - from random weights (one run): suite 0.858, the resolution table 0.615 (the same recipe in round 6: 0.860 and
     0.665).
