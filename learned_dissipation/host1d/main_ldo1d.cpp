@@ -46,12 +46,27 @@
 //       s2f=<c>         constant control on the exact set for the doses host|lw|lxf|const: s2 = c (1 - x0^2) clamped to
 //                       [-3, 1.45 (1 - x0^2)], mu raised to mu_min(x0, s2) where the dose lies below it (dose=lw s2f=0.75 is
 //                       S2MAX to round-off per step); refused with dose=net|ev, with s2=, with picard=2 and with closure=mk
+//       sdose=0|1       (section 20) the dose of the operator from the first step on: the first `startup` steps keep
+//                       the acoustic CFL, but not the host dose; default 0 (host dose in those steps, rounds 1 to 7)
+//       s2opt=0|1       (section 20) the one-step control on the exact set for the doses host|lw|lxf|const:
+//                       s2 = v1(x0, Rw) (1 - x0^2), mu raised to mu_min(x0, s2); v1 in [3/4, 1) minimises the
+//                       leading-order error of one step on a single mode of the resolution Rw (the corner where the
+//                       profile is flat, towards the third-order s2 = 1 - x0^2 at the grid scale); default 0; refused
+//                       with dose=net|ev, with s2f=, with s2=, with picard=2 and with closure=mk
+//       gateopt=0|1     (section 20) dose=net with gate8 > 0: the value under the closed gate is v1 in place of the
+//                       corner, s2 / (1 - x0^2) = (1 - g8) v1 + g8 (3/4 + z1) for z1 >= 0 (g8: the gate); default 0;
+//                       refused without a gate
+//       optwin=<W>      (section 20) with s2opt=1 or gateopt=1: Rw from the sums of the two parts of R4 (section 2)
+//                       over the faces within W faces of the face (periodic: face indices modulo N; otherwise the
+//                       faces of the domain); an integer >= 0, default 0 (the face's own R4)
 //       dump=<file>     per-face records of the last step: N+1 records of 15 doubles (raw native float64, no header),
-//                       f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu  (a = s2 = 0 if the last step is a startup step);
+//                       f, x0..x7, a, s2, alpha, mu_eff, s2_eff, nu  (a = s2 = 0 if the last step is a startup step
+//                       without sdose=1);
 //                       with a 9-input network 16 doubles, x8 appended; with a 10-input one 17, x8 and x9; with
 //                       a 12-input one 19, x8..x11
 // keys of the golden test (method ldo; learned/golden_test.py), none of them changes a result:
-//       startup=<n>     number of startup steps (acoustic CFL and host dose; default 5, as upstream)
+//       startup=<n>     number of startup steps (acoustic CFL and host dose; default 5: the upstream host takes
+//                       the acoustic CFL in its first 5 steps; sdose=1 keeps the operator's dose in them)
 //       trace=<file>    the state before every step and after the last one (raw native float64, no header):
 //                       records of 3 + 4N doubles, steps t dt rho[N] q[N] E[N] p[N] (steps = completed steps;
 //                       the last record holds the final state and dt = 0)
@@ -151,7 +166,7 @@ int main(int argc, char** argv)
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
         "map2", "map3", "map4", "gate8", "gate8lo", "gate8win", "floornu", "floorw", "floordu", "pos", "prelax",
         "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights", "x0",
-        "fctrelax", "fctratio"};
+        "fctrelax", "fctratio", "sdose", "s2opt", "gateopt", "optwin"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
     for (const char* key : {"rL", "uL", "pL", "rR", "uR", "pR", "x0", "bc"})
@@ -378,6 +393,17 @@ int main(int argc, char** argv)
         if (kv.count("s2f")) {   // NaN is Params' "off" value, so check_config cannot refuse s2f=nan: refused here
             if (!num("s2f", 0.0, P.s2_frontier)) return 2;
             if (std::isnan(P.s2_frontier)) { std::fprintf(stderr, "ldo1d: s2f must be finite\n"); return 2; }
+        }
+        // round 8 (section 20): the dose from the first step, and the one-step control
+        P.startup_dose = get("sdose", "0") != "0";
+        P.s2opt = get("s2opt", "0") != "0";
+        P.gate_opt = get("gateopt", "0") != "0";
+        if (kv.count("optwin")) {
+            double w = 0.0;
+            if (!num("optwin", 0.0, w)) return 2;
+            if (!(w >= 0.0 && w <= 1e6 && w == std::floor(w))) {
+                std::fprintf(stderr, "ldo1d: optwin must be an integer >= 0\n"); return 2; }
+            P.opt_win = (int)w;
         }
         // pressure positivity (learned/SPEC.md, section 11)
         P.positivity = get("pos", "0") != "0";

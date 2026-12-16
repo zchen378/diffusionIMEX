@@ -96,6 +96,8 @@ struct Params {
     bool jacobi = false;        // Jacobi (diagonal) right preconditioner for the pressure GMRES
     bool warm = false;          // warm-start GMRES from the current pressure iterate (upstream starts from 0)
     int startup = 5;            // first steps: acoustic CFL and host dose (as in the upstream run())
+    bool startup_dose = false;  // section 20: the dose of the operator from the first step on; the first `startup`
+                                // steps keep the acoustic CFL (false: host dose in those steps, rounds 1 to 7)
     bool picard2_cap = true;    // host.picard == 2: cap the upper band edge at mu_cap_picard2_1d(nu) (s2 = 0)
     const Net* net = nullptr;   // Dose::net: the network (8 inputs, 9 with x8, 10 with x8 and x9; 2 outputs; not owned)
     double s2_const = 0.0;      // s2 of the non-network doses, clamped into [s2_lo, s2_hi] per face (0: no dispersion term)
@@ -136,6 +138,15 @@ struct Params {
                                           // gas moves as a whole, so the level cannot act on a contact
     double s2_frontier = std::numeric_limits<double>::quiet_NaN();   // doses host|lw|lxf|const: s2 = c (1 - x0^2)
                                           // on the exact set, mu raised to mu_min(x0, s2) (NaN: off)
+    // the one-step control (learned/SPEC.md, section 20)
+    bool s2opt = false;                   // doses host|lw|lxf|const: s2 = v1(x0, Rw) (1 - x0^2) on the exact set,
+                                          // mu raised to mu_min(x0, s2); v1 minimises the leading-order error of
+                                          // one step on a single mode of the resolution Rw (one_step_control)
+    bool gate_opt = false;                // dose=net with gate8 > 0: the value under the closed gate is v1 in place
+                                          // of the corner, s2 / (1 - x0^2) = (1 - g8) v1 + g8 (3/4 + z1) for z1 >= 0
+    int opt_win = 0;                      // window of the resolution Rw of s2opt and gate_opt: the sums of the two
+                                          // parts of R4 over the faces within opt_win faces of the face (periodic:
+                                          // modulo N; otherwise the faces 0..N of the domain); 0: the face's own
     // FCT bounds at smooth extrema (learned/SPEC.md, section 13)
     double fct_relax = 0.0;               // kappa: relax the density bounds by kappa |minmod of 3 second differences|
                                           // near a local extremum of rho^n (0: off, every result unchanged)
@@ -181,7 +192,7 @@ inline ldo::bands1::Band band_capped(double nu, double s2) {
 // True if the dose uses the round-2 mapping on the exact joint set (section 12; the twin's _exact_map): the network
 // dose with map2, or the constant control s2f.
 inline bool exact_map(const Params& P) {
-    return (P.dose == Dose::net && (P.map2 || P.map3 || P.map4)) || !std::isnan(P.s2_frontier);
+    return (P.dose == Dose::net && (P.map2 || P.map3 || P.map4)) || !std::isnan(P.s2_frontier) || P.s2opt;
 }
 
 // Upper edge of the admissible band for the coupled step: 1, or the 2-Picard cap (derived for ce=0, s2 in [-2, 0],
@@ -298,6 +309,19 @@ inline void check_config(const Params& P) {
     if ((P.map2 || P.map3) && P.dose != Dose::net)
         throw std::invalid_argument("ldo1d: map2 and map3 are output mappings of the network dose (dose=net); the "
                                     "constant control on the exact joint set is s2f");
+    if (P.s2opt && (P.dose == Dose::net || P.dose == Dose::ev))
+        throw std::invalid_argument("ldo1d: s2opt is the one-step control of the doses host|lw|lxf|const (the "
+                                    "network takes it under its gate with gateopt)");
+    if (P.s2opt && (s2f_on || P.s2_const != 0.0))
+        throw std::invalid_argument("ldo1d: s2opt excludes s2f and s2");
+    if (P.s2opt && H.picard == 2)
+        throw std::invalid_argument("ldo1d: s2opt needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)");
+    if (P.s2opt && H.closure == Closure::mk) throw std::invalid_argument("ldo1d: s2opt needs the DK closure");
+    if (P.gate_opt && !(P.gate8 > 0.0))
+        throw std::invalid_argument("ldo1d: gateopt sets the value under the closed gate (gate8 > 0)");
+    if (P.opt_win < 0) throw std::invalid_argument("ldo1d: optwin must be >= 0");
+    if (P.opt_win > 0 && !(P.s2opt || P.gate_opt))
+        throw std::invalid_argument("ldo1d: optwin is the window of s2opt and gateopt");
     if (P.pos_relax && !P.positivity)
         throw std::invalid_argument("ldo1d: the floor relaxation (prelax=1) needs pressure positivity (pos=1)");
     if (!(P.p_eps > 0.0 && std::isfinite(P.p_eps)))
@@ -371,7 +395,7 @@ inline double smooth_phi(double a, double b, double ref) {
 // is sin^2(k dx / 2) there; x8 = clamp(1 + log2(R4) / 10, 0, 1): 0 for a flat profile or one with 100 cells per
 // wavelength or more, 0.2 more per halving of the cells per wavelength, 0.9 at a jump on the face, 1 at grid scale.
 // Mirror symmetric bit for bit (x -> -x maps D_L <-> -D_R, D_C -> -D_C, e_0 <-> e_3, e_1 <-> e_2).
-inline double face_resolution(const Ext& rc, int f) {
+inline void resolution_parts(const Ext& rc, int f, double& num, double& den) {
     const double vm = rc(f - 3), v0 = rc(f - 2), v1 = rc(f - 1), v2 = rc(f), v3 = rc(f + 1), v4 = rc(f + 2);
     const double DL = v1 - v0, DC = v2 - v1, DR = v3 - v2;
     const double T = (DR + DL) - 2.0 * DC;
@@ -380,8 +404,34 @@ inline double face_resolution(const Ext& rc, int f) {
     const double e2 = (v1 + v3) - 2.0 * v2, e3 = (v2 + v4) - 2.0 * v3;
     const double Q = 0.5 * ((e3 + e0) - (e2 + e1));
     const double t = 1e-6 * (0.5 * (v1 + v2));
-    const double R4 = 0.25 * std::sqrt((T * T + Q * Q) / (DC * DC + S * S + t * t));
+    num = T * T + Q * Q;
+    den = DC * DC + S * S + t * t;
+}
+inline double face_resolution(const Ext& rc, int f) {
+    double num = 0.0, den = 0.0;
+    resolution_parts(rc, f, num, den);
+    const double R4 = 0.25 * std::sqrt(num / den);
     return (R4 > kX8Floor) ? std::min(1.0, 1.0 + std::log2(R4) / kX8Octaves) : 0.0;
+}
+
+// The one-step control v1(nu, R) (learned/SPEC.md, section 20): on the frontier mu = mu_min(nu, s2) with
+// s2 = (3/4 + w)(1 - nu^2), the error of one step on a single mode with sin^2(phi / 2) = R is, to leading order in
+// phi, (kappa w^2 phi^2 / 2, beta phi^3 (1/4 - w)) in its real and imaginary parts, with
+// kappa = 16 nu^2 (1 - nu^2) / (9 (3 + nu^2)) (the dissipation the frontier adds: mu_min - nu^2 = kappa w^2 + ..) and
+// beta = nu (1 - nu^2) / 6 (the dispersion that s2 leaves). Its modulus is smallest at the real root of
+//     w^3 + A w - A / 4 = 0,    A = 2 beta^2 phi^2 / kappa^2 = 9 R (3 + nu^2)^2 / (128 nu^2)    (phi^2 = 4 R),
+// w = c - d with c = cbrt(A / 8 + sqrt(A^2 / 64 + A^3 / 27)) and d = A / (3 c) (Cardano), evaluated without the
+// cancellation of the two as w = (c^3 - d^3) / (c^2 + c d + d^2) = (A / 4) / (c^2 + A / 3 + d^2). w rises from 0
+// (R = 0: the corner) to 1/4 (the third-order choice s2 = 1 - nu^2), like (A / 4)^(1/3) for small A. A is capped at
+// kOptAmax (w = 1/4 - 1.6e-6); R = 0 gives 3/4 exactly, at any nu. The twin's one_step_control: the same expressions.
+constexpr double kOptAmax = 1e4;
+inline double one_step_control(double nu, double R) {
+    const double n2 = nu * nu;
+    const double A = std::min(kOptAmax, 9.0 * R * ((3.0 + n2) * (3.0 + n2)) / std::max(128.0 * n2, 1e-300));
+    const double c = std::cbrt(A / 8.0 + std::sqrt(A * A / 64.0 + A * A * A / 27.0));
+    if (!(c > 0.0)) return 0.75;
+    const double d = A / (3.0 * c);
+    return 0.75 + 0.25 * A / (c * c + A / 3.0 + d * d);
 }
 
 // Monotonicity feature x9 of face f (learned/SPEC.md, section 2; round 5) from the density rho_c on the 2 W + 2 cells
@@ -590,7 +640,7 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
     Fr.assign(N + 1, 0.0); Fm.assign(N + 1, 0.0); FE.assign(N + 1, 0.0);
     Vec Ar(N + 1, 0.0), Am(N + 1, 0.0), AE(N + 1, 0.0), sL(N + 1, 0.0), sE(N + 1, 0.0), s2f(N + 1, 0.0);
 
-    const bool startup = cx.steps < P.startup;
+    const bool startup = cx.steps < P.startup && !P.startup_dose;   // host dose (section 20: not with sdose)
     const bool use_net = (P.dose == Dose::net);
     if (use_net && (!P.net || !valid_inputs(P.net->n_in) || P.net->n_out != 2))
         throw std::invalid_argument("ldo1d: Dose::net needs a network with 8, 9, 10 or 12 inputs and 2 outputs");
@@ -617,7 +667,7 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
     // per-cell primitive values (learned/SPEC.md, section 1) and advective fluxes g = (q, q u, k u), only where they
     // are used: the features (Dose::net, dump) and the dispersion term (s2 != 0 after the startup steps)
     const bool feats = use_net || cx.want_dump;
-    const bool disp = !startup && (use_net || P.s2_const != 0.0 || !std::isnan(P.s2_frontier));
+    const bool disp = !startup && (use_net || P.s2_const != 0.0 || !std::isnan(P.s2_frontier) || P.s2opt);
     Vec rc, uc, pc, gm, ge;
     if (feats || disp) {
         rc.resize(N); uc.resize(N); pc.resize(N); gm.resize(N); ge.resize(N);
@@ -656,6 +706,32 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
                 sum += xl + xr;
             }
             x8w[f] = sum / cnt;
+        }
+    }
+    // section 20: the resolution of the one-step control, per face: Rw = (1/4) sqrt(sum num / sum den) over the
+    // faces within opt_win faces (the parts of R4, resolution_parts; periodic: face indices modulo N, face N is
+    // face 0; otherwise the faces 0..N of the domain). Each sum pairs the faces f-k and f+k, as the gate's window
+    Vec Rw;
+    if (!startup && (P.s2opt || (gated && P.gate_opt))) {
+        Vec rn(N + 1), rd(N + 1);
+        for (int f = 0; f <= N; ++f) resolution_parts(rce, f, rn[f], rd[f]);
+        Rw.resize(N + 1);
+        const bool per = (H.bc == BC::periodic);
+        for (int f = 0; f <= N; ++f) {
+            double sn = rn[f], sd = rd[f];
+            for (int k = 1; k <= P.opt_win; ++k) {
+                double nl = 0.0, nr = 0.0, dl = 0.0, dr = 0.0;
+                if (per) {
+                    const int l = (((f - k) % N) + N) % N, r2 = (f + k) % N;
+                    nl = rn[l]; nr = rn[r2]; dl = rd[l]; dr = rd[r2];
+                } else {
+                    if (f - k >= 0) { nl = rn[f - k]; dl = rd[f - k]; }
+                    if (f + k <= N) { nr = rn[f + k]; dr = rd[f + k]; }
+                }
+                sn += nl + nr;
+                sd += dl + dr;
+            }
+            Rw[f] = 0.25 * std::sqrt(sn / sd);
         }
     }
     cx.dump_fields = kDumpFields + (nf - kFeatures);
@@ -760,6 +836,8 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
                         if (gated) z1 = g8 * z1;
                         const double n = 1.0 - x[0] * x[0], sc = 0.75 * n, cap = kS2CapFactor * n;
                         s2 = (z1 >= 0.0) ? sc + n * z1 : sc + (sc - kS2Lo) * z1;
+                        // section 20: under the closed gate the one-step control in place of the corner
+                        if (gated && P.gate_opt) s2 += n * ((1.0 - g8) * (one_step_control(x[0], Rw[f]) - 0.75));
                         s2 = std::min(cap, std::max(kS2Lo, s2));
                         if (gated) a = g8 * (std::min(1.0, std::max(-1.0, a)) + 1.0) - 1.0;
                     } else {
@@ -788,6 +866,10 @@ inline void advective_flux(const State& S, const Params& P, double dt, Ctx& cx,
             if (!std::isnan(P.s2_frontier)) {   // section 12: the constant control on the exact set
                 const double n = 1.0 - x[0] * x[0];
                 s2 = std::min(kS2CapFactor * n, std::max(kS2Lo, P.s2_frontier * n));
+            }
+            if (P.s2opt) {   // section 20: the one-step control on the exact set
+                const double n = 1.0 - x[0] * x[0];
+                s2 = std::min(kS2CapFactor * n, std::max(kS2Lo, one_step_control(x[0], Rw[f]) * n));
             }
             // the level actually used (s_of_level clamps it the same way, so no result changes): the dump and
             // Stats::sum_a record it, also for dose=const with |a| > 1

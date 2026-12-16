@@ -6,10 +6,12 @@
         --only <s,...>   run only the cases whose label contains one of the substrings (the LeBlanc check of part 7:
                          label 'leblanc cfl=0.9 N=400 host pos'; part 8: e.g. 'map2', 's2f=', 'netcorner'; part 9:
                          'fctrelax'; part 10: 'net9', 'netcorner9', 'map3', 'map4'; part 11: 'net10',
-                         'netcorner10'; part 12: 'net12', 'netcorner12'; part 13: 'gate8win', 'gate8lo')
+                         'netcorner10'; part 12: 'net12', 'netcorner12'; part 13: 'gate8win', 'gate8lo';
+                         part 14: 'gateopt', 's2opt', 'sdose')
         --skip <part,..> skip parts: cases, upstream, pos (part 7, LeBlanc included), map2 (part 8), relax (part 9),
-                         round4 (part 10), round5 (part 11), round6 (part 12), round7 (part 13), fourier, matrix,
-                         grad (part 5 with 5b and 5c, the clamp_grad and floor_pass checks), bench
+                         round4 (part 10), round5 (part 11), round6 (part 12), round7 (part 13), round8 (part 14),
+                         fourier, matrix, grad (part 5 with 5b, 5c and 5d: the clamp_grad and floor_pass checks and
+                         the gradient with the one-step control), bench
         --json <file>    where to write every number (default build/golden/golden_results.json)
         --workers <n>    parallel C++ runs (default 3)
 
@@ -244,6 +246,29 @@ process would otherwise exceed the kernel's limit on memory mappings).
       corner; on 40 cells per wavelength (x8 = 0.27 on the exact profile) the dose leaves the corner;
    d. the corner network's final state against S2MAX on the same host (C++), 1e-9;
    e. the refused gate8win and gate8lo key sets are refused by both implementations.
+14. Round 8 (SPEC section 20) on the round-4 host, N = 200: the dose from the first step (sdose=1), the one-step
+   control alone (dose=lw s2opt=1 optwin=8: S2OPT) and under the gate of the network (gateopt=1 optwin=8). Cases:
+   net12 with the keys of round 8 (those of part 13 with gateopt=1 optwin=8 sdose=1) on the tests of part 12 and the
+   12-input corner network on smooth at cfl 0.4; S2OPT on sod, lax, smooth (cfl 0.4, 0.95) and contact, with the
+   face's own resolution (optwin=0) on smooth and a window of 3 faces on sod; S2MAX with sdose=1 on sod and smooth
+   (cfl 0.95); and, without sdose, net12 on sod and S2OPT on smooth (cfl 0.4). Every check of parts 2 and 7 (the
+   teacher forcing covers the startup steps, with the operator's dose or the host's), and:
+   b. on the last step of every case with the control, the level and s2 of the C++ dump against numpy on the C++
+      state before that step: the resolution of the window face by face with exact sums, the control by bisection
+      of its cubic, the gate on the window mean of the dumped x8 and the mapping (1e-12); the twin's resolution and
+      control against the same (1e-12 relative, 1e-14); the corner exactly where the window is flat and the gate
+      closed; the dumps hold faces where the control moves s2 under a closed and under a partly open gate, faces
+      of a flat window and faces with A at its cap;
+   c. net12 on waves: on 200 cells per wavelength (the gate closed) the level is -1 at every face and the final
+      state is S2OPT's (C++ and twin, 1e-9) and not S2MAX's; on 10 cells per wavelength (the gate open) the C++
+      writes the output file and the dump of the run without gateopt and optwin bit for bit, and the twin's final
+      state is the same bit for bit;
+   d. the dose of the first step: one step from the initial data of sod and smooth with S2MAX, S2OPT and net12:
+      without sdose the C++ dump holds the host's dose (a = s2 = 0), with sdose=1 the operator's (numpy, 1e-12) at
+      the same Courant numbers; the twin's first step gives the C++ dump in both variants (1e-10);
+   e. the refused s2opt, gateopt and optwin key sets are refused by both implementations.
+   Part 5d is the gradient with the control (a number without a derivative): one step on smooth with the gate
+   partly open, jvp against central differences and reverse mode; a rollout on sod with flat windows (finite).
 """
 import argparse
 import gc
@@ -426,7 +451,7 @@ def make_case(test, N, dose, fix, cfl=None, net=None, nets=None, extra=(), name=
     host = (POS_HOSTS[pos][0] if pos else FIX) if fix else []
     phys = list(extra) + list(dose) + host + ([f"cfl={cfl!r}"] if cfl is not None else [])
     solver = [f"gtol={gtol:g}", f"grestart={ncell + 8}", "gmaxit=100000"]
-    dlab = " ".join(dose).replace("dose=", "").split()
+    dlab = [k[5:] if k.startswith("dose=") else k for k in dose]
     if net is not None:   # the network's name right after the dose (net1, netLWhi; part 8: net1 map2=1)
         dlab[0] += f"{net}"
     dlab = " ".join(dlab)
@@ -782,6 +807,49 @@ def round7_list(nets):
                           pos="fix2")
             c.update(round4=12, round6=True, round7=True, gate7=gate7)
             cases.append(c)
+    return cases
+
+
+OPTWIN = 8      # SPEC section 20: the window of the resolution of the one-step control, in faces (train.OPTWIN8)
+ROUND8_HOSTDOSE = ROUND7_KEYS + ["gateopt=1", f"optwin={OPTWIN}"]     # the gate of round 8, the host's dose at startup
+ROUND8_KEYS = ROUND8_HOSTDOSE + ["sdose=1"]                           # the network keys of round 8
+S2OPT_HOSTDOSE = ["dose=lw", "s2opt=1", f"optwin={OPTWIN}", "fctrelax=0.25"]
+S2OPT = S2OPT_HOSTDOSE + ["sdose=1"]                                  # the one-step control alone (round 8's baseline)
+ROUND8_S2OPT_TESTS = (("sod", None), ("lax", None), ("smooth", 0.4), ("smooth", 0.95), ("contact", None))
+
+
+def round8_list(nets):
+    """Part 14 (SPEC section 20) on the round-4 host. Each case carries its kind ('net': a network under the gate
+    with gateopt; 's2opt': the one-step control alone; 's2max': the corner with the dose from the first step), the
+    window of its control and its network:
+    the random 12-input network with ROUND8_KEYS on ROUND6_TESTS, and the 12-input corner network on smooth at cfl
+    0.4 (z = (-1, 0) at every face: the level -1, s2 the gate's blend of the control and the corner);
+    S2OPT on ROUND8_S2OPT_TESTS, with the face's own resolution (optwin=0) on smooth at cfl 0.4 and with a window of
+    3 faces on sod;
+    S2MAX with sdose=1 on sod and on smooth at cfl 0.95 (the corner in the startup steps);
+    and, without sdose (the host's dose in the startup steps, the control from the sixth step on), the random
+    network on sod and S2OPT on smooth at cfl 0.4."""
+    cases = []
+
+    def add(name, test, extra, cfl, dose, net, kind, W):
+        c = make_case(test, 200, dose, True, cfl=cfl, net=net, nets=nets, extra=extra, name=name, pos="fix2")
+        c.update(round6=True, round8=dict(kind=kind, W=W, net=net))   # (round6: the state before the last step and
+        cases.append(c)                                               # the C++ dump of that step are kept: 14b)
+    for name, test, extra, cfl in ROUND6_TESTS:
+        add(name, test, extra, cfl, ["dose=net"] + ROUND8_KEYS, 12, "net", OPTWIN)
+        if (test, cfl) == ("smooth", 0.4):
+            add(name, test, extra, cfl, ["dose=net"] + ROUND8_KEYS, "corner12", "net", OPTWIN)
+    for name, test, extra, cfl in ROUND6_TESTS:
+        if (test, cfl) in ROUND8_S2OPT_TESTS:
+            add(name, test, extra, cfl, S2OPT, None, "s2opt", OPTWIN)
+        if (test, cfl) == ("smooth", 0.4):
+            add(name, test, extra, cfl, [k.replace(f"optwin={OPTWIN}", "optwin=0") for k in S2OPT], None, "s2opt", 0)
+            add(name, test, extra, cfl, S2OPT_HOSTDOSE, None, "s2opt", OPTWIN)
+        if (test, cfl) == ("sod", None):
+            add(name, test, extra, cfl, [k.replace(f"optwin={OPTWIN}", "optwin=3") for k in S2OPT], None, "s2opt", 3)
+            add(name, test, extra, cfl, ["dose=net"] + ROUND8_HOSTDOSE, 12, "net", OPTWIN)
+        if (test, cfl) in (("sod", None), ("smooth", 0.95)):
+            add(name, test, extra, cfl, S2MAX + ["sdose=1", "fctrelax=0.25"], None, "s2max", 0)
     return cases
 
 
@@ -1214,8 +1282,9 @@ def round4_refusals():
 def refusals_both(cases, fname, hide=(), names=None):
     """Refused key sets (base keys, refused keys, where the twin refuses) on sod, N = 50: main_ldo1d exits with status
     2 on base + keys and the twin raises ValueError (from parse_keys, or from the run where the refusal needs the
-    network: where = 'run'); the base keys alone are accepted by both. hide: base keys left out of the printed
-    line; names: printed names of base keys."""
+    network: where = 'run'); the base keys alone are accepted by both. where = 'cpp': a base the twin does not
+    implement (the MK closure), checked in the C++ only. hide: base keys left out of the printed line; names:
+    printed names of base keys."""
     names = names or {}
     out = f"out={os.path.join(OUT, fname)}"
     rows, ok = [], True
@@ -1234,15 +1303,19 @@ def refusals_both(cases, fname, hide=(), names=None):
     for base, keys, where in cases:
         r = subprocess.run([BIN, "sod", "50", "ldo", *base, *keys, out], capture_output=True, text=True)
         r0 = subprocess.run([BIN, "sod", "50", "ldo", *base, out], capture_output=True, text=True)
-        refused = twin_refuses(base + keys, where)
-        T.parse_keys(base)   # accepted
-        good = r.returncode == 2 and refused and r0.returncode == 0
+        if where == "cpp":
+            refused = None
+        else:
+            refused = twin_refuses(base + keys, where)
+            T.parse_keys(base)   # accepted
+        good = r.returncode == 2 and refused is not False and r0.returncode == 0
         ok &= good
         shown = " ".join(names.get(k, k) for k in base if k not in hide and k not in FIX2)
         rows.append(dict(base=shown, keys=" ".join(keys), cpp=r.returncode, valid=r0.returncode, twin_refused=refused,
                          twin_where=where, passed=good))
     print("  refused (C++ exit 2, twin ValueError; the base runs): " + ", ".join(
-        f"[{r['base']} + {r['keys']}] {r['cpp']}/{'ValueError' if r['twin_refused'] else 'ACCEPTED'}" for r in rows)
+        f"[{r['base']} + {r['keys']}] {r['cpp']}/"
+        f"{'C++ only' if r['twin_refused'] is None else 'ValueError' if r['twin_refused'] else 'ACCEPTED'}" for r in rows)
         + f": {'PASS' if ok else 'FAIL'}", flush=True)
     return dict(rows=rows, passed=bool(ok))
 
@@ -1271,6 +1344,372 @@ def round7_refusals():
         (lw, ["gate8lo=0.2"], "keys"), (lw + ["s2=0.75"], ["gate8lo=0.2"], "keys"),
         (["dose=net", w8] + FIX2 + ["map4=1"], ["gate8=0.4", "gate8lo=0.2"], "run"))
     return refusals_both(cases, "refused7.bin", hide=(w12,), names={w8: "8 inputs"})
+
+
+def rw_np(rho, periodic, W):
+    """The resolution Rw of SPEC section 20 in numpy, face by face, written independently of both implementations:
+    the two parts of R4 (section 2: num = T^2 + Q^2, den = D_C^2 + S^2 + t^2 on the cells f-3..f+2 of the density
+    floored at RHO_MIN; periodic: modulo N, else the boundary cell repeated) summed exactly over the faces within W
+    faces of each face f = 0..N (periodic: face indices modulo N; otherwise the faces of the domain), and
+    Rw = (1/4) sqrt(sum num / sum den)."""
+    N = len(rho)
+    rc = np.maximum(np.asarray(rho, dtype=np.float64), T.RHO_MIN)
+
+    def cell(i):
+        return float(rc[i % N] if periodic else rc[min(max(i, 0), N - 1)])
+    num, den = np.empty(N + 1), np.empty(N + 1)
+    for f in range(N + 1):
+        vm, v0, v1, v2, v3, v4 = (cell(f + k) for k in (-3, -2, -1, 0, 1, 2))
+        DL, DC, DR = v1 - v0, v2 - v1, v3 - v2
+        Tt = (DR + DL) - 2.0 * DC
+        Sd = 0.5 * (DR - DL)
+        e0, e1 = (vm + v1) - 2.0 * v0, (v0 + v2) - 2.0 * v1
+        e2, e3 = (v1 + v3) - 2.0 * v2, (v2 + v4) - 2.0 * v3
+        Q = 0.5 * ((e3 + e0) - (e2 + e1))
+        t = 1e-6 * (0.5 * (v1 + v2))
+        num[f], den[f] = Tt * Tt + Q * Q, DC * DC + Sd * Sd + t * t
+    out = np.empty(N + 1)
+    for f in range(N + 1):
+        idx = ([(f + k) % N for k in range(-W, W + 1)] if periodic
+               else [f + k for k in range(-W, W + 1) if 0 <= f + k <= N])
+        out[f] = 0.25 * math.sqrt(math.fsum(num[idx]) / math.fsum(den[idx]))
+    return out
+
+
+def v1_np(nu, R):
+    """The one-step control of SPEC section 20, independently of the closed form of the implementations: 3/4 + w
+    with w the root in [0, 1/4] of w^3 + A w - A / 4, A = min(OPT_AMAX, 9 R (3 + nu^2)^2 / max(128 nu^2, 1e-300)),
+    by bisection (the cubic rises with w, from -A / 4 at 0 to 1/64 at 1/4); 3/4 where A = 0. Also A."""
+    out, As = np.empty(len(nu)), np.empty(len(nu))
+    for i, (x, r) in enumerate(zip(np.asarray(nu, dtype=np.float64), np.asarray(R, dtype=np.float64))):
+        A = min(T.OPT_AMAX, 9.0 * r * (3.0 + x * x) ** 2 / max(128.0 * x * x, 1e-300))
+        As[i] = A
+        lo, hi = 0.0, 0.25
+        if A > 0.0:
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                if mid ** 3 + A * mid - 0.25 * A > 0.0:
+                    hi = mid
+                else:
+                    lo = mid
+        out[i] = 0.75 + (0.5 * (lo + hi) if A > 0.0 else 0.0)
+    return out, As
+
+
+def opt_dose_np(D, rho, periodic, kind, W, layers):
+    """(a, s2) of SPEC section 20 at every face in numpy, from the dumped inputs of a step (D) and the density
+    before it: kind 's2opt': the level -1 and s2 = clamp(v1 (1 - x0^2)); kind 'net': the network's raw outputs
+    (netio.forward on the dumped x0..x11) under the gate on the window mean of the dumped x8 (gate7_np), the level
+    of section 15 and s2 = sc + (z1 term of section 15) + n (1 - g8)(v1 - 3/4), clamped. Also the gate, v1, Rw, A."""
+    nf = len(T.DUMP_FIELDS)
+    x0 = D[:, 1]
+    n = 1.0 - x0 * x0
+    Rw = rw_np(rho, periodic, W)
+    v1, A = v1_np(x0, Rw)
+    if kind == "s2opt":
+        g8 = np.zeros(len(x0))
+        a = -np.ones(len(x0))
+        s2 = v1 * n
+    else:
+        x = np.concatenate([D[:, 1:9], D[:, nf:nf + 4]], axis=1)
+        _, g8 = gate7_np(D[:, nf], GATE8WIN, 0.0, periodic)
+        z = netio.forward(x, layers)
+        z1 = g8 * z[:, 1]
+        s2 = np.where(z1 >= 0.0, 0.75 * n + n * z1, 0.75 * n + (0.75 * n - T.S2_LO) * z1)
+        s2 = s2 + n * ((1.0 - g8) * (v1 - 0.75))
+        a = g8 * (np.clip(z[:, 0], -1.0, 1.0) + 1.0) - 1.0
+    return a, np.minimum(T.S2_CAP * n, np.maximum(T.S2_LO, s2)), g8, v1, Rw, A
+
+
+def opt_faces(rows):
+    """Part 14b: on the last step of every case of part 14 with the one-step control, the level and s2 dumped by the
+    C++ against opt_dose_np on the C++ state before that step (1e-12); the twin's opt_resolution on that state
+    against rw_np (1e-12 relative; 0 exactly where the window is flat) and the twin's one_step_control against the
+    bisection of v1_np (1e-14); where the window is flat and the gate closed, the corner exactly. Over the cases
+    there must be faces where the control moves s2 / (1 - x0^2) by more than 1e-3 (under a closed and under a partly
+    open gate), faces of a flat window, and faces with A at its cap (the checks are empty otherwise)."""
+    nets = net_files()
+    out, ok = [], True
+    tot = dict(active=0, blended=0, flat=0, capped=0)
+    for r in rows:
+        fr = r.pop("_front", None)
+        r8 = r.get("round8")
+        if fr is None or r8 is None or r8["kind"] == "s2max":
+            continue
+        D, rho, periodic = fr["D"], fr["S"][0], fr["periodic"]
+        layers = netio.load(nets[r8["net"]]) if r8["net"] is not None else None
+        a_want, s2_want, g8, v1, Rw, A = opt_dose_np(D, rho, periodic, r8["kind"], r8["W"], layers)
+        x0, a, s2 = D[:, 1], D[:, 9], D[:, 10]
+        n = 1.0 - x0 * x0
+        rc = jnp.asarray(np.maximum(rho, T.RHO_MIN))
+        Rt = np.asarray(T.opt_resolution(rc, T._indices(len(rho), fr["bc"]), len(rho), fr["bc"], r8["W"]))
+        er = float(np.max(np.abs(Rt - Rw) / np.where(Rw > 0.0, Rw, 1e-300)))
+        ev = float(np.max(np.abs(np.asarray(T.one_step_control(jnp.asarray(x0), jnp.asarray(Rw))) - v1)))
+        ea, es = float(np.max(np.abs(a - a_want))), float(np.max(np.abs(s2 - s2_want)))
+        move = (1.0 - g8) * (v1 - 0.75)
+        flat = (Rw == 0.0) & (g8 == 0.0)
+        corner = bool(np.all(a[flat] == -1.0) and np.all(s2[flat] == 0.75 * n[flat]))
+        cnt = dict(active=int(np.sum((move > 1e-3) & (g8 == 0.0))), blended=int(np.sum((move > 1e-3) & (g8 > 0.0))),
+                   flat=int(flat.sum()), capped=int(np.sum(A >= T.OPT_AMAX)))
+        good = ea <= 1e-12 and es <= 1e-12 and er <= 1e-12 and ev <= 1e-14 and corner
+        ok &= good
+        for k in tot:
+            tot[k] += cnt[k]
+        out.append(dict(label=r["label"], kind=r8["kind"], window=r8["W"], da=ea, ds2=es, twin_Rw=er, twin_v1=ev,
+                        corner_exact=corner, v1_min=float(v1.min()), v1_max=float(v1.max()),
+                        Rw_max=float(Rw.max()), **cnt, passed=bool(good)))
+        print(f"  {r['label']}: dumped (a, s2) against numpy {ea:.1e}, {es:.1e}; twin Rw against numpy {er:.1e} "
+              f"(relative), twin v1 against the bisection {ev:.1e}; v1 in [{v1.min():.3f}, {v1.max():.3f}]; the "
+              f"control moves s2 on {cnt['active']} faces under a closed gate and {cnt['blended']} under a partly "
+              f"open one; flat window on {cnt['flat']} (the corner exactly: {corner}), A at its cap on "
+              f"{cnt['capped']}: {'PASS' if good else 'FAIL'}")
+    full = all(v > 0 for v in tot.values()) and len(out) > 0
+    print(f"  over the cases: {tot['active']} faces where the control moves s2 under a closed gate, "
+          f"{tot['blended']} under a partly open one, {tot['flat']} of a flat window, {tot['capped']} with A at its "
+          f"cap (all required): {'PASS' if full else 'FAIL'}")
+    return dict(rows=out, **tot, passed=bool(ok and full))
+
+
+def opt_waves():
+    """Part 14c (SPEC section 20), the random network net12 with the keys of round 8 on waves (cfl 0.5).
+    Gate closed: on 200 cells per wavelength (x8 = 0 at every face of every step) the level dumped by the C++ is -1
+    at every face of the last step and the final state is S2OPT's on the same host to 1e-9, in the C++ and in the
+    twin (whose mean level over the run is -1: the dose is the operator's from the first step), and it is not
+    S2MAX's (more than 1e-6 away).
+    Gate open: on 10 cells per wavelength (x8 = 0.66 on the exact profile; x8 >= 0.4 at every face of the last step)
+    the keys gateopt and optwin change nothing: the C++ writes the output file and the dump of the run without them
+    bit for bit, and the twin's final state is that of the run without them to 1e-12 (measured 2.5e-15: the two runs
+    of the twin are two compiled programs, so the comparison is not bit for bit)."""
+    nets = net_files()
+    nf = len(T.DUMP_FIELDS)
+    w = f"weights={nets[12]}"
+    wave = ["amp=0.3", "cfl=0.5"]
+    net_keys = ("dose=", "weights=", "map4=", "gate8=", "gate8win=", "floornu=", "floorw=", "floordu=", "gateopt=")
+    rows, ok = [], True
+    # the gate closed
+    phys = ["dose=net", w, "k=1", "T=0.2"] + wave + ROUND8_KEYS + FIX2
+    cpp = cpp_run("wave", 200, phys, "opt_wave_closed", dump=True)
+    D = cpp["dump"]
+    rest = [q for q in phys if not q.startswith(net_keys)]
+    opt_keys = rest + ["dose=lw", "s2opt=1"]
+    max_keys = [q for q in rest if not q.startswith("optwin=")] + S2MAX
+    ref, cor = cpp_run("wave", 200, opt_keys, "opt_wave_closed_s2opt"), cpp_run("wave", 200, max_keys,
+                                                                                "opt_wave_closed_s2max")
+    d, d_cor = max(relmax(cpp[f], ref[f]) for f in FIELDS), max(relmax(cor[f], ref[f]) for f in FIELDS)
+    opts, over = T.parse_keys(phys)
+    S0, su = T.init_test("wave", 200, **over)
+    S, n, info = T.run(S0, su, opts, T.load_net(nets[12]))
+    S_s, n_s, _ = T.run(S0, su, T.parse_keys(opt_keys)[0], None)
+    d_tw = max(relmax(np.asarray(u), np.asarray(v)) for u, v in zip(T.primitives(S), T.primitives(S_s)))
+    closed = bool(np.all(D[:, nf] == 0.0) and np.all(D[:, 9] == -1.0))
+    beyond = float(np.min(D[:, 10] / (1.0 - D[:, 1] * D[:, 1])))
+    good = (closed and beyond > 0.76 and d <= 1e-9 and d_tw <= 1e-9 and d_cor > 1e-6
+            and n == n_s == cpp["steps"] == ref["steps"] and abs(info["mean_a"] + 1.0) <= 1e-12)
+    ok &= good
+    rows.append(dict(kind="closed", N=200, k=1, steps=cpp["steps"], closed=closed, s2_ratio_min=beyond, diff_s2opt=d,
+                     twin_diff_s2opt=d_tw, s2max_diff_s2opt=d_cor, twin_mean_a=info["mean_a"], passed=bool(good)))
+    print(f"  wave N=200 k=1 (200 cells per wavelength), {cpp['steps']} steps: x8 = 0 and the level -1 at every face: "
+          f"{closed}; s2 / (1 - x0^2) >= {beyond:.4f} (beyond the corner); final state vs S2OPT: C++ {d:.1e}, twin "
+          f"{d_tw:.1e}; S2MAX vs S2OPT {d_cor:.1e} (> 1e-6); twin mean level {info['mean_a']:+.6f} (the dose from "
+          f"the first step): {'PASS' if good else 'FAIL'}")
+    # the gate open
+    phys = ["dose=net", w, "k=20", "T=0.1"] + wave + ROUND8_KEYS + FIX2
+    plain = [q for q in phys if not q.startswith(("gateopt=", "optwin="))]
+    a, b = cpp_run("wave", 200, phys, "opt_wave_open", dump=True), cpp_run("wave", 200, plain, "opt_wave_open_plain",
+                                                                          dump=True)
+    same = a["bytes"] == b["bytes"] and bool(np.array_equal(a["dump"], b["dump"]))
+    x8 = a["dump"][:, nf]
+    opts, over = T.parse_keys(phys)
+    S0, su = T.init_test("wave", 200, **over)
+    params = T.load_net(nets[12])
+    S, n, _ = T.run(S0, su, opts, params)
+    S_p, n_p, _ = T.run(S0, su, T.parse_keys(plain)[0], params)
+    d_tw = max(relmax(np.asarray(u), np.asarray(v)) for u, v in zip(T.primitives(S), T.primitives(S_p)))
+    good = same and n == n_p == a["steps"] and d_tw <= 1e-12 and float(x8.min()) >= 0.4
+    ok &= good
+    rows.append(dict(kind="open", N=200, k=20, steps=a["steps"], x8_min=float(x8.min()), cpp_same=bool(same),
+                     twin_diff=d_tw, passed=bool(good)))
+    print(f"  wave N=200 k=20 (10 cells per wavelength), {a['steps']} steps: x8 >= {x8.min():.3f} on the last step "
+          f"(the gate open); without gateopt and optwin the C++ output file and dump are the same bit for bit: "
+          f"{bool(same)}; the twin's final state without them: {d_tw:.1e} (checked <= 1e-12): "
+          f"{'PASS' if good else 'FAIL'}")
+    return dict(rows=rows, passed=bool(ok))
+
+
+def opt_first_step():
+    """Part 14d (SPEC section 20): the dose of the first step. One step from the initial data of sod and smooth
+    (T = 0.999 of the first step of the twin's dt rule, so that both do exactly one step, cut to T), with S2MAX,
+    S2OPT and the random network net12 under the gate with gateopt, each with and without sdose=1: without it the
+    C++ dump holds the host's dose (a = s2 = 0 at every face), with it the operator's: S2MAX's corner exactly, and
+    for the two others (a, s2) of opt_dose_np on the initial density (1e-12); the Courant numbers x0 are the same
+    with and without (the startup steps keep the acoustic CFL). The twin's first step from the same state gives the
+    C++ dump in both variants (1e-10; f, x0..x11, a, s2, nu: the fields that do not depend on the FCT factor)."""
+    nets = net_files()
+    variants = (("S2MAX", S2MAX + ["fctrelax=0.25"], None, "s2max"), ("S2OPT", S2OPT_HOSTDOSE, None, "s2opt"),
+                ("net12", ["dose=net"] + ROUND8_HOSTDOSE, 12, "net"))
+    rows, ok = [], True
+    for test in ("sod", "smooth"):
+        for vname, vkeys, net, kind in variants:
+            params = T.load_net(nets[net]) if net is not None else None
+            layers = netio.load(nets[net]) if net is not None else None
+            dumps = {}
+            for sd in (False, True):
+                base = vkeys + (["sdose=1"] if sd else []) + FIX2
+                opts, over = T.parse_keys(base)
+                S0, su = T.init_test(test, 200, **over)
+                T1 = 0.999 * float(T._dt_cfl(S0, su.consts, 0, opts, su.grid))
+                keys = base + [f"T={T1!r}"] + ([f"weights={nets[net]}"] if net is not None else [])
+                cpp = cpp_run(test, 200, keys, f"opt_first_{test}_{vname}_{int(sd)}", dump=True)
+                D = cpp["dump"]
+                names = DUMP_NAMES[D.shape[1]]
+                cols = [i for i, k in enumerate(names) if k not in ("alpha", "mu_eff", "s2_eff")]
+                Dt = np.asarray(T.step(S0, jnp.float64(T1), su.consts, su.grid, opts, params, steps=0, diag=True)[1])
+                dumps[sd] = dict(D=D, steps=cpp["steps"], twin=float(np.max(np.abs(Dt[:, cols] - D[:, cols]))),
+                                 rho=np.asarray(S0.rho), periodic=su.bc == "periodic")
+            D0, D1 = dumps[False]["D"], dumps[True]["D"]
+            host_dose = bool(np.all(D0[:, 9] == 0.0) and np.all(D0[:, 10] == 0.0))
+            same_x0 = bool(np.array_equal(D0[:, 1], D1[:, 1]))
+            if kind == "s2max":
+                err = 0.0 if (np.all(D1[:, 9] == -1.0)
+                              and np.all(D1[:, 10] == 0.75 * (1.0 - D1[:, 1] * D1[:, 1]))) else float("inf")
+            else:
+                a_want, s2_want = opt_dose_np(D1, dumps[True]["rho"], dumps[True]["periodic"], kind, OPTWIN, layers)[:2]
+                err = float(max(np.max(np.abs(D1[:, 9] - a_want)), np.max(np.abs(D1[:, 10] - s2_want))))
+            acts = bool(np.any(D1[:, 10] != 0.0))
+            one = dumps[False]["steps"] == dumps[True]["steps"] == 1
+            good = (host_dose and same_x0 and err <= 1e-12 and acts and one and dumps[False]["twin"] <= TOL_DUMP
+                    and dumps[True]["twin"] <= TOL_DUMP)
+            ok &= good
+            rows.append(dict(test=test, variant=vname, host_dose_without=host_dose, same_x0=same_x0, dose_err=err,
+                             x0_max=float(D1[:, 1].max()), twin_without=dumps[False]["twin"],
+                             twin_with=dumps[True]["twin"], one_step=bool(one), passed=bool(good)))
+            print(f"  {test} {vname}: one step (x0 up to {D1[:, 1].max():.3f}); without sdose the host's dose "
+                  f"(a = s2 = 0): {host_dose}; with sdose=1 the operator's, against numpy {err:.1e}; the same x0: "
+                  f"{same_x0}; twin's first step against the C++ dump: {dumps[False]['twin']:.1e} without, "
+                  f"{dumps[True]['twin']:.1e} with: {'PASS' if good else 'FAIL'}")
+    return dict(rows=rows, passed=bool(ok))
+
+
+def round8_refusals():
+    """Part 14e (SPEC section 20): the refused key sets of the one-step control: s2opt with the network dose, with
+    s2f, with s2, on the upstream path (picard = 2) and with the MK closure (in the C++ only: the twin has the DK
+    closure alone); gateopt without a gate (a constant dose, a network without gate8); optwin without s2opt and
+    gateopt, negative, not an integer, not a number."""
+    nets = net_files()
+    w12 = f"weights={nets[12]}"
+    gated = ["dose=net", w12] + FIX2 + ROUND7_KEYS
+    lw = ["dose=lw"] + FIX2
+    cases = (
+        (gated, ["s2opt=1"], "keys"), (lw + ["s2f=0.85"], ["s2opt=1"], "keys"), (lw + ["s2=0.75"], ["s2opt=1"], "keys"),
+        (["dose=lw"], ["s2opt=1"], "keys"), (["dose=lw", "closure=mk", "picard=3"], ["s2opt=1"], "cpp"),
+        (lw + ["s2=0.75"], ["gateopt=1"], "keys"), (["dose=net", w12] + FIX2 + ["map4=1"], ["gateopt=1"], "keys"),
+        (lw + ["s2=0.75"], [f"optwin={OPTWIN}"], "keys"), (gated, [f"optwin={OPTWIN}"], "keys"),
+        (lw + ["s2opt=1"], ["optwin=-1"], "keys"), (lw + ["s2opt=1"], ["optwin=1.5"], "keys"),
+        (lw + ["s2opt=1"], ["optwin=nan"], "keys"), (lw + ["s2opt=1"], ["optwin=x"], "keys"),
+        (gated + ["gateopt=1"], ["optwin=-1"], "keys"), (gated + ["gateopt=1"], ["optwin=x"], "keys"))
+    return refusals_both(cases, "refused8.bin", hide=(w12,))
+
+
+def opt_grad_check(N=100, Ns=50, hs=(1e-3, 1e-4, 1e-5, 1e-6), n_dir=3, n_steps=20):
+    """Part 5d (round 8, SPEC section 20): the one-step control enters the dose as a number without a derivative
+    (its arguments, the face Courant number and the resolution of the window, are under stop_gradient, as the
+    gate's x8), so over several steps the gradient leaves out the path state -> control, as it leaves out the path
+    state -> gate. Checked with a 12-input network (netio.init_lw12, output biases (-0.5, 0.3): an unsaturated
+    level) and the keys of round 8:
+    (a) one step from the initial data of smooth (N = 100, cfl 0.4, where the gate of the initial data is between
+        0.69 and 1; on 50 cells it is fully open; the control and the gate depend on the state before the step only,
+        so the loss of the step is a smooth function of the parameters): the gate is partly open on some faces and
+        the control moves s2 there; jvp against central differences (1e-5 relative at the best h, 3 random unit
+        directions; loss = mean((rho1 - rho0)^2) + mean((q1 - q0)^2)), and reverse mode grad . v = jvp (1e-10);
+    (b) the same step without gate_opt gives another state (the control acts) and another gradient;
+    (c) a rollout of 20 steps on sod (N = 50; windows of constant density: R = 0 exactly, where a derivative of
+        the cube root would be infinite): the reverse-mode gradient is finite and grad . v = jvp (1e-10)."""
+    params = T.as_params(netio.init_lw12(seed=0, out_bias=(-0.5, 0.3)))
+    keys = ["dose=net"] + ROUND8_KEYS + FIX2
+    opts = dataclasses.replace(T.parse_keys(keys + ["cfl=0.4"])[0], fct_grad_delta=1e-10)
+    S0, su = T.init_test("smooth", N, cfl=0.4)
+    dt = T._dt_cfl(S0, su.consts, 10, opts, su.grid)
+
+    def mkloss(o):
+        def loss(prm):
+            S1 = T.step(S0, dt, su.consts, su.grid, o, prm, steps=10)
+            return jnp.mean((S1.rho - S0.rho) ** 2) + jnp.mean((S1.q - S0.q) ** 2)
+        return loss
+    loss = mkloss(opts)
+    loss_j = jax.jit(loss)
+    jvp_j = jax.jit(lambda p, v: jax.jvp(loss, (p,), (v,)))
+    grad = jax.jit(jax.grad(loss))(params)
+    D = np.asarray(T.step(S0, dt, su.consts, su.grid, opts, params, steps=10, diag=True)[1])
+    nf = len(T.DUMP_FIELDS)
+    a_np, s2_np, g8, v1, _, _ = opt_dose_np(D, np.asarray(S0.rho), True, "net", OPTWIN,
+                                            netio.init_lw12(seed=0, out_bias=(-0.5, 0.3)))
+    blended = int(np.sum((g8 > 0.0) & (g8 < 1.0) & ((1.0 - g8) * (v1 - 0.75) > 1e-3)))
+    dose_err = float(max(np.max(np.abs(D[:, 9] - a_np)), np.max(np.abs(D[:, 10] - s2_np))))
+    rng = np.random.default_rng(808)
+    rows = []
+    for d in range(n_dir):
+        v = [(rng.normal(size=W.shape), rng.normal(size=b.shape)) for W, b in params]
+        nrm = math.sqrt(sum(float(np.sum(W * W) + np.sum(b * b)) for W, b in v))
+        v = [(jnp.asarray(W / nrm), jnp.asarray(b / nrm)) for W, b in v]
+        dL = float(jvp_j(params, v)[1])
+        gv = sum(float(jnp.sum(gW * vW) + jnp.sum(gb * vb)) for (gW, gb), (vW, vb) in zip(grad, v))
+
+        def shifted(h):
+            return [(W + h * vW, b + h * vb) for (W, b), (vW, vb) in zip(params, v)]
+        rel = {h: abs((float(loss_j(shifted(h))) - float(loss_j(shifted(-h)))) / (2.0 * h) - dL) / max(abs(dL), 1e-300)
+               for h in hs}
+        rows.append(dict(direction=d, jvp=dL, rel={f"{h:g}": rel[h] for h in hs}, rel_best=min(rel.values()),
+                         rel_reverse=abs(gv - dL) / max(abs(dL), 1e-300)))
+    one_ok = (blended > 0 and dose_err <= 1e-10 and all(r["rel_best"] <= TOL_GRAD and r["rel_reverse"] <= 1e-10
+                                                         for r in rows))
+    # (b) without gate_opt: another state and another gradient
+    opts_p = dataclasses.replace(opts, gate_opt=False, opt_win=0)
+    S1 = T.step(S0, dt, su.consts, su.grid, opts, params, steps=10)
+    S1p = T.step(S0, dt, su.consts, su.grid, opts_p, params, steps=10)
+    d_state = float(np.max(np.abs(np.asarray(S1.rho) - np.asarray(S1p.rho))))
+    grad_p = jax.jit(jax.grad(mkloss(opts_p)))(params)
+
+    def flat(g):
+        return np.concatenate([np.ravel(np.asarray(x)) for W, b in g for x in (W, b)])
+    g_rel = float(np.max(np.abs(flat(grad) - flat(grad_p))) / max(np.max(np.abs(flat(grad))), 1e-300))
+    acts = d_state > 1e-8 and g_rel > 1e-6
+    release_compiled()
+    # (c) a rollout on sod: finite gradient, reverse = forward
+    Ss, sus = T.init_test("sod", Ns)
+    opts_s = dataclasses.replace(T.parse_keys(keys)[0], fct_grad_delta=1e-10)
+    _, _, _, dts = T.rollout(params, Ss, sus.consts, sus.grid, opts_s, n_steps, return_dts=True)
+
+    def loss_s(prm):
+        S, _, _ = T.rollout(prm, Ss, sus.consts, sus.grid, opts_s, n_steps, dt_seq=dts)
+        return jnp.mean((S.rho - Ss.rho) ** 2)
+    gs = jax.jit(jax.grad(loss_s))(params)
+    finite = bool(all(np.all(np.isfinite(np.asarray(x))) for x in jax.tree_util.tree_leaves(gs)))
+    gn = float(np.max(np.abs(flat(gs))))
+    v = [(rng.normal(size=W.shape), rng.normal(size=b.shape)) for W, b in params]
+    v = [(jnp.asarray(W), jnp.asarray(b)) for W, b in v]
+    dLs = float(jax.jit(lambda p, t: jax.jvp(loss_s, (p,), (t,)))(params, v)[1])
+    gvs = sum(float(jnp.sum(gW * vW) + jnp.sum(gb * vb)) for (gW, gb), (vW, vb) in zip(gs, v))
+    rev_s = abs(gvs - dLs) / max(abs(dLs), 1e-300)
+    Dr = rollout_dumps(params, Ss, sus, opts_s, dts)
+    flat_faces = int(np.sum(np.asarray([rw_np(np.asarray(Ss.rho), False, OPTWIN) == 0.0])))
+    roll_ok = finite and gn > 0.0 and rev_s <= 1e-10 and flat_faces > 0 and bool(np.all(np.isfinite(Dr)))
+    release_compiled()
+    passed = bool(one_ok and acts and roll_ok)
+    print(f"\n== 5d. gradient with the one-step control (round 8, SPEC section 20; 12-input network, the keys of "
+          f"round 8) ==")
+    print(f"  one step on smooth (N={N}, cfl 0.4): the gate partly open with the control moving s2 on {blended} faces; "
+          f"the twin's dumped (a, s2) against numpy {dose_err:.1e}")
+    for r in rows:
+        print(f"    dir {r['direction']}: jvp {r['jvp']:+.6e}  rel err " + " ".join(f"h={h}: {e:.1e}"
+              for h, e in r["rel"].items()) + f"  best {r['rel_best']:.1e}; grad.v vs jvp {r['rel_reverse']:.0e}")
+    print(f"  without gate_opt the step's density differs by {d_state:.1e} and the gradient by {g_rel:.1e} (relative): "
+          f"the control acts: {acts}")
+    print(f"  rollout of {n_steps} steps on sod (N={Ns}; {flat_faces} faces of a flat window in the initial data): "
+          f"gradient finite: {finite} (max |g| = {gn:.2e}); grad.v vs jvp {rev_s:.0e}: "
+          f"{'PASS' if passed else 'FAIL'}")
+    return dict(rows=rows, blended=blended, dose_err=dose_err, state_diff_without=d_state, grad_diff_without=g_rel,
+                rollout_finite=finite, rollout_grad_max=gn, rollout_rel_reverse=rev_s, flat_faces=flat_faces,
+                passed=passed)
 
 
 # the refused relaxation keys (SPEC section 13): main_ldo1d exits with status 2 and twin.parse_keys raises ValueError
@@ -1886,6 +2325,8 @@ def run_case(c, cpp, workers=3):
                              periodic=su.bc == "periodic", bc=su.bc)
     if c.get("gate7"):         # part 13b: the window and the dead zone of the case's gate
         res["gate7"] = c["gate7"]
+    if c.get("round8"):        # part 14b: the kind of the case's dose, the window of its control, its network
+        res["round8"] = c["round8"]
     return res
 
 
@@ -2966,8 +3407,9 @@ def main():
     r5s = sel(round5_list(nets)) if "round5" not in skip else []
     r6s = sel(round6_list(nets)) if "round6" not in skip else []
     r7s = sel(round7_list(nets)) if "round7" not in skip else []
+    r8s = sel(round8_list(nets)) if "round8" not in skip else []
     tests = sorted({(c["test"], c["N"], tuple(sorted(T.parse_keys(c["phys"])[1].items())))
-                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s + r5s + r6s + r7s})
+                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s + r5s + r6s + r7s + r8s})
     init_rows = initial_data([(t, N, dict(over)) for t, N, over in tests] + [
         ("wave", 64, dict(k=3.0, amp=0.1)), ("wave", 32, dict(k=15.0, amp=1e-6, var="u", M=2.0)),
         ("wave", 32, dict(k=7.0, amp=-1e-7, var="p", M=0.01))])
@@ -3080,6 +3522,27 @@ def main():
         ok &= (all(r["passed"] for r in rows) and res["gate_faces"]["passed"] and res["gate_waves"]["passed"]
                and res["round7_corner"]["passed"] and res["round7_refused"]["passed"])
         release_compiled()
+    if r8s:
+        rows = run_cases(r8s, f"14. round 8 (SPEC section 20): the dose from the first step (sdose=1), the one-step "
+                              f"control alone (lw s2opt=1 optwin={OPTWIN}: S2OPT) and under the gate of net12 "
+                              f"(gateopt=1 optwin={OPTWIN}), on the round-4 host", args.workers)
+        print("== 14b. the dose of each case in the last-step dumps against numpy (resolution of the window, the "
+              "control by bisection, gate, mapping) ==")
+        res["opt_faces"] = opt_faces(rows)
+        print("== 14c. waves: under the closed gate S2OPT (C++ and twin); under the open gate the run without the "
+              "keys ==")
+        res["opt_waves"] = opt_waves()
+        print("== 14d. the dose of the first step, with and without sdose=1 (C++ dump against numpy; the twin's "
+              "first step) ==")
+        res["opt_first_step"] = opt_first_step()
+        print("== 14e. refused s2opt, gateopt and optwin keys (SPEC section 20) ==")
+        res["round8_refused"] = round8_refusals()
+        for r in rows:
+            r.pop("_front", None)
+        res["round8"] = rows
+        ok &= (all(r["passed"] for r in rows) and res["opt_faces"]["passed"] and res["opt_waves"]["passed"]
+               and res["opt_first_step"]["passed"] and res["round8_refused"]["passed"])
+        release_compiled()
     if "fourier" not in skip:
         res["fourier"] = fourier_test(args.workers)
         ok &= res["fourier"]["passed"]
@@ -3097,6 +3560,9 @@ def main():
         release_compiled()
         res["floor_grad"] = floor_grad_check()
         ok &= res["floor_grad"]["passed"]
+        release_compiled()
+        res["opt_grad"] = opt_grad_check()
+        ok &= res["opt_grad"]["passed"]
         release_compiled()
     if "bench" not in skip:
         print("\n== 6. benchmark: training rollout, dose net (8-32-32-2), host fix, FCT on, 200 steps ==")

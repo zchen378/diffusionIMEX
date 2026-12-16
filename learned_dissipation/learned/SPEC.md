@@ -1,4 +1,4 @@
-# Learned dose, rounds 1-6: specification
+# Learned dose, rounds 1-8: specification
 
 This file is the contract between the C++ operator (`host1d/ldo1d.hpp`, `host1d/ldo_net.hpp`, `host1d/main_ldo1d.cpp`)
 and the differentiable JAX twin (`learned/twin.py`). Both must implement exactly what is written here; the golden test
@@ -14,7 +14,9 @@ from the corner where the density profile is resolved (section 15), the floor in
 the fastest gas nearby (section 16); its host includes the relaxed FCT bounds. Round 5 gives the network a tenth
 input, the monotonicity feature `x9` (sections 2 and 17), and round 6 two more, the front features `x10` and `x11`
 (sections 2 and 18); the operator and its keys are those of round 4. In round 7 the gate reads the mean of `x8`
-over the faces within 8 faces of the face (section 19).
+over the faces within 8 faces of the face (section 19). In round 8 the dose is the operator's from the first step,
+and where the gate is closed the dispersion coefficient is the one-step control, a closed form of the face Courant
+number and of the resolution of the density profile, in place of the corner (section 20).
 Everything learned runs on the first-order host with the host fix
 (`ce=1 jacobi=1 warm=1 picard=3`) and its Mach guard (section 4), which is on by default with the host fix.
 
@@ -200,8 +202,8 @@ to `x11`), in the C++ and in the twin; any other number of inputs is refused. C+
 `[nu^2, mu_hi] x [s2_lo, s2_hi]` is inside the exact joint admissible set of the explicit first-order host
 (`bands/FIRST_ORDER.md`: the full band [nu^2, 1] holds for s2 in [-3, 3/4 (1-nu^2)]; with 2 Picard iterations the cap
 `mu_hi` was derived for the reassembly update (`ce=0`), s2 in [-2, 0] and local Mach numbers M <= 1 only). During the
-first `startup` steps the dose is the host: `a = 0`, `s2 = 0`. The level used is `clamp(a, -1, 1)` (also for
-`dose=const` with `|a| > 1`); the dump and `Stats::sum_a` record the clamped value.
+first `startup` steps the dose is the host: `a = 0`, `s2 = 0` (not with `sdose=1`, section 20). The level used is
+`clamp(a, -1, 1)` (also for `dose=const` with `|a| > 1`); the dump and `Stats::sum_a` record the clamped value.
 
 The existing doses (`host`, `lw`, `lxf`, `const`, `ev`) get `s2 = clamp(P.s2_const, s2_lo, s2_hi)` at every face
 (after startup); `P.s2_const = 0` (default) must reproduce the current results bit for bit.
@@ -1622,3 +1624,213 @@ network.
   cfl 0.1, T = 1, is above 1.3 times S2MAX's error with the gate of section 15 and at most 1.005 times with
   `gate8win=8` (measured 1.474 and 0.997); on 66.7 cells per wavelength with `gate8win=8` at most 0.9 times
   (measured 0.747).
+
+## 20. The dose from the first step, and the one-step control (round 8)
+
+Two findings on resolved entropy waves at `eps = 1` (N = 200, `rho = 1 + 0.3 cos(2 pi k x)`, `u = 1`, the round-4
+host, L1 density error at T = 1):
+
+- **The startup steps.** In the first `startup` = 5 steps every dose is the host's (section 4: `a = 0`, `s2 = 0`,
+  upwind) and the time step is the acoustic one: on the wave a Courant number of `cfl / (1 + c)` with
+  `c = sqrt(1.4 / 0.7)`, 0.373 at cfl 0.9 (measured `dt / dx`). Five upwind steps at the Courant number `nu` damp a
+  mode by `10 (nu - nu^2) sin^2(phi / 2)` of its amplitude more than five Lax-Wendroff steps. On 200 cells per
+  wavelength at cfl 0.9 that is 5.8e-4 of the amplitude, an L1 error of 1.10e-4; S2MAX's measured error is 1.106e-4
+  with the host's dose in those steps and 9.7e-6 with the corner in them (`sdose=1`, below). Taken in quadrature
+  with the error of the run with `sdose=1`, the estimate gives the measured error within 0.4 % in the six cases
+  compared (cfl 0.9 on 200, 100 and 50 cells per wavelength, cfl 0.5 on 200 and 100, cfl 0.1 on 200). With
+  `sdose=1` S2MAX's error is lower by 91, 83, 66 and 40 % at cfl 0.9 on 200, 100, 50 and 25 cells per wavelength,
+  by 57, 31, 11 and 2 % at cfl 0.5, and by 7 % or less at cfl 0.1.
+- **The corner is not the best control on the frontier.** On the frontier `mu = mu_min(nu, s2)` (section 12) a
+  control above the corner, `s2 = v (1 - nu^2)` with `v > 3/4`, removes dispersion at the price of dissipation that
+  is second order in `v - 3/4`. The value of `v` with the smallest error of one step depends on the Courant number
+  and on the resolution of the profile, and it has a closed form to leading order (below).
+
+### The dose from the first step (`sdose=1`)
+
+Key `sdose=0|1`: C++ `Params::startup_dose`, twin `Opts.startup_dose`; default 0, the rule of section 4 (the same
+code path: `sdose=0` writes the output file of the run without the key). With `sdose=1` the dose of every step is
+the operator's (level, `s2`, the mapping of section 12 where it applies, the gate, the control below); the first
+`startup` steps keep the acoustic time step. Nothing changes with `dose=host` or with `startup=0`.
+
+### The one-step control `v1(nu, R)`
+
+On a single mode `exp(i j phi)` one step multiplies the amplitude by (section 12)
+
+    G(phi) = 1 - 2 mu S - i nu sin(phi) (1 + (2/3) s2 S),        S = sin^2(phi / 2)
+
+and the exact transport by `exp(-i nu phi)`. With `s2 = (3/4 + w)(1 - nu^2)` and `mu = mu_min(nu, s2)`, to leading
+order in `phi`:
+
+    Re (G - exp(-i nu phi)) = -(mu - nu^2) phi^2 / 2 = -kappa w^2 phi^2 / 2
+    Im (G - exp(-i nu phi)) = (nu phi^3 / 6) (1 - nu^2 - s2) = beta phi^3 (1/4 - w)
+    kappa = 16 nu^2 (1 - nu^2) / (9 (3 + nu^2)),        beta = nu (1 - nu^2) / 6
+
+`mu_min - nu^2 = kappa w^2 + O(w^3)` is the expansion of the frontier about the corner (against `mu_min` from `Psi`:
+within 1.2 % at `w = 0.01` for `nu` from 0.05 to 0.97). The squared modulus `kappa^2 w^4 phi^4 / 4 + beta^2 phi^6
+(1/4 - w)^2` is smallest where
+
+    w^3 + A w - A / 4 = 0,        A = 2 beta^2 phi^2 / kappa^2 = 9 R (3 + nu^2)^2 / (128 nu^2)
+
+with `R = sin^2(phi / 2)`, the resolution of the mode (`phi^2 = 4 R` to leading order). The cubic has one real
+root, in `[0, 1/4)`. The control is
+
+    v1(nu, R) = 3/4 + w
+    A = min(1e4, 9 R ((3 + nu^2) (3 + nu^2)) / max(128 nu^2, 1e-300))                (C++: kOptAmax = 1e4)
+    c = cbrt(A / 8 + sqrt(A A / 64 + A A A / 27))
+    c > 0:   d = A / (3 c),   w = 0.25 A / (c c + A / 3 + d d)
+    else:    w = 0
+
+`c - d` is Cardano's root; the last line evaluates it as `(c^3 - d^3) / (c^2 + c d + d^2)` with `c^3 - d^3 = A / 4`
+and `c d = A / 3`, without the cancellation of the two (Newton distance to the root at most 1.1e-16 over random
+`(nu, R)`; `c - d` itself: 6e-15). Both implementations evaluate these expressions in this order.
+
+- **Limits.** `R = 0` gives `v1 = 3/4` exactly at any `nu`: the corner. For small `A`, `w = (A / 4)^(1/3)`; for
+  large `A`, `w = 1/4 - 1 / (64 A)`: towards `s2 = 1 - nu^2`, where the leading dispersion error vanishes, reached
+  to 1.6e-6 at the cap of `A` (`nu -> 0` with `R > 0`, or `R` large). `v1` rises as the wave gets shorter and as
+  the Courant number falls (`kappa` vanishes like `nu^2`, so at a small Courant number the frontier costs little):
+
+  | cells per wavelength | 200 | 100 | 50 | 25 | 10 |
+  |---|---|---|---|---|---|
+  | `v1`, `nu = 0.1` | 0.875 | 0.921 | 0.962 | 0.987 | 0.998 |
+  | `v1`, `nu = 0.5` | 0.803 | 0.829 | 0.866 | 0.911 | 0.965 |
+  | `v1`, `nu = 0.9` | 0.790 | 0.812 | 0.842 | 0.882 | 0.942 |
+
+- **Against the exact factor.** One-step error `|G - exp(-i nu phi)|` on the frontier relative to the corner's,
+  with `v1` and, in brackets, the smallest over a scan of `v` from 0.75 to 1.45 in steps of 0.005:
+
+  | cells per wavelength | 200 | 100 | 50 | 33.3 |
+  |---|---|---|---|---|
+  | `nu = 0.1` | 0.586 (0.580) | 0.417 (0.408) | 0.250 (0.240) | 0.174 (0.162) |
+  | `nu = 0.3` | 0.777 (0.776) | 0.660 (0.656) | 0.500 (0.489) | 0.393 (0.374) |
+  | `nu = 0.5` | 0.832 (0.831) | 0.737 (0.735) | 0.598 (0.589) | 0.495 (0.477) |
+  | `nu = 0.7` | 0.857 (0.857) | 0.773 (0.772) | 0.645 (0.638) | 0.545 (0.528) |
+  | `nu = 0.9` | 0.870 (0.870) | 0.792 (0.790) | 0.668 (0.662) | 0.570 (0.553) |
+
+  The error with `v1` is within 5 % of the smallest from 50 cells per wavelength up (largest ratio 1.041) and within
+  10 % at 33.3 (1.076, at `nu = 0.1`).
+- **Over a run.** On a resolved wave the error at T = 1 with `sdose=1` follows the one-step ratio: S2OPT (below)
+  against S2MAX 0.736 on 100 cells per wavelength at cfl 0.5 (one-step ratio 0.737), 0.661 on 50 at cfl 0.9
+  (0.668), 0.585 on 200 at cfl 0.1 (0.586).
+
+### The resolution `Rw` (`optwin=<W>`)
+
+The control reads the resolution from the density of the state before the step, like `x8`. With `num(f) = T^2 +
+Q^2` and `den(f) = D_C^2 + S^2 + t^2` the two parts of `R4` at face `f = 0..N` (section 2; at a boundary through the
+ghost cells of `Ext`; periodic: face `N` is face 0):
+
+    periodic:     Rw(f) = (1/4) sqrt( sum_{k = -W..W} num((f + k) mod N) / sum_{k = -W..W} den((f + k) mod N) )
+    otherwise:    the two sums over the faces of the domain, 0 <= f + k <= N
+
+Each sum is taken as `p(f) + sum_{k = 1..W} (p(f - k) + p(f + k))`, a face outside the domain counting 0, in this
+order in both implementations (as the gate's window, section 19). Key `optwin=<W>`: C++ `Params::opt_win`, twin
+`Opts.opt_win`; an integer, default 0: `Rw` is the face's own `R4`, without the floor and the logarithm of `x8`.
+
+- **Single mode.** `num = 16 sin^4(theta / 2) (D_C^2 + S^2)` at every face, so `Rw = sin^2(theta / 2)` for any
+  window, up to the regularisation `t`: on a wave of 200 cells per wavelength the dumped `s2 / (1 - x0^2)` is
+  `v1(x0, sin^2(pi / 200))` within 3e-7 with `W = 0` (largest at the crests, where `D_C = 0`) and within 1.2e-8
+  with `W = 8`.
+- **Flat window.** Where the density is constant on the cells of the window, `Rw = 0` and the control is the
+  corner exactly. `Rw` has no upper bound (at the foot of a front `D_C` and `S` can vanish where `T` and `Q` do
+  not); the cap of `A` bounds `v1` below 1.
+- **Why a window.** The ratio of the sums weights each face by the size of its differences, and a perturbation at
+  single faces moves it little. With the face's own `R4` the control differs from face to face on a profile that is
+  not a single mode: on the last step of the smooth test (N = 200, cfl 0.95) `v1` ranges over [0.780, 0.991] with
+  `W = 0` and over [0.822, 0.907] with `W = 8`, and at cfl 0.4 the final state of S2OPT moves by 3e-6 under
+  perturbations at round-off level with `W = 0` and by 4e-13 with `W = 8` (the spread of section 10). `W = 8` is
+  the window of `x9` and of the gate.
+
+### On the exact set (`s2opt=1`)
+
+Key `s2opt=0|1`: C++ `Params::s2opt`, twin `Opts.s2opt`; for the doses `host|lw|lxf|const`. The dispersion
+coefficient is the control on the set of section 12,
+
+    s2 = min(1.45 (1 - x0^2), max(-3, v1(x0, Rw) (1 - x0^2)))
+
+(the clamp of section 12; `v1 < 1`, so it does not bind), and the level's dissipation is raised to the band of
+section 12 as for `s2f`: `mu = min(mu_top, max(mu_lo, mu(a)))` with `[mu_lo, mu_top]` from `band_capped(x0, s2)`.
+**S2OPT** is `dose=lw s2opt=1 optwin=8`: the frontier with the one-step control. It replaces the constant of
+`s2f=<v>` by a function of the face Courant number and the resolution; where `Rw = 0` it is S2MAX.
+
+### Under the gate of the network (`gateopt=1`)
+
+Key `gateopt=0|1`: C++ `Params::gate_opt`, twin `Opts.gate_opt`; for `dose=net` with a gate (`gate8 > 0`). The
+gate of section 15 scales the network's deviation from the corner; with `gateopt=1` the value it returns to is the
+control. After `z1 <- g8 z1` and the mapping of section 12 (`s2 = sc + n z1` for `z1 >= 0`, `sc + (sc + 3) z1`
+otherwise; `n = 1 - x0^2`, `sc = 0.75 n`):
+
+    s2 <- s2 + n ((1 - g8) (v1(x0, Rw) - 0.75))
+    s2 <- min(1.45 n, max(-3, s2))
+
+so for `z1 >= 0`, before the clamp, `s2 / n = (1 - g8) v1 + g8 (3/4 + z1)` with `z1` the network's output. The
+level is unchanged: `a = g8 (clamp(z0, -1, 1) + 1) - 1`. `g8` is the gate of the run (the face's `x8`, the window
+mean with `gate8win`, the dead zone with `gate8lo`).
+
+- **Closed gate.** `(a, s2) = (-1, v1 n)`: the dose of S2OPT. A run with the gate closed at every face is S2OPT to
+  round-off per step (not bit for bit, as in section 19): a random network on a wave of 200 cells per wavelength
+  ends within 5e-15 of S2OPT with converged pressure solves, and 3e-6 from S2MAX.
+- **Open gate.** With `g8 = 1` the added term is zero and the dose is the network's: on a wave of 10 cells per
+  wavelength the C++ writes the output file of the run without the key.
+- **Flat window.** `v1 = 3/4`: the dose of the run without the key.
+
+### Guarantees
+
+Both keys set `s2` inside `[-3, 1.45 (1 - x0^2)]` and leave `mu` on the exact band of that `s2`, so the pairs
+`(mu, s2)` stay in the set of section 12: admissibility, `viol_joint`, the validated stability domain, the Mach
+guard and the FCT bounds carry over. `sdose=1` applies the same operator in the first steps, at the smaller
+Courant numbers of the acoustic step.
+
+Refused (`check_config`, `Opts.validate`): `s2opt=1` with `dose=net` or `dose=ev` (the network takes the control
+under its gate), with `s2f` or a nonzero `s2`, with `picard=2`, with the MK closure; `gateopt=1` without a gate
+(`gate8 = 0`, which includes every dose other than a mapped network); `optwin` negative or not an integer (the
+driver refuses a value that is not a number, exit status 2); `optwin > 0` without `s2opt` and `gateopt`. The twin
+has neither `dose=ev` nor the MK closure.
+
+### Twin
+
+`Opts.startup_dose`, `Opts.s2opt`, `Opts.gate_opt`, `Opts.opt_win`. `resolution_parts` returns `(num, den)`,
+`opt_resolution` takes the two sums in the order above from the index arrays of the gate's window, and
+`one_step_control` evaluates the expressions above (`c > 0` through `where`, with `c` replaced by 1 in the unused
+branch). The arguments of the control, `x0` and `Rw`, are under `stop_gradient`: the control enters the dose as a
+number, like `x8` and the gate, and the gradient of a rollout leaves out the path from the state to the control.
+At `R = 0` the cube root has an infinite derivative; under `stop_gradient` it is never differentiated. With
+`startup_dose` the dose mask of the startup steps is off and `run` keeps the acoustic time step.
+
+### Tests
+
+- **Golden test (part 14).** The cases of part 12 with the keys of round 7 and `gateopt=1 optwin=8 sdose=1`
+  (`net12`, and the corner network on smooth); S2OPT with `sdose=1` on sod, lax, smooth (cfl 0.4 and 0.95) and
+  contact, with `optwin=0` on smooth and `optwin=3` on sod; S2MAX with `sdose=1` on sod and smooth (cfl 0.95);
+  without `sdose`: `net12` on sod and S2OPT on smooth. Teacher forcing and the dump as in part 2.
+  - 14b: on the last step of every case with the control, the dumped `(a, s2)` against numpy: `Rw` from the state
+    before the step, the root of the cubic by bisection, the network, the gate and the mapping (1e-12); the twin's
+    `Rw` against numpy (1e-12 relative) and its control against the bisection (1e-14); the corner exactly on a flat
+    window. Over the cases: faces where the control moves `s2` under a closed gate and under a partly open one,
+    faces of a flat window, faces with `A` at its cap.
+  - 14c: `net12` on waves at cfl 0.5. On 200 cells per wavelength (the gate closed at every face) the dumped level
+    is -1, `s2 / (1 - x0^2)` is above 0.76, the final state is S2OPT's to 1e-9 in the C++ and in the twin, and more
+    than 1e-6 from S2MAX's. On 10 cells per wavelength (the gate open) the C++ writes the output file and the dump
+    of the run without `gateopt` and `optwin` bit for bit; the twin's final state is that of its run without them
+    to 1e-12 (measured 2.5e-15; the two are different compiled programs).
+  - 14d: one step from the initial data of sod and smooth with S2MAX, S2OPT and `net12`: without `sdose` the dumped
+    dose is the host's, with it the operator's (numpy, 1e-12) at the same Courant numbers; the twin's first step
+    against the dump in both variants (1e-10).
+  - 14e: the refusals above (the MK closure in the C++ only).
+  - 5d (gradient): one step from the initial data of smooth (N = 100, the gate partly open, the control moving
+    `s2`): jvp against central differences (1e-5) and reverse mode against jvp (1e-10); without `gate_opt` another
+    state and another gradient; a rollout of 20 steps on sod (windows of constant density): the gradient is finite
+    and reverse mode equals jvp.
+- **verify_prototype (check 17).** Two random 12-input networks with the keys of round 7 and `gateopt=1 optwin=8
+  sdose=1`, and S2OPT with `sdose=1`, on the cases of check 10: the checks of 11a. The control against the exact
+  amplification factor in numpy: `kappa`, the root of the cubic (Newton distance below 1e-15), the table of
+  errors above with its bounds. S2OPT on single modes, one step: the dumped `s2 / (1 - x0^2)` is `v1(x0, sin^2(pi
+  k / N))` at every face with `W = 0` and `W = 8` (200 to 10 cells per wavelength, cfl 0.1, 0.5, 0.9). The dump of the
+  last step of full runs (smooth, contact, sod, lax) against numpy with `Rw` from the state before that step
+  (`trace=`), for S2OPT and for the random networks under the gate. The two limits of the gate (the closed gate
+  with converged solves, 1e-12; the open gate bit for bit). The dose of the first step with and without `sdose`;
+  `sdose=1` with `dose=host` and with `startup=0`, and each key of this section at 0, write the output file of the
+  run without it. S2OPT against S2MAX on resolved waves at T = 1 against the one-step ratio (within 0.03), and
+  S2MAX at cfl 0.9 on 50 cells per wavelength with `sdose=1` at most 0.4 of its error without (measured 0.338).
+  The refusals. A regression on a trained network: the final network of round 7, seed 0
+  (`learned/weights/round7/r7d_it250.txt`) on waves of 200 and 100 cells per wavelength at cfl 0.5, T = 1,
+  `sdose=1`: at least 0.98 of S2MAX's error with the keys of round 7 (the gate is closed), at most 0.86 and 0.77
+  with `gateopt=1 optwin=8` (measured 1.000 and 0.997; 0.831 and 0.736).

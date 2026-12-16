@@ -295,6 +295,16 @@ class Opts:
     fct_relax: float = 0.0        # fctrelax=<kappa>: raise (lower) the density bound of a cell by kappa |c| next to a
                                   # local maximum (minimum) of rho^n, c = minmod of the 3 second differences (0: off)
     fct_relax_ratio: float = 0.5  # fctratio=<sigma>: only where min |d| >= sigma max |d| (smooth curvature)
+    # round 8 (SPEC section 20; ldo1d::Params startup_dose, s2opt, gate_opt, opt_win)
+    startup_dose: bool = False    # sdose=0|1: the dose of the operator from the first step on; the first `startup`
+                                  # steps keep the acoustic CFL (False: host dose in those steps, rounds 1 to 7)
+    s2opt: bool = False           # s2opt=0|1: doses host|lw|lxf|const with the one-step control on the exact set,
+                                  # s2 = v1(x0, Rw) (1 - x0^2), mu raised to mu_min (one_step_control)
+    gate_opt: bool = False        # gateopt=0|1: dose=net with gate8 > 0: the value under the closed gate is v1 in
+                                  # place of the corner, s2 / (1 - x0^2) = (1 - g8) v1 + g8 (3/4 + z1) for z1 >= 0
+    opt_win: int = 0              # optwin=<W>: Rw from the sums of the two parts of R4 over the faces within W faces
+                                  # of the face (periodic: modulo N; transmissive: the faces of the domain). 0: the
+                                  # face's own R4. Needs s2opt or gate_opt
 
     def __post_init__(self):
         self.validate()
@@ -364,6 +374,20 @@ class Opts:
                 raise ValueError("s2_frontier and s2_const exclude each other")
             if int(self.picard) == 2:
                 raise ValueError("s2_frontier needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)")
+        if self.s2opt:   # SPEC section 20
+            if self.dose == "net":
+                raise ValueError("s2opt is the one-step control of the doses host|lw|lxf|const (the network takes it "
+                                 "under its gate with gate_opt)")
+            if self.s2_frontier is not None or self.s2_const != 0.0:
+                raise ValueError("s2opt excludes s2_frontier and s2_const")
+            if int(self.picard) == 2:
+                raise ValueError("s2opt needs picard = 3 (the 2-Picard cap holds for s2 in [-2, 0] only)")
+        if self.gate_opt and not float(self.gate8) > 0.0:
+            raise ValueError("gate_opt sets the value under the closed gate (gate8 > 0)")
+        if isinstance(self.opt_win, bool) or not isinstance(self.opt_win, int) or self.opt_win < 0:
+            raise ValueError(f"optwin must be an integer >= 0 (got {self.opt_win!r})")
+        if self.opt_win > 0 and not (self.s2opt or self.gate_opt):
+            raise ValueError("optwin is the window of s2opt and gate_opt")
         if self.positivity and not self.cons_energy:
             raise ValueError("positivity (pos=1) needs the conservative energy update (ce=1): the upstream reassembly "
                              "(ce=0) is not conservative (SPEC section 11)")
@@ -505,6 +529,17 @@ def parse_keys(keys):
         if not math.isfinite(v):
             raise ValueError(f"s2_frontier must be finite (got s2f={v!r})")
         o["s2_frontier"] = v
+    if "sdose" in kv:                                 # SPEC section 20
+        o["startup_dose"] = kv.pop("sdose") != "0"
+    if "s2opt" in kv:
+        o["s2opt"] = kv.pop("s2opt") != "0"
+    if "gateopt" in kv:
+        o["gate_opt"] = kv.pop("gateopt") != "0"
+    if "optwin" in kv:
+        v = _strtod("optwin", kv.pop("optwin"))
+        if not (0.0 <= v <= 1e6 and v == math.floor(v)):
+            raise ValueError(f"optwin must be an integer >= 0 (got {v!r})")
+        o["opt_win"] = int(v)
     for key, name in (("peps", "p_eps"), ("ptheta", "pos_theta"), ("pm0", "pos_M0"), ("fctrelax", "fct_relax"),
                       ("fctratio", "fct_relax_ratio")):
         if key in kv:
@@ -993,6 +1028,15 @@ def resolution(v, ix):
     one with 100 cells per wavelength or more, 0.2 more per halving of the cells per wavelength, 0.9 at a jump on the
     face, 1 at grid scale.  Under stop_gradient: its derivative (third and fourth differences over a small
     denominator) is not used in training."""
+    num, den = resolution_parts(v, ix)
+    R4 = 0.25 * jnp.sqrt(num / den)
+    x8 = jnp.where(R4 > X8_FLOOR, jnp.minimum(1.0, 1.0 + jnp.log2(jnp.maximum(R4, X8_FLOOR)) / X8_OCTAVES), 0.0)
+    return lax.stop_gradient(x8)
+
+
+def resolution_parts(v, ix):
+    """ldo1d::resolution_parts: the two parts of R4 = (1/4) sqrt(num / den) at each face, num = T^2 + Q^2 and
+    den = D_C^2 + S^2 + t^2 (SPEC section 2, x8)."""
     vm, v0, v1, v2, v3, v4 = v[ix["cm1"]], v[ix["c0"]], v[ix["c1"]], v[ix["c2"]], v[ix["c3"]], v[ix["c4"]]
     DL, DC, DR = v1 - v0, v2 - v1, v3 - v2
     T = (DR + DL) - 2.0 * DC
@@ -1001,9 +1045,41 @@ def resolution(v, ix):
     e2, e3 = (v1 + v3) - 2.0 * v2, (v2 + v4) - 2.0 * v3
     Q = 0.5 * ((e3 + e0) - (e2 + e1))
     t = 1e-6 * (0.5 * (v1 + v2))
-    R4 = 0.25 * jnp.sqrt((T * T + Q * Q) / (DC * DC + S * S + t * t))
-    x8 = jnp.where(R4 > X8_FLOOR, jnp.minimum(1.0, 1.0 + jnp.log2(jnp.maximum(R4, X8_FLOOR)) / X8_OCTAVES), 0.0)
-    return lax.stop_gradient(x8)
+    return T * T + Q * Q, DC * DC + S * S + t * t
+
+
+def opt_resolution(v, ix, N, bc, W):
+    """SPEC section 20: the resolution Rw of the one-step control, per face (length N + 1):
+    (1/4) sqrt(sum num / sum den) over the faces within W faces of the face (periodic: face indices modulo N;
+    transmissive: the faces 0..N of the domain; W = 0: the face's own R4, without the floor and the logarithm of
+    x8).  Each sum pairs the faces f-k and f+k, as ldo1d does.  No derivative, as x8."""
+    num, den = resolution_parts(lax.stop_gradient(v), ix)
+    if W > 0:
+        left, right, wl, wr, _ = _gate_window(N, bc, W)
+        sn, sd = num, den
+        for k in range(W):
+            sn = sn + (num[left[k]] * wl[k] + num[right[k]] * wr[k])
+            sd = sd + (den[left[k]] * wl[k] + den[right[k]] * wr[k])
+        num, den = sn, sd
+    return 0.25 * jnp.sqrt(num / den)
+
+
+OPT_AMAX = 1e4   # ldo1d kOptAmax
+
+
+def one_step_control(nu, R):
+    """ldo1d::one_step_control (SPEC section 20): v1 = 3/4 + w, w the real root of w^3 + A w - A / 4 = 0 with
+    A = 9 R (3 + nu^2)^2 / (128 nu^2) (capped at OPT_AMAX): the control on the frontier that minimises the
+    leading-order error of one step on a single mode with sin^2(phi / 2) = R.  3/4 exactly where R = 0.  No
+    derivative (its arguments are taken under stop_gradient)."""
+    nu, R = lax.stop_gradient(nu), lax.stop_gradient(R)
+    n2 = nu * nu
+    A = jnp.minimum(OPT_AMAX, 9.0 * R * ((3.0 + n2) * (3.0 + n2)) / jnp.maximum(128.0 * n2, 1e-300))
+    c = jnp.cbrt(A / 8.0 + jnp.sqrt(A * A / 64.0 + A * A * A / 27.0))
+    pos = c > 0.0
+    cs = jnp.where(pos, c, 1.0)
+    d = A / (3.0 * cs)     # w = c - d without the cancellation: (c^3 - d^3) / (c^2 + c d + d^2), c^3 - d^3 = A / 4
+    return jnp.where(pos, 0.75 + 0.25 * A / (cs * cs + A / 3.0 + d * d), 0.75)
 
 
 def monotonicity(v, ix):
@@ -1080,7 +1156,8 @@ S2_CAP = BJ.S2_CAP_FACTOR        # ldo1d kS2CapFactor = 1.45: s2 <= 1.45 (1 - x0
 
 def _exact_map(opts):
     """True if the dose uses the round-2 mapping on the exact joint set (SPEC section 12)."""
-    return (opts.dose == "net" and (opts.map2 or opts.map3 or opts.map4)) or opts.s2_frontier is not None
+    return ((opts.dose == "net" and (opts.map2 or opts.map3 or opts.map4)) or opts.s2_frontier is not None
+            or opts.s2opt)
 
 
 def _s2_range(x0, opts):
@@ -1148,6 +1225,9 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
             n = 1.0 - x0 * x0
             sc = 0.75 * n
             s2 = jnp.where(z1 >= 0.0, sc + n * z1, sc + (sc - S2_LO) * z1)
+            if gated and opts.gate_opt:   # SPEC section 20: under the closed gate the one-step control
+                v1 = one_step_control(x0, opt_resolution(rc, ix, N, grid.bc, int(opts.opt_win)))
+                s2 = s2 + n * ((1.0 - g8) * (v1 - 0.75))
             if opts.clamp_grad == "pass":   # the same clamps (values bit for bit), straight-through toward the inside
                 a = clamp_pass(a, jnp.full_like(a, -1.0), jnp.full_like(a, 1.0))
                 s2 = clamp_pass(s2, jnp.full_like(s2, S2_LO), S2_CAP * n)
@@ -1167,10 +1247,16 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
         if opts.s2_frontier is not None:   # SPEC section 12: the constant control on the exact set
             n = 1.0 - x0 * x0
             s2 = jnp.minimum(S2_CAP * n, jnp.maximum(S2_LO, float(opts.s2_frontier) * n))
+        if opts.s2opt:   # SPEC section 20: the one-step control on the exact set
+            n = 1.0 - x0 * x0
+            v1 = one_step_control(x0, opt_resolution(rc, ix, N, grid.bc, int(opts.opt_win)))
+            s2 = jnp.minimum(S2_CAP * n, jnp.maximum(S2_LO, v1 * n))
     if opts.clamp_grad != "pass":                  # (pass: a is clamped already; a second clamp would halve the
         a = jnp.minimum(1.0, jnp.maximum(-1.0, a))     # gradient at a = -1, where jnp.maximum splits ties)
     # the level used (s_of_level clamps the same way): dump, sum_a
     in_startup = steps < opts.startup
+    if opts.startup_dose:   # SPEC section 20: the dose from the first step (the time step stays acoustic, run())
+        in_startup = jnp.logical_and(in_startup, False)
     a = jnp.where(in_startup, 0.0, a)
     s2 = jnp.where(in_startup, 0.0, s2)
 

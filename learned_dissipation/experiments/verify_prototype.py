@@ -201,6 +201,40 @@
       (learned/weights/round6/r6ds2_it250.txt) on the entropy wave of 100 cells per wavelength at cfl 0.1, T = 1:
       with the gate of round 4 its L1 density error is more than 1.3 times S2MAX's, with gate8win=8 at most 1.005
       times; on 66.7 cells per wavelength with gate8win=8 at most 0.9 times.
+17. Round 8 (learned/SPEC.md, section 20; C++ only): the dose from the first step (sdose=1), the one-step control
+   on the exact set (dose=lw s2opt=1 optwin=8: S2OPT) and under the closed gate of the network (gateopt=1 optwin=8),
+   on the round-4 host:
+   a. the two random 12-input networks of check 15 with the round-7 keys and gateopt=1 optwin=8 sdose=1, and S2OPT
+      with sdose=1, on the cases of check 10: the checks of 11a;
+   b. the one-step control against the exact amplification factor (numpy only): with mu_min from Psi by bisection,
+      mu_min - nu^2 = kappa w^2 near the corner with kappa = 16 nu^2 (1 - nu^2) / (9 (3 + nu^2)) (within 3 % at
+      w = 0.01); the control is a root of w^3 + A w - A / 4; on modes of 50 cells per wavelength and more its
+      one-step error is within 5 % of the smallest over a scan of the frontier, at 33.3 cells within 10 % (nu from
+      0.1 to 0.9);
+   c. single modes, one step (startup=0): the dumped s2 / (1 - x0^2) of S2OPT is the control at (x0, sin^2(pi k / N))
+      at every face, with and without the window (200 to 10 cells per wavelength, cfl 0.1, 0.5, 0.9), up to the
+      regularisation t of R4 (1e-6 without the window, at the crests; 1e-7 with it);
+   d. the dump of the last step of full runs (smooth, contact, sod, lax) against numpy, with the resolution Rw from
+      the state before that step (trace=): s2 of S2OPT (the face's own R4, and optwin=8), and (a, s2) of the random
+      networks with gateopt=1 = netio.forward on x0..x11, the gate on the window mean of x8, the blend with the
+      control and the mapping of section 15; a = -1 exactly where the gate is closed;
+   e. limits of the gate: on a wave of 200 cells per wavelength (the gate closed) a random network with gateopt=1 is
+      S2OPT (converged solves, 1e-12) and differs from S2MAX; on a wave of 10 cells per wavelength (the gate open)
+      it writes the output file of the run without gateopt;
+   f. the dose from the first step: after one step from the initial state the dumped dose of S2MAX is the host's
+      (a = 0, s2 = 0) without sdose and the corner with it, at the same Courant numbers; sdose=1 changes nothing
+      with dose=host and nothing with startup=0; sdose=0, s2opt=0, gateopt=0 and optwin=0 write the output file of
+      the run without the keys;
+   g. resolved entropy waves at T = 1 with sdose=1 (N = 200): S2OPT's L1 density error relative to S2MAX's is the
+      ratio of the one-step errors of the two controls within 0.03 (100 cells per wavelength at cfl 0.5, 50 at cfl
+      0.9, 200 at cfl 0.1); at cfl 0.9 and 50 cells per wavelength S2MAX's own error with sdose=1 is at most 0.4 of
+      its error with the host dose in the startup steps;
+   h. the refused configurations: s2opt with dose=net or dose=ev, with s2f, with s2, with picard=2, with
+      closure=mk; gateopt without a gate; optwin negative, not an integer, not a number, or without s2opt and
+      gateopt;
+   i. a trained network (learned/weights/round7/r7d_it250.txt) on waves of 200 and 100 cells per wavelength at cfl
+      0.5, T = 1, sdose=1: with the round-7 keys its error is at least 0.98 of S2MAX's (the gate is closed), with
+      gateopt=1 optwin=8 at most 0.86 and 0.77.
 """
 import json
 import math
@@ -1878,6 +1912,339 @@ def check_round7(check):
           "at 66.7)")
 
 
+OPTWIN = 8          # the window of the resolution of the one-step control, in faces (train.py; SPEC section 20)
+OPT_AMAX = 1e4      # ldo1d::kOptAmax
+ROUND7_NET = os.path.join(S.ROOT, "learned", "weights", "round7", "r7d_it250.txt")   # the final network of seed 0
+
+
+def spec_res_parts(rho, periodic):
+    """The two parts of R4 = (1/4) sqrt(num / den) of SPEC section 2 at every face (numpy; the cells of spec_x8)."""
+    N = len(rho)
+    rc = np.maximum(rho, RHO_MIN)
+    f = np.arange(N + 1)
+
+    def at(k):   # cell f + k
+        i = f + k
+        return rc[i % N] if periodic else rc[np.clip(i, 0, N - 1)]
+    vm, v0, v1, v2, v3, v4 = (at(k) for k in (-3, -2, -1, 0, 1, 2))
+    DL, DC, DR = v1 - v0, v2 - v1, v3 - v2
+    T = (DR + DL) - 2.0 * DC
+    Sd = 0.5 * (DR - DL)
+    e0, e1, e2, e3 = (vm + v1) - 2.0 * v0, (v0 + v2) - 2.0 * v1, (v1 + v3) - 2.0 * v2, (v2 + v4) - 2.0 * v3
+    Q = 0.5 * ((e3 + e0) - (e2 + e1))
+    t = 1e-6 * (0.5 * (v1 + v2))
+    return T * T + Q * Q, DC * DC + Sd * Sd + t * t
+
+
+def spec_rw(rho, periodic, W):
+    """SPEC section 20, face by face: Rw = (1/4) sqrt(sum num / sum den) over the faces within W faces of each face
+    f = 0..N (periodic: face indices modulo N; otherwise the faces of the domain), with exact sums."""
+    num, den = spec_res_parts(rho, periodic)
+    N = len(rho)
+    out = np.empty(N + 1)
+    for f in range(N + 1):
+        idx = ([(f + k) % N for k in range(-W, W + 1)] if periodic
+               else [f + k for k in range(-W, W + 1) if 0 <= f + k <= N])
+        out[f] = 0.25 * math.sqrt(math.fsum(num[idx]) / math.fsum(den[idx]))
+    return out
+
+
+def spec_v1(nu, R):
+    """The one-step control of SPEC section 20 (numpy): 3/4 + w, w the real root of w^3 + A w - A / 4 = 0,
+    A = 9 R (3 + nu^2)^2 / (128 nu^2) capped at OPT_AMAX (Cardano's c and d = A / (3 c), w = c - d)."""
+    nu, R = np.asarray(nu, dtype=np.float64), np.asarray(R, dtype=np.float64)
+    n2 = nu * nu
+    A = np.minimum(OPT_AMAX, 9.0 * R * (3.0 + n2) ** 2 / np.maximum(128.0 * n2, 1e-300))
+    c = np.cbrt(A / 8.0 + np.sqrt(A * A / 64.0 + A ** 3 / 27.0))
+    cs = np.where(c > 0.0, c, 1.0)
+    d = A / (3.0 * cs)      # w = c - d = (A / 4) / (c^2 + A / 3 + d^2): no cancellation
+    return np.where(c > 0.0, 0.75 + 0.25 * A / (cs * cs + A / 3.0 + d * d), 0.75)
+
+
+def spec_mapping8(x, layers, gate8, xg, v1):
+    """(a, s2) of SPEC section 20 with gateopt (numpy forward pass): the gate of section 15 on the argument xg, the
+    one-step control v1 under the closed gate, s2 = sc + n g8 z1 + n (1 - g8)(v1 - 3/4) for z1 >= 0, the clamp of
+    section 12 and the gated level; also the gate factor."""
+    z = netio.forward(x, layers)
+    g8 = np.minimum(1.0, xg / gate8)
+    z1 = g8 * z[:, 1]
+    n = 1.0 - x[:, 0] * x[:, 0]
+    sc = 0.75 * n
+    s2 = np.where(z1 >= 0.0, sc + n * z1, sc + (sc + 3.0) * z1) + n * ((1.0 - g8) * (v1 - 0.75))
+    return g8 * (np.clip(z[:, 0], -1.0, 1.0) + 1.0) - 1.0, np.minimum(S2_CAP * n, np.maximum(-3.0, s2)), g8
+
+
+def mu_min_psi(nu, s2):
+    """The lower edge of the exact band at (nu, s2) for s2 above the corner (0.75 (1 - nu^2) <= s2 <= 1.45 (1 -
+    nu^2)), by bisection on Psi (psi_grid with 20001 points of S) between nu^2 and nu."""
+    lo, hi = nu * nu, nu
+    if psi_grid(lo, nu, s2, n=20001) <= 0.0:
+        return lo
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if psi_grid(mid, nu, s2, n=20001) <= 0.0:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def one_step_error(nu, phi, v):
+    """|G(phi) - exp(-i nu phi)| of the scalar scheme on the frontier at s2 = v (1 - nu^2)
+    (G = 1 - 2 mu S - i nu sin(phi) (1 + (2/3) s2 S), S = sin^2(phi / 2), mu = mu_min(nu, s2))."""
+    s2 = v * (1.0 - nu * nu)
+    Sm = math.sin(0.5 * phi) ** 2
+    mu = mu_min_psi(nu, s2)
+    return abs(1.0 - 2.0 * mu * Sm - 1j * nu * math.sin(phi) * (1.0 + (2.0 / 3.0) * s2 * Sm) - np.exp(-1j * nu * phi))
+
+
+def wave_l1(N, k, cfl, opts, tag, T=1.0):
+    """L1 density error of the entropy wave rho = 1 + 0.3 cos(2 pi k x), u = 1 after the time T (N cells)."""
+    d = run_pos("wave", N, opts + ["var=rho", f"k={k}", "amp=0.3", "u0=1.0", f"T={T!r}", f"cfl={cfl!r}"], tag)
+    x = (np.arange(N) + 0.5) / N
+    return float(np.mean(np.abs(d["rho"] - (1.0 + 0.3 * np.cos(2.0 * np.pi * k * (x - T))))))
+
+
+def check_round8(check):
+    """Check 17 (learned/SPEC.md, section 20) on the round-4 host S.FIX2 + fctrelax=0.25: the dose from the first
+    step (sdose=1), the one-step control alone (dose=lw s2opt=1: S2OPT) and under the gate of the network
+    (gateopt=1), with the window optwin=8."""
+    host4 = S.FIX2 + RELAX
+    m5 = ["map4=1", f"gate8={GATE8}", "floornu=1", f"floorw={FLOORW_DU}", "floordu=1"]
+    m7 = m5[:2] + [f"gate8win={GATE8WIN}"] + m5[2:]
+    m8 = m7 + ["gateopt=1", f"optwin={OPTWIN}"]
+    s2opt = ["dose=lw", "s2opt=1", f"optwin={OPTWIN}"]
+    nets12 = [os.path.join(S.BUILD, f"net_random12_{seed}.txt") for seed in (1, 2)]
+    for seed, fn in zip((1, 2), nets12):   # (the networks of check 15)
+        netio.save(fn, netio.init_random(sizes=netio.SIZES12, seed=seed))
+    w = f"weights={nets12[0]}"
+    # 17a. joint set, band, relaxed FCT bounds, validated domain, conservation
+    round4_bounds(check, nets12, m8 + ["sdose=1"], "v17", n_in=12, rnd=8)
+    cases = list(CASES9) + [("smooth", 200, []), ("colliding", 1000, []), ("blast", 200, [])]
+    rows, fails = [], []
+    for test, N, extra in cases:
+        d = run_relax(test, N, s2opt + ["sdose=1"] + host4 + extra, "v17_s2opt")
+        h = d["h"]
+        good = (h[16] < 1e-12 and max(h[12], h[13]) < 1e-14 and h[19] < 1e-14 and d["outside"] == 0
+                and bool(np.all(np.isfinite(d["state"]))) and d["relax"] is not None)
+        if test in ("smooth", "colliding", "blast"):   # mass, momentum, energy at t = 0 and t = T
+            good &= bool((np.abs(h[8:11] - h[5:8]) / np.maximum(np.abs(h[5:8]), 1.0)).max() < 1e-12)
+        if not good:
+            fails.append(" ".join([test, str(N)] + extra))
+        rows.append((h[16], h[19], max(h[12], h[13]), h[18]))
+    check(f"round 8 ({' '.join(s2opt)} sdose=1, FIX2 fctrelax=0.25): bounds, joint set, domain, conservation",
+          not fails, f"{len(rows)} cases: max FCT violation {max(r[0] for r in rows):.1e}, viol_joint "
+          f"{max(r[1] for r in rows):.1e}, band {max(r[2] for r in rows):.1e}, mean s2_eff "
+          f"{min(r[3] for r in rows):.3f} .. {max(r[3] for r in rows):.3f}" + (f"; FAILED: {fails}" if fails else ""))
+    # 17b. the one-step control against the exact amplification factor (numpy)
+    kap, res = 0.0, []
+    for nu in (0.05, 0.1, 0.3, 0.5, 0.7, 0.9, 0.97):
+        model = 16.0 * nu * nu * (1.0 - nu * nu) / (9.0 * (3.0 + nu * nu))
+        meas = (mu_min_psi(nu, 0.76 * (1.0 - nu * nu)) - nu * nu) / 1e-4
+        kap = max(kap, abs(meas / model - 1.0))
+        res.append(f"{nu:g}: {meas:.5f} ({model:.5f})")
+    check("one-step control: mu_min - nu^2 = kappa w^2 near the corner, kappa = 16 nu^2 (1 - nu^2) / (9 (3 + nu^2))",
+          kap < 0.03, "(mu_min(nu, 0.76 (1 - nu^2)) - nu^2) / 0.01^2 (model): " + ", ".join(res)
+          + f"; largest relative difference {kap:.3f} (required: < 0.03)")
+    rng = np.random.default_rng(8)
+    nus, Rs = rng.uniform(1e-3, 1.0, 2000), 10.0 ** rng.uniform(-12.0, 0.0, 2000)
+    wv = spec_v1(nus, Rs) - 0.75
+    Av = np.minimum(OPT_AMAX, 9.0 * Rs * (3.0 + nus * nus) ** 2 / (128.0 * nus * nus))
+    root = float(np.max(np.abs(wv ** 3 + Av * wv - 0.25 * Av) / (3.0 * wv * wv + Av)))   # the Newton correction
+    lim = (float(spec_v1(0.5, 0.0)), float(spec_v1(0.0, 0.0)), float(spec_v1(0.0, 1e-6)), float(spec_v1(1e-9, 1.0)))
+    check("one-step control: the real root of w^3 + A w - A / 4, in [0, 1/4); 3/4 exactly on a flat profile",
+          root < 1e-15 and bool(np.all((wv >= 0.0) & (wv < 0.25))) and lim[0] == 0.75 and lim[1] == 0.75
+          and abs(lim[2] - 1.0) < 2e-6 and abs(lim[3] - 1.0) < 2e-6,
+          f"2000 random (nu, R): distance to the root, max |F(w)| / F'(w) with F = w^3 + A w - A/4 and w = v1 - 3/4: "
+          f"{root:.1e} (required: < 1e-15), w in [{wv.min():.2e}, {wv.max():.6f}]; "
+          f"v1(0.5, 0) = {lim[0]!r}, v1(0, 0) = {lim[1]!r}, v1(0, 1e-6) = {lim[2]:.7f}, v1(1e-9, 1) = {lim[3]:.7f}")
+    worst, res, ratio = {}, [], {}
+    vs = np.linspace(0.75, 1.45, 141)
+    for nu in (0.1, 0.3, 0.5, 0.7, 0.9):
+        row = []
+        for cpw in (200.0, 100.0, 50.0, 100.0 / 3.0):
+            phi = 2.0 * math.pi / cpw
+            e = np.array([one_step_error(nu, phi, v) for v in vs])
+            e1 = one_step_error(nu, phi, float(spec_v1(nu, math.sin(0.5 * phi) ** 2)))
+            worst[cpw] = max(worst.get(cpw, 0.0), e1 / e.min())
+            ratio[(nu, cpw)] = e1 / e[0]
+            row.append(f"{e1 / e[0]:.3f} ({e.min() / e[0]:.3f} at v = {vs[int(np.argmin(e))]:.3f})")
+        res.append(f"nu {nu:g}: " + ", ".join(row))
+    w50, w33 = max(worst[c] for c in (200.0, 100.0, 50.0)), worst[100.0 / 3.0]
+    check("one-step control: the one-step error on the frontier within 5 % of the smallest from 50 cells per "
+          "wavelength up, within 10 % at 33.3 (nu 0.1 to 0.9)", w50 < 1.05 and w33 < 1.10,
+          "error relative to the corner's at 200, 100, 50, 33.3 cells per wavelength (the smallest over v = "
+          "0.75..1.45 in steps of 0.005): " + "; ".join(res) + f"; largest ratio to the smallest {w50:.3f} from 50 "
+          f"cells up, {w33:.3f} at 33.3")
+    # 17c. single modes, one step: the dumped s2 of S2OPT is the control at (x0, sin^2(pi k / N))
+    N, worst, res, good = 200, {0: 0.0, OPTWIN: 0.0}, [], True
+    for cfl in (0.1, 0.5, 0.9):
+        for k in (1, 2, 4, 8, 20):
+            vals = []
+            for W in (0, OPTWIN):
+                dfn = os.path.join(S.RUNS, "v17_mode.dump")
+                subprocess.run([S.BIN, "wave", str(N), "ldo", "dose=lw", "s2opt=1", f"optwin={W}", *host4, "startup=0",
+                                "var=rho", f"k={k}", "amp=0.3", "u0=1.0", f"cfl={cfl!r}", f"T={cfl / N!r}",
+                                f"dump={dfn}", f"out={os.path.join(S.RUNS, 'v17_mode.bin')}"], check=True,
+                               capture_output=True)
+                D = np.fromfile(dfn).reshape(-1, NREC)
+                v = D[:, 10] / (1.0 - D[:, 1] * D[:, 1])
+                ref = spec_v1(D[:, 1], math.sin(math.pi * k / N) ** 2)
+                worst[W] = max(worst[W], float(np.max(np.abs(v - ref))))
+                good &= bool(np.all(np.abs(D[:, 1] - cfl) < 1e-12) and np.all(D[:, 9] == -1.0))
+                vals.append(float(np.mean(v)))
+            res.append(f"cfl {cfl:g}, {N / k:g} cells: {vals[0]:.4f}")
+    check("S2OPT on single modes (one step): s2 / (1 - x0^2) = v1(x0, sin^2(pi k / N)) at every face, any window",
+          good and worst[0] < 1e-6 and worst[OPTWIN] < 1e-7, "; ".join(res) + "; max |difference| over the faces: "
+          f"{worst[0]:.1e} with optwin=0, {worst[OPTWIN]:.1e} with optwin={OPTWIN} (required: < 1e-6 and < 1e-7; the "
+          "difference is the regularisation t of R4, largest at the crests of the longest wave, where D_C = 0)")
+    # 17d. the dump of full runs against numpy, with Rw from the state before the last step (trace=)
+    periodic_tests = {"smooth"}
+    for label, opts, W, fn in ((f"S2OPT optwin=0", ["dose=lw", "s2opt=1"], 0, None),
+                               (f"S2OPT optwin={OPTWIN}", s2opt, OPTWIN, None),
+                               (f"gateopt=1 optwin={OPTWIN}", m8, OPTWIN, nets12[0]),
+                               (f"gateopt=1 optwin={OPTWIN}", m8, OPTWIN, nets12[1]),
+                               ("gateopt=1 optwin=0", m7 + ["gateopt=1"], 0, nets12[0])):
+        layers = netio.load(fn) if fn else None
+        for test, N in (("smooth", 200), ("contact", 200), ("sod", 400), ("lax", 200)):
+            dfn, tfn = os.path.join(S.RUNS, "v17_net.dump"), os.path.join(S.RUNS, "v17_net.trace")
+            d = S.run(test, N, "ldo", (["dose=net", f"weights={fn}"] if fn else []) + opts + ["sdose=1"] + host4
+                      + [f"dump={dfn}", f"trace={tfn}"], "v17_net")
+            D = np.fromfile(dfn).reshape(-1, NREC + (4 if fn else 0))
+            R = np.fromfile(tfn).reshape(-1, 3 + 4 * N)
+            os.remove(tfn)
+            per = test in periodic_tests
+            Rw = spec_rw(R[-2, 3:3 + N], per, W)       # the state before the last step
+            v1 = spec_v1(D[:, 1], Rw)
+            n = 1.0 - D[:, 1] * D[:, 1]
+            if fn is None:
+                es = float(np.max(np.abs(D[:, 10] - np.minimum(S2_CAP * n, v1 * n))))
+                good = es < 1e-12 and bool(np.all(D[:, 9] == -1.0))
+                detail = f"max|ds2|={es:.1e}; level -1 at every face"
+            else:
+                xg = window_mean(D[:, NREC], GATE8WIN, per)
+                a, s2, g8 = spec_mapping8(np.concatenate([D[:, 1:9], D[:, NREC:NREC + 4]], axis=1), layers, GATE8, xg, v1)
+                ea, es = float(np.max(np.abs(D[:, 9] - a))), float(np.max(np.abs(D[:, 10] - s2)))
+                closed = xg == 0.0
+                e0 = float(np.max(np.abs(D[closed, 10] - v1[closed] * n[closed]))) if closed.any() else 0.0
+                n_part = int(np.sum((g8 > 0.0) & (g8 < 1.0)))
+                good = (ea < 1e-12 and es < 1e-12 and bool(np.all(D[closed, 9] == -1.0)) and e0 < 1e-12
+                        and (int(closed.sum()) > 0 or test == "smooth") and n_part > 0)
+                detail = (f"max|da|={ea:.1e} max|ds2|={es:.1e}; gate closed on {int(closed.sum())} of {len(xg)} faces "
+                          f"(there a = -1 and |s2 - v1 n| <= {e0:.1e}), partly open on {n_part}, open on "
+                          f"{int(np.sum(g8 == 1.0))}")
+            check(f"dump = numpy with the one-step control ({label}, sdose=1): {test}"
+                  + (f" {os.path.basename(fn)}" if fn else ""), good and d["steps"] == len(R) - 1,
+                  detail + f"; v1 in [{v1.min():.3f}, {v1.max():.3f}], Rw in [{Rw.min():.1e}, {Rw.max():.3f}]; "
+                  f"viol_joint={d['viol_joint']:.1e}")
+    # 17e. limits of the gate: closed (200 cells per wavelength) the network is S2OPT; open (10 cells) gateopt
+    # changes nothing
+    N = 200
+    keys = host4 + ["k=1", "amp=0.3", "T=0.2", "cfl=0.5"] + CONVERGED + [f"grestart={N + 8}"]
+    ref = run_pos("wave", N, s2opt + keys, "v17_closed_s2opt")
+    cor = run_pos("wave", N, ["dose=lw", "s2=0.75"] + keys, "v17_closed_s2max")
+    d = run_pos("wave", N, ["dose=net", w] + m8 + keys, "v17_closed_net")
+    B = ref["state"].reshape(3, -1)
+
+    def rel_state(x):
+        A = x["state"].reshape(3, -1)
+        return float(np.max([np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300) for a, b in zip(A, B)]))
+    r_net, r_cor = rel_state(d), rel_state(cor)
+    check("gateopt=1: a random network is S2OPT on a wave of 200 cells per wavelength (the gate closed)",
+          r_net <= 1e-12 and r_cor > 1e-6 and d["steps"] == ref["steps"],
+          f"max over rho, u, p of max |state - S2OPT| / max |S2OPT| (converged solves, {ref['steps']} steps): the "
+          f"network {r_net:.1e}, S2MAX {r_cor:.1e} (required: <= 1e-12 and > 1e-6)")
+    res, good = [], True
+    for T_ in (0.02, 0.1):
+        keys = host4 + ["k=20", "amp=0.3", f"T={T_}", "cfl=0.5"]
+        a = run_pos("wave", N, ["dose=net", w] + m7 + keys, "v17_open_a")
+        b = run_pos("wave", N, ["dose=net", w] + m8 + keys, "v17_open_b")
+        good &= a["bytes"] == b["bytes"]
+        res.append(f"T = {T_}: {'the same file' if a['bytes'] == b['bytes'] else 'DIFFERENT'} ({a['steps']} steps)")
+    check("gateopt=1 writes the output file of the run without it on a wave of 10 cells per wavelength (the gate open)",
+          good, "; ".join(res))
+    # 17f. the dose from the first step; the keys at their defaults
+    res, good = [], True
+    for test, N_ in (("sod", 100), ("smooth", 100), ("contact", 200)):
+        Ds = []
+        for extra in ([], ["sdose=1"]):
+            dfn = os.path.join(S.RUNS, "v17_first.dump")
+            subprocess.run([S.BIN, test, str(N_), "ldo", "dose=lw", "s2=0.75", *extra, *host4, "T=1e-5",
+                            f"dump={dfn}", f"out={os.path.join(S.RUNS, 'v17_first.bin')}"], check=True,
+                           capture_output=True)
+            Ds.append(np.fromfile(dfn).reshape(-1, NREC))
+        D0, D1 = Ds
+        host_dose = bool(np.all(D0[:, 9] == 0.0) and np.all(D0[:, 10] == 0.0))
+        own_dose = bool(np.all(D1[:, 9] == -1.0) and np.all(D1[:, 10] == 0.75 * (1.0 - D1[:, 1] * D1[:, 1])))
+        same_nu = bool(np.array_equal(D0[:, 1], D1[:, 1]))
+        good &= host_dose and own_dose and same_nu
+        res.append(f"{test}: host dose without {host_dose}, the corner with {own_dose}, the same x0 {same_nu} "
+                   f"(largest x0 {D1[:, 1].max():.2e})")
+    check("sdose=1: the dose of the first step is the operator's (S2MAX: the corner), at the same Courant numbers",
+          good, "; ".join(res))
+    res, good = [], True
+    for name, base, extra in (("dose=host", ["dose=host"], ["sdose=1"]),
+                              ("S2MAX startup=0", ["dose=lw", "s2=0.75", "startup=0"], ["sdose=1"]),
+                              ("S2MAX", ["dose=lw", "s2=0.75"], ["sdose=0", "s2opt=0", "gateopt=0", "optwin=0"]),
+                              ("net", ["dose=net", w] + m7, ["sdose=0", "s2opt=0", "gateopt=0", "optwin=0"])):
+        for test, N_ in (("sod", 100), ("smooth", 100)):
+            a = run_pos(test, N_, base + host4, "v17_same_a")
+            b = run_pos(test, N_, base + extra + host4, "v17_same_b")
+            good &= a["bytes"] == b["bytes"]
+            res.append(f"{name} + {' '.join(extra)} on {test}: {'the same file' if a['bytes'] == b['bytes'] else 'DIFFERENT'}")
+    check("sdose=1 changes nothing with dose=host or startup=0; the keys of round 8 at 0 write the file without them",
+          good, "; ".join(res))
+    # 17g. resolved waves at T = 1 with sdose=1: S2OPT against S2MAX, and S2MAX against its run with the host dose
+    # in the startup steps
+    res, good = [], True
+    for cfl, k, cpw in ((0.5, 2, 100.0), (0.9, 4, 50.0), (0.1, 1, 200.0)):
+        e0 = wave_l1(200, k, cfl, ["dose=lw", "s2=0.75", "sdose=1"] + host4, "v17_wave")
+        e1 = wave_l1(200, k, cfl, s2opt + ["sdose=1"] + host4, "v17_wave")
+        good &= abs(e1 / e0 - ratio[(cfl, cpw)]) < 0.03
+        res.append(f"cfl {cfl:g}, {cpw:g} cells per wavelength: {e1 / e0:.3f} (one-step errors: {ratio[(cfl, cpw)]:.3f})")
+    eh = wave_l1(200, 4, 0.9, ["dose=lw", "s2=0.75"] + host4, "v17_wave")
+    es = wave_l1(200, 4, 0.9, ["dose=lw", "s2=0.75", "sdose=1"] + host4, "v17_wave")
+    check("S2OPT on resolved waves (T = 1, sdose=1): L1 / S2MAX's is the ratio of the one-step errors within 0.03",
+          good and es <= 0.4 * eh, "; ".join(res) + f"; S2MAX at cfl 0.9, 50 cells per wavelength: {es:.3e} with "
+          f"sdose=1, {eh:.3e} with the host dose in the 5 startup steps (ratio {es / eh:.3f}; required: <= 0.4)")
+    # 17h. refused configurations
+    msg, msgw, msgg = "s2opt is the one-step control", "optwin is the window of s2opt and gateopt", "gateopt sets the value"
+    refused = (   # keys, the key whose removal makes the configuration valid, expected message (stderr), exit status
+        (["dose=net", w] + m7 + ["s2opt=1"] + S.FIX2, "s2opt=1", msg, 2),
+        (["dose=ev", "s2opt=1"] + S.FIX2, "s2opt=1", msg, 2),
+        (["dose=lw", "s2opt=1", "s2f=0.85"] + S.FIX2, "s2opt=1", "s2opt excludes s2f and s2", 2),
+        (["dose=lw", "s2opt=1", "s2=0.75"] + S.FIX2, "s2opt=1", "s2opt excludes s2f and s2", 2),
+        (["dose=lw", "s2opt=1", "picard=2"], "s2opt=1", "s2opt needs picard = 3", 2),
+        (["dose=lw", "s2opt=1", "closure=mk", "picard=3"], "s2opt=1", "s2opt needs the DK closure", 2),
+        (["dose=lw", "s2=0.75", "gateopt=1"] + S.FIX2, "gateopt=1", msgg, 2),
+        (["dose=net", w, "map4=1", "gateopt=1"] + S.FIX2, "gateopt=1", msgg, 2),
+        (["dose=lw", "s2=0.75", f"optwin={OPTWIN}"] + S.FIX2, f"optwin={OPTWIN}", msgw, 2),
+        (["dose=net", w] + m7 + [f"optwin={OPTWIN}"] + S.FIX2, f"optwin={OPTWIN}", msgw, 2),
+        (["dose=lw", "s2opt=1", "optwin=-1"] + S.FIX2, "optwin=-1", "optwin must be an integer >= 0", 2),
+        (["dose=lw", "s2opt=1", "optwin=1.5"] + S.FIX2, "optwin=1.5", "optwin must be an integer >= 0", 2),
+        (["dose=lw", "s2opt=1", "optwin=nan"] + S.FIX2, "optwin=nan", "optwin must be an integer >= 0", 2),
+        (["dose=lw", "s2opt=1", "optwin=x"] + S.FIX2, "optwin=x", "bad value optwin=x", 2),
+        (["dose=net", w] + m8 + ["optwin=x"] + S.FIX2, "optwin=x", "bad value optwin=x", 2))
+    good, res = run_refused(refused, w, tag="v17_ref")
+    check("round 8 (s2opt, gateopt, optwin): refused configurations exit with status 2 (the valid variant runs)", good,
+          " ".join(res))
+    # 17i. a trained network: the value under the closed gate
+    res, good = [], os.path.exists(ROUND7_NET)
+    if not good:
+        res.append(f"{ROUND7_NET} is missing")
+    else:
+        wt = f"weights={ROUND7_NET}"
+        for k, top in ((1, 0.86), (2, 0.77)):
+            e0 = wave_l1(200, k, 0.5, ["dose=lw", "s2=0.75", "sdose=1"] + host4, "v17_trained")
+            e7 = wave_l1(200, k, 0.5, ["dose=net", wt] + m7 + ["sdose=1"] + host4, "v17_trained")
+            e8 = wave_l1(200, k, 0.5, ["dose=net", wt] + m8 + ["sdose=1"] + host4, "v17_trained")
+            good &= e7 / e0 >= 0.98 and e8 / e0 <= top
+            res.append(f"{200 / k:g} cells per wavelength: L1(rho) / S2MAX's {e7 / e0:.3f} with the round-7 keys, "
+                       f"{e8 / e0:.3f} with gateopt=1 optwin={OPTWIN} (required: >= 0.98 and <= {top})")
+    check(f"gateopt=1 optwin={OPTWIN}: the final round-7 network of seed 0 on resolved entropy waves at cfl 0.5 "
+          f"(T = 1, sdose=1)", good, "; ".join(res))
+
+
 def main():
     S.build()
     ok = True
@@ -2213,6 +2580,8 @@ def main():
     # 15. round 6: the front features x10, x11 (learned/SPEC.md, sections 2 and 18)
     check_round6(check)
     check_round7(check)
+    # 17. round 8: the dose from the first step and the one-step control (learned/SPEC.md, section 20)
+    check_round8(check)
     print("ALL PASS" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 
