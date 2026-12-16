@@ -12,10 +12,11 @@ API (all arrays float64)
     state, setup = twin.init_test(name, N, ...)          the test setups of main_ldo1d (unchanged)
     opts = Opts2(dose="opt")                             mirrors ldo2::Params for slope=flux (defaults: the base
                                                          configuration of SPEC2: fct=1 fctrelax=0.25 fctratio=0.5
-                                                         relfloor=0.5, ce=1 picard=3 pos=1 prelax=1)
+                                                         relfloor=0.5 pfs=2, ce=1 picard=3 pos=1 prelax=1)
     state, steps, info = run(state, setup, opts, params=None, diag=False)
         the C++ time loop (a jitted step per call, Python loop); info: t and the Stats of ldo2 (faces, limited,
-        clamped, invalid, sums of m_h, mu_l, s2, alpha, fct_viol, min_alpha, max_nu, rho_clamp, relax_cells) and with
+        clamped, invalid, sums of m_h, mu_l, s2, alpha, fct_viol, min_alpha, max_nu, rho_clamp, relax_cells,
+        pfs_cells, pfs_faces) and with
         diag=True 'dump': the (N+1, 6 + n_feat) records of the last stage of the last step (SPEC2 section 6)
     state = step(state, dt, consts, grid, opts, params=None, steps=0)      one ldo2::step (traceable)
     state, t, k = rollout(params, state0, consts, grid, opts, n_steps, remat=True, tbptt=None)
@@ -31,6 +32,8 @@ A network whose last layer is zero with output biases (-0.5, -0.5, 0) is the opt
 Resolution gate (SPEC2 section 10; Opts2.gate8, gate8win, gate8lo; gate_scale): the outputs z are scaled by a gate
 from x8 (or its window mean), z = 0 where it is closed, so that the dose there is the opt dose; no derivative through
 the gate.  run()'s info also has sum_g8 and gate_closed.
+Positivity fail-safe (SPEC2 section 11; Opts2.pfs, pfsk; pfs_faces): with the FCT, alpha = 0 (the first-order flux) on
+the faces within pfs faces of a cell whose stage pressure pres() is at most pfsk p_eps, for every dose.
 
 Agreement with the C++: the same operations in the same order (op by op without FMA contraction bitwise; under jit
 XLA may contract a*b+c into an FMA, 1-ulp differences), the pressure solves exact where the C++ uses GMRES to its
@@ -64,6 +67,7 @@ N_OUT = 3
 KDUMP = 6            # dump record: f, nu, m_h, mu_l, s2, alpha, then the features
 S2_LO, S2_HI = 1.0, 2.0
 DOSES = ("const", "opt", "net")
+PFS_MAX = 16         # ldo2::kPfsMax, the largest window of the positivity fail-safe
 
 # ------------------------------------------------------------------------------------------------------------
 # the box (bands/bands_second_order_flux.hpp; tables/second_order_flux_box.json)
@@ -121,6 +125,8 @@ class Opts2:
     fct_relax: float = 0.25       # kappa
     fct_relax_ratio: float = 0.5  # sigma
     fct_relax_floor: float = 0.5  # theta (SPEC2 section 4)
+    pfs: int = 2                  # the positivity fail-safe's window (SPEC2 section 11; -1: off)
+    pfsk: float = 10.0            # with pfs >= 0: its threshold in units of p_eps
     startup: int = 5
     acoustic_dt: bool = False
     # pressure update (twin.Opts fields; ce=1, picard=3 always)
@@ -169,6 +175,14 @@ class Opts2:
             raise ValueError("fct_relax_floor must be in [0, 1]")
         if self.fct_relax_floor > 0.0 and self.fct_relax == 0.0:
             raise ValueError("fct_relax_floor bounds the relaxation; it needs fct_relax > 0")
+        if isinstance(self.pfs, bool) or not isinstance(self.pfs, int) or not -1 <= self.pfs <= PFS_MAX:
+            raise ValueError(f"pfs must be -1 (off) or a window in [0, {PFS_MAX}] (got {self.pfs!r})")
+        if self.pfs >= 0 and not self.fct:
+            raise ValueError("pfs sets FCT factors; it needs fct=True")
+        if not (math.isfinite(float(self.pfsk)) and float(self.pfsk) > 0.0):
+            raise ValueError(f"pfsk must be finite and > 0 (got {self.pfsk!r})")
+        if float(self.pfsk) != 10.0 and self.pfs < 0:
+            raise ValueError("pfsk is the threshold of pfs (pfs >= 0)")
         for v in (self.m_const, self.mu_const, self.s2_const, self.m_fac, self.opt_c):
             if not math.isfinite(v):
                 raise ValueError("dose parameters must be finite")
@@ -224,6 +238,7 @@ def opts_from_keys(keys):
     f["fct_relax_floor"] = float(kv.pop("relfloor", 0.5 if f["fct_relax"] > 0.0 else 0.0))
     f["positivity"] = kv.get("pos", "0") == "1"
     f["pos_relax"] = kv.get("prelax", "0") == "1"
+    f["pfs"] = -1                                      # the driver's default (SPEC2 section 11)
     for k in list(kv):
         if k in num:
             f[num[k]] = float(kv.pop(k))
@@ -242,6 +257,13 @@ def opts_from_keys(keys):
             if not (v >= 0.0 and v <= 1e6 and v == math.floor(v)):
                 raise ValueError(f"gate8win must be an integer >= 0 (got {v!r})")
             f[k] = int(v)
+        elif k == "pfs":                                # SPEC2 section 11
+            v = T1._strtod(k, kv.pop(k))
+            if not (v >= -1.0 and v <= 1e6 and v == math.floor(v)):
+                raise ValueError(f"pfs must be an integer >= -1 (got {v!r})")
+            f[k] = int(v)
+        elif k == "pfsk":
+            f[k] = T1._strtod(k, kv.pop(k))
     weights = kv.pop("weights", None)
     over = {}
     for k in ("cfl", "T"):
@@ -305,6 +327,20 @@ def gate_scale(x8, N, bc, opts):
         return jnp.minimum(1.0, jnp.maximum(0.0, (x8g - float(opts.gate8lo))
                                             / (float(opts.gate8) - float(opts.gate8lo))))
     return jnp.minimum(1.0, x8g / float(opts.gate8))
+
+
+def pfs_faces(flag, N, bc, W):
+    """SPEC2 section 11: the faces within W faces of a flagged cell, as ldo2::advective_div (face f: the cells
+    f-1-W..f+W; periodic: modulo N, face N is face 0; transmissive: the cells of the domain).  flag: (N,) bool."""
+    f = np.arange(N + 1)
+    zf = jnp.zeros(N + 1, dtype=bool)
+    for o in range(-W - 1, W + 1):
+        j = f + o
+        if bc == "periodic":
+            zf = zf | flag[np.mod(j, N)]
+        else:
+            zf = zf | (flag[np.clip(j, 0, N - 1)] & (j >= 0) & (j <= N - 1))
+    return zf
 
 
 def face_dose(nu, x, params, opts, dv, g8=None):
@@ -436,12 +472,19 @@ def advective_div(rho, q, E, lam, lamf, eps, dx, grid, opts, params, dv, want=No
         alpha = jnp.where(skip, 1.0, al)
         if opts.fct_grad == "frozen":
             alpha = lax.stop_gradient(alpha)
+        if opts.pfs >= 0:   # SPEC2 section 11: the first-order flux near cells at the pressure threshold
+            flag = pres(r, q, E, eps) <= float(opts.pfsk) * float(opts.p_eps)
+            zf = pfs_faces(flag, N, grid.bc, int(opts.pfs))
+            alpha = jnp.where(zf, 0.0, alpha)
         Fr, Fm, FE = Fr + alpha * Ar, Fm + alpha * Am, FE + alpha * AE
         if want is not None:
             rn = r - lamf * (Fr[1:] - Fr[:-1])
             sc = jnp.maximum(1.0, jnp.abs(mx))
             info["fct_viol"] = jnp.max(jnp.maximum(rn - mx, mn - rn) / sc)
             info["relax_cells"] = jnp.sum(relaxed)
+            if opts.pfs >= 0:
+                info["pfs_cells"] = jnp.sum(flag)
+                info["pfs_faces"] = jnp.sum(zf)
     else:
         Fr, Fm, FE = fr, fm, fe
         alpha = jnp.ones_like(fr)
@@ -575,6 +618,7 @@ def _step(S, dt, consts, params, dv, grid, opts, want=None):
               max_nu=functools.reduce(jnp.maximum, [jnp.max(i["nu"]) for i in infos]),
               fct_viol=functools.reduce(jnp.maximum, [i.get("fct_viol", jnp.float64(0.0)) for i in infos]),
               relax_cells=sum(i.get("relax_cells", 0) for i in infos), rho_clamp=rho_clamp,
+              pfs_cells=sum(i.get("pfs_cells", 0) for i in infos), pfs_faces=sum(i.get("pfs_faces", 0) for i in infos),
               clip_p=sum(i["clip_p"] for i in infos),
               pos_floored_final=sum(i.get("pos_floored_final", 0) for i in infos),
               pos_relax_cells=sum(i.get("pos_relax_cells", 0) for i in infos),

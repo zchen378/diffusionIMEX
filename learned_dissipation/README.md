@@ -419,7 +419,8 @@ a flux form with three channels per face:
 of the Rusanov diffusion and `s2` a dispersion coefficient. Each channel stays inside a box, in the face Courant
 number `nu`, that keeps the linearised coupled IMEX step stable for `s2` in [1, 2] (`bands/flux_box_second_order.py`,
 `bands/bands_second_order_flux.hpp`). Per stage, Zalesak FCT limits the density against the first-order Rusanov flux
-(bounds relaxed at smooth extrema), and the pressure stage is the first-order operator's host fix with positivity
+(bounds relaxed at smooth extrema), the faces next to cells whose pressure is at the positivity threshold take the
+first-order flux (`pfs=2`, below), and the pressure stage is the first-order operator's host fix with positivity
 (`ce=1 warm=1 picard=3 pos=1 prelax=1`). The non-learned control is OPT2, `(m_h, mu, s2) = (m_lo(nu), 0, 1 + nu^2)`:
 the lower corner of the box, where `m_h = nu^3/3` and `s2 = 1 + nu^2` cancel the leading dissipative and dispersive
 errors of linear advection. The learned dose (`dose=net`, 3 outputs) moves the three channels inside the box and
@@ -431,20 +432,23 @@ of Sod by 9.0e-4; now by 1.9e-14), and the diffusion channel scales with `nu` (a
 step, however short).
 
 Checks: `experiments/verify_ldo2.py` (`slope=minmod dose=host|mec` reproduce `host2` and `mec2` bit for bit; bounds,
-conservation, the dose mapping, the features, the refused configurations) and `learned/golden2_test.py`, the C++
-against the JAX twin `learned/twin2.py` on 25 configurations: the time step bit for bit in every step, every step
-from the C++ state within `max(1e-11, 1e3 gtol)` (the twin solves the pressure systems exactly, the C++ by GMRES to
-`gtol`), the last stage's dose and per-face dump bit for bit from the C++'s own stage state, whole runs within the
-round-off spread, and the gradients (SPEC2 section 8).
+conservation, the dose mapping, the features, the gate, the fail-safe, the refused configurations) and
+`learned/golden2_test.py`, the C++ against the JAX twin `learned/twin2.py` on 29 configurations: the time step bit for
+bit in every step, every step from the C++ state within `max(1e-11, 1e3 gtol)` (the twin solves the pressure systems
+exactly, the C++ by GMRES to `gtol`), the last stage's dose and per-face dump bit for bit from the C++'s own stage
+state, whole runs within the round-off spread, and the gradients (SPEC2 section 8).
 
-Found on the way (SPEC2 sections 4, 8 and 9): the FCT factor of a face whose antidiffusive flux is at round-off level
-is a ratio of round-off quantities, so the state is continuous there but its derivative depends on the rounding
-(the derivative of a 30-step Sod rollout changed by up to 3.5e-4 between two evaluation orders); and OPT2 is
-under-dissipative in expansions: its pressure reaches the positivity floor on DoubleRare123 (187 floored final
-pressures, summed over the steps, N = 200) and in a moderate double rarefaction (`rp` with `rho` = 1 and 0.8, `u` =
--1.6 and 1.8, `p` = 0.4 and 0.3, exact star pressure 4.5e-3: 887 at N = 64), where a random 12-input network
-(over the faces of a stronger expansion: mean `m_h` 0.45, mean `nu mu` 0.23) floors none. Where many pressures are
-floored the training loss is not smooth in the weights.
+Found on the way (SPEC2 sections 4, 5, 8 and 9): the FCT factor of a face whose antidiffusive flux is at round-off level
+is a ratio of round-off quantities, so the state is continuous there but its derivative depends on the rounding (the
+derivative of a 30-step Sod rollout changed by up to 3.5e-4 between two evaluation orders); and OPT2 is
+under-dissipative in expansions: without the fail-safe below, its pressure reaches the positivity floor on
+DoubleRare123 (187 floored final pressures, summed over the steps, N = 200) and in a moderate double rarefaction (`rp`
+with `rho` = 1 and 0.8, `u` = -1.6 and 1.8, `p` = 0.4 and 0.3, exact star pressure 4.5e-3: 887 at N = 64), where a
+random 12-input network (over the faces of a stronger expansion: mean `m_h` 0.45, mean `nu mu` 0.23) floors none.
+Where many pressures are floored the training loss is not smooth in the weights. On RP0 (density ratio 1e5) the C++'s
+GMRES, restarted every 30 iterations, stagnates in many pressure solves, and OPT2 blew up at N = 120, 200 and 250
+(host2 at N = 100) but not at the other resolutions tried; the twin, which solves exactly, and GMRES without restart
+(`grestart=N+8`) run these stably, so `learned/evaluate2.py` uses `grestart=N+8` (SPEC2 section 5).
 
 Resolution gate (SPEC2 section 10; `gate8=`, `gate8win=`, `gate8lo=`). Two training runs without it made the
 periodic problems worse than OPT2 within 20 iterations (mean error ratio to OPT2 on the validation problems of
@@ -453,6 +457,18 @@ resolved smooth flow, so small changes of the dose there cost a lot. As on the f
 outputs are scaled by `g8 = min(1, max(0, (x8g - gate8lo) / (gate8 - gate8lo)))`, `x8g` the resolution feature `x8`
 of the face or its mean over a window of faces; where the gate is closed the dose is OPT2's bit for bit
 (`verify_ldo2.py` part 7, `golden2_test.py`).
+
+Positivity fail-safe (SPEC2 section 11; `pfs=`, `pfsk=`). Checkpoints of two pilot runs under the gate (iterations 40
+to 60 of one, 20 and 40 to 60 of the other) left the FCT bounds or ended non-finite on DoubleRare123, although their
+dose stays inside the box: two cells at the centre overshoot in velocity, reach the pressure floor and keep ejecting
+mass. The box is a set of linear stability, and its least dissipative corner `(m_lo, 0, 2)` fails in the same way
+without any network (DoubleRare123 at N = 200: `fct_viol` 3.0e-5, 3234 stage densities raised to the floor). With
+`pfs=W` (needs the FCT), every cell whose stage pressure is at most `pfsk p_eps` (10 x 1e-7 by default) sets the FCT
+factor to 0, the first-order Rusanov flux, on the faces within `W` of it, for every dose. The base configuration sets
+`pfs=2`: on six expansions with OPT2 and six pilot checkpoints, 18 of the 42 runs failed without it and none with it
+(max nu 0.473 at cfl 0.4); on the 21 suite cases OPT2 is unchanged bit for bit on 17, DoubleRare123 is 5.0 % less
+accurate in L1(rho) and the geometric mean of the error ratios is 1.0030. DoubleRare123 was used to design the rule,
+so it is not a held-out test of it. The driver's default stays `pfs=-1` (off).
 
 ## Layout
 
@@ -568,6 +584,7 @@ of the face or its mean over a window of faces; where the gate is closed the dos
         [--keys gate8=0.75,gate8win=8,gate8lo=0.45] --extra-N 100,200,800 --extra-cfl 0.2,0.8 \
         --out learned_dissipation/build/eval/p3.json --md learned_dissipation/build/eval/p3.md
         # --keys: the ldo2 keys the network was trained with (e.g. its resolution gate)
+        # --grestart full (default: GMRES without restart, grestart=N+8) | production (the driver's 30)
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py

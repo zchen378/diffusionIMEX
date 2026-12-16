@@ -2,15 +2,26 @@
 
     python learned/evaluate2.py [<weights.txt>] [--label NET] [--keys gate8=0.4,gate8win=8] [--out results.json]
                                 [--md table.md] [--extra-N 100,200,800] [--extra-cfl 0.2,0.8] [--jobs 4]
+                                [--timeout 1200] [--grestart full|production|<k>]
     python learned/evaluate2.py --from-json results.json [--md table.md]
 
-Methods, run by one copy of build/main_ldo1d (production GMRES settings):
+--grestart: the restart length of the GMRES of the pressure solves. full (default): N + 8, so that GMRES does not
+restart; production: the driver's default 30 (imex1d::Params, as upstream). On RP0 (rpcontact: density ratio 1e5,
+acoustic Courant number about 1500 in the light gas) GMRES(30) stagnates (SPEC2 section 5): in the runs of OPT2 at
+N = 150, 180, 220 and 300, 20 to 33 % of the solves stop at the iteration cap, and stability changes irregularly
+with N: OPT2 blows up at N = 120, 200 and 250 but not at 150, 180, 220, 300, 400 and 800, host2 at N = 100. With
+exact solves (the twin) OPT2 is stable at N = 100, 120, 200 and 250, and with grestart=N+8 so is the C++ (no solve
+at the cap; also host2, MEC2 and host2+P at N = 100 and 200).
+--timeout: seconds after which a run is stopped and counted as failed (a run whose time step collapses never ends).
+
+Methods, run by one copy of build/main_ldo1d (GMRES as --grestart):
   host2    the upstream second-order host (host1d/upstream/1d/imex2.hpp: SSP2(3,3,2), MUSCL-minmod Rusanov), unchanged;
   MEC2     host2 with the published MEC correction;
   host2+P  host2 (ldo2 slope=minmod dose=host) with the operator's pressure update (ce=1 warm=1 picard=3 pos=1
            prelax=1), which separates the effect of the pressure update from that of the flux form;
   OPT2     the operator's base configuration (experiments/verify_ldo2.BASE: flux form, the box, FCT with relaxed
-           bounds and the relative floor, the pressure update) with the non-learned dose OPT2 = (m_lo(nu), 0, 1 + nu^2);
+           bounds and the relative floor, the positivity fail-safe pfs=2, the pressure update) with the non-learned
+           dose OPT2 = (m_lo(nu), 0, 1 + nu^2);
   <label>  the base configuration with dose=net and the given weights (12, 10, 9 or 8 inputs, 3 outputs), and the
            ldo2 keys of --keys (e.g. the resolution gate of SPEC2 section 10, with which the network was trained).
 Without weights only the four non-learned methods run.
@@ -21,8 +32,9 @@ Riemann problems at other resolutions (cfl as in the suite) and at N = 400 with 
 Riemann problems also L1(u), L1(p), the density overshoot, TV(rho) and TV(p) relative to the exact solution's and
 min p; for the operator the means of m_h, mu_l (= nu mu) and s2 over the faces, the FCT-limited fraction, the
 floored pressures (in the solves and final, summed over the steps) and relaxed cells of the positivity update, the
-faces outside the box's nu range and the largest face Courant number; under the gate its mean scale and the
-fraction of closed faces. Checks (ok): finite state; for ldo2 also the
+faces outside the box's nu range, the largest face Courant number and the cells and faces of the positivity
+fail-safe (SPEC2 section 11; summed over the stages); under the gate its mean scale and the fraction of closed
+faces. Checks (ok): finite state; for ldo2 also the
 FCT bounds (fct_viol < 1e-12) and no stage density raised to the minimum (rho clamps 0). The summary gives geometric
 means of L1(rho) ratios over the 21 suite cases, per group (smooth, contacts, Riemann, other) and with the three
 near-identical contact cases counted once; a case where either method's L1 is not finite is left out and counted.
@@ -57,6 +69,7 @@ LDO2 = {"mean_mu_l": (re.compile(r"mu_l=(\S+)"), float), "invalid": (re.compile(
         "fct_relaxed": (re.compile(r"relaxed cells (\d+)"), int)}
 POS2 = re.compile(r"pos_floored_solve=(\d+) pos_floored_final=(\d+).*pos_relax_cells=(\d+)")
 GATE2 = re.compile(r"^gate: mean g8=(\S+), closed (\S+)$", re.M)
+PFS2 = re.compile(r"^pfs: cells (\d+), faces (\d+)$", re.M)
 
 
 def methods(weights=None, label="NET", keys=()):
@@ -68,10 +81,17 @@ def methods(weights=None, label="NET", keys=()):
     return m
 
 
-def run(test, N, method, opts, outdir, name, binary):
-    """One main_ldo1d run (its output file in this evaluation's directory, removed after reading)."""
+def run(test, N, method, opts, outdir, name, binary, timeout=None):
+    """One main_ldo1d run (its output file in this evaluation's directory, removed after reading); stopped and
+    counted as failed after `timeout` seconds."""
     out = os.path.join(outdir, re.sub(r"[^A-Za-z0-9_.+-]", "_", name) + ".bin")
-    p = subprocess.run([binary, test, str(N), method, *opts, f"out={out}"], capture_output=True, text=True)
+    try:
+        p = subprocess.run([binary, test, str(N), method, *opts, f"out={out}"], capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.path.exists(out):
+            os.remove(out)
+        return dict(failed=True, finite=False, msg=f"stopped after {timeout:g} s (collapsed time step?)")
     if p.returncode != 0 or not os.path.exists(out):
         return dict(failed=True, finite=False, msg=(p.stdout + p.stderr)[-2000:])
     raw = np.fromfile(out)
@@ -99,6 +119,9 @@ def run(test, N, method, opts, outdir, name, binary):
         g = GATE2.search(p.stdout)
         if g:
             d.update(gate_mean=float(g.group(1)), gate_closed=float(g.group(2)))
+        f = PFS2.search(p.stdout)
+        if f:
+            d.update(pfs_cells=int(f.group(1)), pfs_faces=int(f.group(2)))
     return d
 
 
@@ -148,7 +171,21 @@ def metrics(c, d, meth):
                  rho_clamps=d["rho_clamps"])
         if "gate_mean" in d:
             r.update(gate_mean=d["gate_mean"], gate_closed=d["gate_closed"])
+        if "pfs_cells" in d:
+            r.update(pfs_cells=d["pfs_cells"], pfs_faces=d["pfs_faces"])
     return r
+
+
+def gmres_keys(grestart, N):
+    """--grestart: the driver keys of the GMRES restart length for a run on N cells."""
+    if grestart == "full":
+        return [f"grestart={N + 8}"]
+    if grestart == "production":
+        return []
+    k = int(grestart)
+    if k < 1:
+        raise SystemExit("--grestart: full, production or a positive integer")
+    return [f"grestart={k}"]
 
 
 def net_keys(s):
@@ -178,8 +215,9 @@ def evaluate(args):
         def one(job):
             c, lab = job
             meth, opts = meths[lab]
-            return metrics(c, run(c["test"], c["N"], meth, opts + c.get("extra", []), outdir, f"{c['name']}_{lab}",
-                                  binary), meth)
+            keys = opts + c.get("extra", []) + gmres_keys(args.grestart, c["N"])
+            return metrics(c, run(c["test"], c["N"], meth, keys, outdir, f"{c['name']}_{lab}", binary, args.timeout),
+                           meth)
         with ThreadPoolExecutor(max_workers=args.jobs) as ex:
             out = list(ex.map(one, jobs))
         for (c, lab), r in zip(jobs, out):
@@ -269,14 +307,15 @@ def write_md(res, labels, summary, path, title):
     ops = [lab for lab in labels if lab == "OPT2" or lab in net]
     L += ["", "## Operator diagnostics (means over the faces and stages; counts summed over the steps)", "",
           "| case | " + " | ".join(f"{lab} m_h | {lab} mu_l | {lab} s2 | {lab} limited | {lab} floored | "
-                                   f"{lab} invalid" for lab in ops) + " |", "|---" * (1 + 6 * len(ops)) + "|"]
+                                   f"{lab} invalid | {lab} max nu | {lab} pfs cells" for lab in ops) + " |",
+          "|---" * (1 + 8 * len(ops)) + "|"]
     for name, row in res.items():
         cells = []
         for lab in ops:
             r = row[lab]
             cells += [fmt(r.get("mean_m"), "{:.4f}"), fmt(r.get("mean_mu_l"), "{:.4f}"),
                       fmt(r.get("mean_s2"), "{:.4f}"), fmt(r.get("limited"), "{:.3f}"), str(r.get("floored", "-")),
-                      str(r.get("invalid", "-"))]
+                      str(r.get("invalid", "-")), fmt(r.get("max_nu"), "{:.3f}"), str(r.get("pfs_cells", "-"))]
         L.append(f"| {name} | " + " | ".join(cells) + " |")
     gated = [lab for lab in net if any("gate_mean" in row[lab] for row in res.values())]
     if gated:
@@ -302,6 +341,8 @@ def main():
     ap.add_argument("--extra-N", default="")
     ap.add_argument("--extra-cfl", default="")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--timeout", type=float, default=1200.0, help="seconds per run before it counts as failed")
+    ap.add_argument("--grestart", default="full", help="GMRES restart: full (N + 8), production (30) or an integer")
     ap.add_argument("--from-json", default=None)
     a = ap.parse_args()
     if a.label in BASE_LABELS:

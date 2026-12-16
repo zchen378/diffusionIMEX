@@ -150,6 +150,9 @@
 //       fct=0|1         stage-wise FCT on density against the first-order Rusanov flux (flux form; default 1)
 //       fctrelax=, fctratio=, relfloor=   FCT bounds at smooth extrema: kappa (default 0.25 with fct=1), sigma
 //                       (default 0.5) and the relative floor theta (default 0.5 with kappa > 0) (SPEC2 section 4)
+//       pfs=<W>, pfsk=<k>   the positivity fail-safe of SPEC2 section 11 (fct=1): the FCT factor 0 (the first-order
+//                       flux) on the faces within W faces of a cell whose stage pressure is at most k p_eps, for every
+//                       dose; W in [0, 16], default -1 (off); k > 0, default 10
 //       ce=, jacobi=, warm=, picard=, pos=, prelax=, peps=, ptheta=, pm0=, pnewton=   the pressure update of the first
 //                       -order operator (learned/SPEC.md, sections 4 and 11); all off: the upstream pressure stage
 //       startup=<n>     the first n steps with the acoustic CFL (default 5, as imex1d::run2)
@@ -196,12 +199,12 @@ int main(int argc, char** argv)
         "map2", "map3", "map4", "gate8", "gate8lo", "gate8win", "floornu", "floorw", "floordu", "pos", "prelax",
         "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights", "x0",
         "fctrelax", "fctratio", "sdose", "s2opt", "gateopt", "optwin",
-        "slope", "m", "mu", "mfac", "optc", "box", "relfloor"};
+        "slope", "m", "mu", "mfac", "optc", "box", "relfloor", "pfs", "pfsk"};
     for (const auto& kvp : kv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
     // the keys of one operator are refused with the other (a key that would otherwise be ignored)
     static const std::set<std::string> keys_ldo2 = {"slope", "m", "mu", "mfac", "optc", "box", "relfloor",
-                                                    "dumpstate"};
+                                                    "dumpstate", "pfs", "pfsk"};
     static const std::set<std::string> keys_ldo1 = {
         "a", "cev", "evmax", "p2cap", "mguard", "map2", "map3", "map4", "floornu", "floorw", "floordu", "s2f", "sdose",
         "s2opt", "gateopt", "optwin"};
@@ -419,6 +422,14 @@ int main(int argc, char** argv)
                 std::fprintf(stderr, "ldo2: gate8win must be an integer >= 0\n"); return 2; }
             P.gate8win = (int)w;
         }
+        if (kv.count("pfs")) {   // SPEC2 section 11
+            double w = 0.0;
+            if (!num("pfs", -1.0, w)) return 2;
+            if (!(w >= -1.0 && w <= 1e6 && w == std::floor(w))) {
+                std::fprintf(stderr, "ldo2: pfs must be an integer >= -1\n"); return 2; }
+            P.pfs = (int)w;
+        }
+        if (!num("pfsk", P.pfsk, P.pfsk)) return 2;
         ldo1d::Net net;
         if (P.dose == ldo2::Dose::net) {
             if (!kv.count("weights")) { std::fprintf(stderr, "dose=net needs weights=<file>\n"); return 2; }
@@ -475,6 +486,8 @@ int main(int argc, char** argv)
                     cx.st.max_nu, cx.st.rho_clamp, cx.st.relax_cells);
         if (P.gate8 > 0.0)
             std::printf("gate: mean g8=%.4f, closed %.4f\n", cx.st.sum_g8 / nfc, cx.st.gate_closed / nfc);
+        if (P.pfs >= 0)
+            std::printf("pfs: cells %ld, faces %ld\n", cx.st.pfs_cells, cx.st.pfs_faces);
         if (cx.c1.st.solves)
             std::printf("pressure solves: %ld, capped %ld, worst relative residual %.1e, p-floor clips %ld\n",
                         cx.c1.st.solves, cx.c1.st.capped, cx.c1.st.max_relres, cx.c1.st.clip_p);

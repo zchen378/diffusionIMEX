@@ -32,6 +32,8 @@
 // SSP2(3,3,2) density update is a convex combination of such substeps), relaxed at smooth extrema as ldo1d (learned/
 // SPEC.md section 13) with a relative floor: a relaxed lower bound stays >= fct_relax_floor times the unrelaxed one.
 // One factor per face, shared by the three components.
+// Positivity fail-safe (Params::pfs, pfsk; SPEC2 section 11): with the FCT, the factor is 0 (the first-order flux)
+// on every face within pfs faces of a cell whose stage pressure imex1d::pres is at most pfsk p_eps, whatever the dose.
 // Pressure stage (SPEC2 section 5): the upstream one, or the first-order operator's pressure update (conservative
 // energy, warm start, Picard count, pressure positivity and floor relaxation; ldo1d.hpp) with the stage's time step.
 #include <algorithm>
@@ -87,7 +89,12 @@ struct Params {
                                // min(1, x8g / gate8); 0: no gate
     int gate8win = 0;          // with gate8 > 0: x8g is the mean of x8 over the faces within gate8win faces (0: x8)
     double gate8lo = 0.0;      // with gate8 > 0: the dead zone, scale clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1)
+    int pfs = -1;              // with fct (SPEC2 section 11): the first-order flux on the faces within pfs faces of a
+                               // cell with stage pressure <= pfsk p_eps; -1: off
+    double pfsk = 10.0;        // with pfs >= 0: the threshold in units of base.p_eps
 };
+
+constexpr int kPfsMax = 16;   // the largest window of the positivity fail-safe
 
 struct Stats {
     long faces = 0, limited = 0, clamped = 0, invalid = 0;
@@ -97,6 +104,8 @@ struct Stats {
     double fct_viol = 0.0, min_alpha = 1.0, max_nu = 0.0;
     long rho_clamp = 0;        // stage densities raised to RHO_MIN
     long relax_cells = 0;      // cells whose FCT bound was relaxed (summed over stages)
+    long pfs_cells = 0;        // cells at the fail-safe's threshold (summed over stages; SPEC2 section 11)
+    long pfs_faces = 0;        // faces given the first-order flux by the fail-safe (faces 0..N, summed over stages)
 };
 
 struct Ctx {
@@ -155,6 +164,11 @@ inline void check_config(const Params& P) {
         throw std::invalid_argument("ldo2: fct_relax_floor must be in [0, 1]");
     if (P.fct_relax_floor > 0.0 && P.fct_relax == 0.0)
         throw std::invalid_argument("ldo2: fct_relax_floor bounds the relaxation; it needs fct_relax > 0");
+    if (P.pfs < -1 || P.pfs > kPfsMax)
+        throw std::invalid_argument("ldo2: pfs must be -1 (off) or a window in [0, " + std::to_string(kPfsMax) + "]");
+    if (P.pfs >= 0 && !P.fct) throw std::invalid_argument("ldo2: pfs sets FCT factors; it needs fct=1");
+    if (!(P.pfsk > 0.0 && std::isfinite(P.pfsk))) throw std::invalid_argument("ldo2: pfsk must be finite and > 0");
+    if (P.pfsk != 10.0 && P.pfs < 0) throw std::invalid_argument("ldo2: pfsk is the threshold of pfs (pfs >= 0)");
     for (double v : {P.m_const, P.mu_const, P.s2_const, P.m_fac, P.opt_c})
         if (!std::isfinite(v)) throw std::invalid_argument("ldo2: dose parameters must be finite");
     if (P.startup < 0) throw std::invalid_argument("ldo2: startup must be >= 0");
@@ -402,6 +416,27 @@ inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Para
             for (int f = 0; f <= N; ++f) {
                 if (Ar[f] == 0.0 && Am[f] == 0.0 && AE[f] == 0.0) continue;
                 alpha[f] = (Ar[f] >= 0.0) ? std::min(rp(f), rm(f - 1)) : std::min(rp(f - 1), rm(f));
+            }
+            if (P.pfs >= 0) {
+                // SPEC2 section 11: alpha = 0 on the faces i-pfs..i+1+pfs of every cell i whose stage pressure is at
+                // most pfsk p_eps (periodic: face indices modulo N, face N is face 0)
+                const double thr = P.pfsk * P.base.p_eps;
+                std::vector<char> zf(N + 1, 0);
+                for (int i = 0; i < N; ++i) {
+                    if (!(imex1d::pres(rho[i], q[i], E[i], H.eps) <= thr)) continue;
+                    cx.st.pfs_cells++;
+                    for (int f = i - P.pfs; f <= i + 1 + P.pfs; ++f) {
+                        if (H.bc == BC::periodic) {
+                            const int g = ((f % N) + N) % N;
+                            zf[g] = 1;
+                            if (g == 0) zf[N] = 1;
+                        } else if (f >= 0 && f <= N) {
+                            zf[f] = 1;
+                        }
+                    }
+                }
+                for (int f = 0; f <= N; ++f)
+                    if (zf[f]) { alpha[f] = 0.0; cx.st.pfs_faces++; }
             }
             for (int f = 0; f <= N; ++f) {
                 Fr[f] += alpha[f] * Ar[f]; Fm[f] += alpha[f] * Am[f]; FE[f] += alpha[f] * AE[f];

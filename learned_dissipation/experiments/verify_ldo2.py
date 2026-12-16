@@ -1,12 +1,13 @@
 """Regression checks of the operator on the second-order host (learned/SPEC2.md, section 7).
 
-    python learned_dissipation/experiments/verify_ldo2.py      # about 6 min on 4 cores
+    python learned_dissipation/experiments/verify_ldo2.py      # about 9 min on 4 cores
 
 1. ldo2 slope=minmod dose=host|mec is bit-identical to host2|mec2 (imex1d::run2 without/with MEC) on 15
    configurations (Riemann problems, smooth advection at cfl 0.95 and 0.4, a contact, colliding streams, the blast
    wave, noise, an acoustic wave, the MK closure).
 2. The base configuration BASE (flux form, dose=opt, FCT with relaxed bounds and the relative floor, the pressure
-   update of the first-order operator with positivity; SPEC2 sections 2-5) on the 10 Riemann problems of run_suite
+   update of the first-order operator with positivity, the positivity fail-safe pfs=2; SPEC2 sections 2-5 and 11) on
+   the 10 Riemann problems of run_suite
    (N = 200), smooth (N = 100, cfl 0.95 and 0.4), contacts (p = 1 and 1e5), colliding streams, blast and noise: finite
    state, FCT bounds kept (fct_viol < 1e-12), no stage density raised to RHO_MIN, no p-floor clip, no face outside the
    box's nu range [0, 1] unless a stage velocity exceeds it (max nu > 1: next to near-vacuum, where the stage
@@ -31,6 +32,14 @@
    network's outputs scaled by the gate computed from the dumped x8 with an independent numpy window mean (1e-12),
    lie in the box, the periodic runs conserve to 1e-12, and the driver's gate line reports the mean scale of the
    faces.
+8. The positivity fail-safe (SPEC2 section 11): where no cell reaches the threshold (Sod, Lax, Toro 4, smooth,
+   contacts, colliding streams, noise) BASE is bit-identical to BASE with pfs=-1 and the driver's pfs line reports no
+   cell; on DoubleRare123 (T = 0.03), a stronger symmetric expansion (u = -+3, T = 0.04) and a periodic expansion
+   (T = 0.01; the expansion at the boundary), with windows 0, 2 and 5 and thresholds 10 and 1 p_eps, the dumped
+   stage state of the last stage has cells whose pressure (numpy, imex1d::pres) is at most the threshold, and the
+   dumped FCT factor is 0 on every face within the window of them; the least dissipative corner of the box
+   (dose=const m=0 s2=2: (m_lo, 0, 2)) leaves the FCT bounds on DoubleRare123 and the u = -+3 expansion without the
+   fail-safe and keeps them with it (finite, fct_viol < 1e-12, no stage density raised to RHO_MIN, max nu <= 1).
 
     --parts 2,4     run only some of the parts (default: all)
 """
@@ -51,7 +60,7 @@ sys.path.insert(0, os.path.join(S.ROOT, "bands"))
 import json                    # noqa: E402
 
 PRESS = ["ce=1", "warm=1", "picard=3", "pos=1", "prelax=1"]
-BASE = ["slope=flux", "dose=opt", "fct=1", "fctrelax=0.25", "fctratio=0.5", "relfloor=0.5"] + PRESS
+BASE = ["slope=flux", "dose=opt", "fct=1", "fctrelax=0.25", "fctratio=0.5", "relfloor=0.5", "pfs=2"] + PRESS
 KDUMP = 6   # dump record: f, nu, m_h, mu_l, s2, alpha, then the features
 
 with open(os.path.join(S.ROOT, "bands", "tables", "second_order_flux_box.json")) as _f:
@@ -84,12 +93,14 @@ def build():
     S.build()   # host1d/main_ldo1d.cpp with all its headers (run_suite.build lists ldo2_1d.hpp and the flux box)
 
 
-def run(test, N, method, opts, tag, dump=False):
-    """main_ldo1d: dict of the output file (header fields, rho, u, p), stdout, the dump (records) or None; None if the
-    run failed (status != 0)."""
+def run(test, N, method, opts, tag, dump=False, dstate=False):
+    """main_ldo1d: dict of the output file (header fields, rho, u, p; with dstate the dumped stage state 'dstate',
+    (3, N): rho, q, E), stdout, the dump (records) or None; None if the run failed (status != 0)."""
     out = os.path.join(S.RUNS, f"v2_{tag}.bin")
     dfile = os.path.join(S.RUNS, f"v2_{tag}.dump")
-    args = [S.BIN, test, str(N), method, *opts, f"out={out}"] + ([f"dump={dfile}"] if dump else [])
+    sfile = os.path.join(S.RUNS, f"v2_{tag}.dstate")
+    args = [S.BIN, test, str(N), method, *opts, f"out={out}"] + ([f"dump={dfile}"] if dump else []) \
+        + ([f"dumpstate={sfile}"] if dstate else [])
     p = subprocess.run(args, capture_output=True, text=True)
     if p.returncode != 0:
         return None, p.stdout + p.stderr, None
@@ -104,6 +115,8 @@ def run(test, N, method, opts, tag, dump=False):
         w = np.fromfile(dfile)
         nrec = n + 1
         rec = w.reshape(nrec, -1) if w.size else np.zeros((0, KDUMP))
+    if dstate:
+        d["dstate"] = np.fromfile(sfile).reshape(3, n)
     return d, p.stdout, rec
 
 
@@ -168,6 +181,34 @@ def gate_line(stdout):
     return None
 
 
+def pfs_line(stdout):
+    """(cells, faces) from the driver's 'pfs:' line, or None."""
+    for line in stdout.splitlines():
+        if line.startswith("pfs:"):
+            return int(line.split("cells ")[1].split(",")[0]), int(line.split("faces ")[1])
+    return None
+
+
+def pfs_mask(dstate, eps, periodic, W, thr):
+    """SPEC2 section 11, written independently of the C++: the faces (0..N) within W faces of a cell of the stage
+    state whose pressure max((gamma-1) (E - eps q^2 / (2 max(rho, RHO_MIN))), P_MIN) is at most thr, i.e. the faces
+    i-W..i+1+W of such a cell i (periodic: modulo N, face N is face 0; otherwise the faces 0..N); and the cell count."""
+    r, q, E = dstate
+    N = r.size
+    p = np.maximum((S.G - 1.0) * (E - eps * 0.5 * q * q / np.maximum(r, 1e-12)), 1e-12)
+    cells = np.flatnonzero(p <= thr)
+    zf = np.zeros(N + 1, dtype=bool)
+    for i in cells:
+        for f in range(i - W, i + 2 + W):
+            if periodic:
+                zf[f % N] = True
+                if f % N == 0:
+                    zf[N] = True
+            elif 0 <= f <= N:
+                zf[f] = True
+    return zf, cells.size
+
+
 def in_box(rec):
     bad = 0
     for r in rec:
@@ -194,7 +235,7 @@ BASE_CASES = [(t, 200, []) for t in ("sod", "lax", "toro3", "toro4", "toro5", "t
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="1,2,3,4,5,6,7")
+    ap.add_argument("--parts", default="1,2,3,4,5,6,7,8")
     parts = {int(p) for p in ap.parse_args().parts.split(",")}
     build()
     os.makedirs(S.RUNS, exist_ok=True)
@@ -217,7 +258,8 @@ def main():
                 and np.array_equal(a["tot1"], b["tot1"])
             check(same, f"{test:11s} N={N:3d} {' '.join(o):18s} {up:5s} steps={a['steps']:4d} bit-identical")
 
-    print("2. base configuration (slope=flux dose=opt fct=1 fctrelax=0.25 relfloor=0.5, ce warm picard=3 pos prelax)")
+    print("2. base configuration (slope=flux dose=opt fct=1 fctrelax=0.25 relfloor=0.5 pfs=2, ce warm picard=3 pos "
+          "prelax)")
     for test, N, o in (BASE_CASES if 2 in parts else []):
         d, txt, rec = run(test, N, "ldo2", o + BASE, "base", dump=True)
         lab = f"{test:11s} N={N:3d} {' '.join(o):8s}"
@@ -339,6 +381,12 @@ def main():
                 ("ldo2", netk + ["gate8=0.4", "gate8win=1.5"]), ("ldo2", netk + ["gate8lo=0.1"]),
                 ("ldo2", netk + ["gate8=0.4", "gate8lo=0.4"]), ("ldo2", netk + ["gate8=0.4", "gate8lo=-0.1"]),
                 ("ldo2", netk + ["gate8=0.4", "gate8lo=nan"]), ("ldo2", netk + ["gate8=0.4x"])]
+    refused += [("ldo2", ["slope=flux", "fct=0", "pfs=2"]), ("ldo2", ["slope=minmod", "pfs=2"]),   # SPEC2 section 11
+                ("ldo2", ["slope=flux", "pfs=17"]), ("ldo2", ["slope=flux", "pfs=-2"]),
+                ("ldo2", ["slope=flux", "pfs=1.5"]), ("ldo2", ["slope=flux", "pfs=2x"]),
+                ("ldo2", ["slope=flux", "pfsk=5"]), ("ldo2", ["slope=flux", "pfs=2", "pfsk=0"]),
+                ("ldo2", ["slope=flux", "pfs=2", "pfsk=-1"]), ("ldo2", ["slope=flux", "pfs=2", "pfsk=nan"]),
+                ("ldo2", ["slope=flux", "pfs=2", "pfsk=inf"]), ("ldo", ["pfs=2"]), ("host2", ["pfsk=10"])]
     if os.path.exists(w2):
         refused.append(("ldo2", ["slope=flux", "dose=net", f"weights={w2}"]))   # 2 outputs (round 8)
     for method, opts in (refused if 6 in parts else []):
@@ -400,6 +448,59 @@ def main():
                     ok = ok and c
                     msg += f" conservation {worst:.1e}"
                 check(ok, msg)
+
+    print("8. the positivity fail-safe (SPEC2 section 11)")
+    off = [x for x in BASE if x != "pfs=2"] + ["pfs=-1"]
+    for test, N, o in ((("sod", 200, []), ("lax", 200, []), ("toro4", 200, []), ("smooth", 100, []),
+                        ("contact", 100, []), ("contact1e5", 100, []), ("colliding", 200, []), ("noise", 64, ["T=2"]))
+                       if 8 in parts else []):
+        a, ta, _ = run(test, N, "ldo2", o + BASE, "pfs_on")
+        b, tb, _ = run(test, N, "ldo2", o + off, "pfs_off")
+        if a is None or b is None:
+            check(False, f"{test}: run failed ({(ta if a is None else tb).strip()[:120]})")
+            continue
+        pl = pfs_line(ta)
+        check(np.array_equal(a["raw"][20:], b["raw"][20:]) and a["steps"] == b["steps"] and pl == (0, 0)
+              and pfs_line(tb) is None,
+              f"{test:11s} N={N:3d} {' '.join(o):6s} no cell at the threshold: pfs=2 == pfs=-1 (pfs line {pl})")
+    expand3 = ["rL=1", "uL=-3", "pL=0.4", "rR=1", "uR=3", "pR=0.4"]
+    perexp = ["bc=periodic", "rL=1", "rR=1", "pL=0.1", "pR=0.1", "uL=2", "uR=-2"]
+    peps = 1e-7   # the default p_eps of the driver
+    # T: a time at which the last stage has cells at the threshold (the near-vacuum recovers later)
+    for test, N, o, T in ((("dblrare", 200, [], 0.03), ("rp", 200, expand3, 0.04), ("rp", 128, perexp, 0.01))
+                          if 8 in parts else []):
+        for W, k in ((2, 10.0), (0, 10.0), (5, 10.0), (2, 1.0)):
+            opts = o + [x for x in BASE if x != "pfs=2"] + [f"pfs={W}", f"T={T:g}"] \
+                + ([f"pfsk={k:g}"] if k != 10.0 else [])
+            d, txt, rec = run(test, N, "ldo2", opts, "pfs", dump=True, dstate=True)
+            lab = f"{test:7s} N={N:3d} {'u=-+3' if o is expand3 else ('periodic' if o is perexp else ''):8s} " \
+                  f"T={T:<4g} W={W} k={k:<4g}"
+            if d is None:
+                check(False, f"{lab}: run failed ({txt.strip()[:160]})")
+                continue
+            zf, nc = pfs_mask(d["dstate"], d["eps"], "bc=periodic" in o, W, k * peps)
+            pl = pfs_line(txt)
+            fin = bool(np.all(np.isfinite(d["rho"])) and np.all(np.isfinite(d["p"])))
+            zero = bool(np.all(rec[zf, 5] == 0.0))
+            ok = fin and zero and nc > 0 and pl is not None and pl[0] > 0 and d["fct_viol"] < 1e-12
+            check(ok, f"{lab} finite={fin} fct_viol={d['fct_viol']:.1e}; last stage: {nc} cells, "
+                      f"{int(zf.sum())} faces, alpha = 0 on all of them: {zero}; pfs line {pl}")
+    corner = ["dose=const", "m=0", "s2=2"]   # m_h clamped to m_lo: the box corner (m_lo, 0, 2)
+    for test, N, o in ((("dblrare", 200, []), ("rp", 200, expand3)) if 8 in parts else []):
+        base_c = o + [x for x in BASE if x not in ("dose=opt", "pfs=2")] + corner
+        a, ta, _ = run(test, N, "ldo2", base_c + ["pfs=-1"], "corner_off")
+        b, tb, _ = run(test, N, "ldo2", base_c + ["pfs=2"], "corner_on")
+        lab = f"{test:11s} N={N:3d} {'u=-+3' if o is expand3 else '':6s} corner (m_lo, 0, 2)"
+        if a is None or b is None:
+            check(False, f"{lab}: run failed ({(ta if a is None else tb).strip()[:120]})")
+            continue
+        broke = a["fct_viol"] > 1e-6
+        fin = bool(np.all(np.isfinite(b["rho"])) and np.all(np.isfinite(b["p"])) and np.all(np.isfinite(b["u"])))
+        rcl, numax = field(tb, "rho clamps"), field(tb, "max nu")
+        check(broke and fin and b["fct_viol"] < 1e-12 and rcl == 0 and numax <= 1.0,
+              f"{lab}: pfs=-1 fct_viol={a['fct_viol']:.1e} max nu {field(ta, 'max nu'):.3g} rho clamps "
+              f"{field(ta, 'rho clamps'):.0f}; pfs=2 finite={fin} fct_viol={b['fct_viol']:.1e} max nu {numax:.3f} "
+              f"rho clamps {rcl:.0f}")
 
     print(f"\n{'ALL PASS' if not fails else f'{len(fails)} FAILED'}")
     for f in fails:

@@ -1,7 +1,7 @@
 """Golden test of the operator on the second-order host (learned/SPEC2.md, section 8): the C++ (main_ldo1d ldo2,
 host1d/ldo2_1d.hpp) against the JAX twin (learned/twin2.py).
 
-    python learned_dissipation/learned/golden2_test.py                     # everything (about 15 min on 4 cores)
+    python learned_dissipation/learned/golden2_test.py                     # everything (about 35 min on 4 cores)
     python learned_dissipation/learned/golden2_test.py --parts 1 --only sod,blast
         --parts <1,2,3,4>  run only some of the parts (default: all)
         --only <s,...>     parts 1 and 2: only the cases whose label contains one of the substrings
@@ -31,7 +31,11 @@ status 0 iff every check passes.
    changing the twin's state before the step by at most one ulp per value moved its dumped m_h by up to 1.6e-8, s2 by
    1.8e-9, the features by up to 8.9e-9 (x8) and the FCT factor of a face by 1).
    Three cases run the network under the resolution gate (SPEC2 section 10): a window with a dead zone, the face's
-   own x8, a window of 4 with a dead zone; the dose check (a) then includes the gate.
+   own x8, a window of 4 with a dead zone; the dose check (a) then includes the gate. Every case runs the positivity
+   fail-safe pfs=2 of the base configuration (SPEC2 section 11) except smooth fct0 and dblrare nopfs (pfs=-1); four
+   cases exercise it: DoubleRare123 with pfs=-1, with the window 0 and threshold 3 p_eps, with the least dissipative
+   corner of the box (dose=const m=0 s2=2), and a periodic expansion at the boundary with a network and the window 3
+   (the last three end where the last stage has cells at the threshold, so that check (b) covers the factor 0).
 2. Whole runs: final rho, u, p (max |twin - C++| / max |C++| per field) <= max(1e-9, 10 spread), where the spread is
    the largest final-state change of the C++ under cfl + 1 ulp, cfl + 2 ulp and a 10x looser gtol, and of the twin
    under cfl + 1 ulp (the FCT and the box clamp are discontinuous at round-off level; see golden_test.py, part 2a).
@@ -47,12 +51,13 @@ status 0 iff every check passes.
 4. Gradients of a rollout loss with respect to the network parameters (dt frozen: dt_seq of the unperturbed run;
    fct_grad_delta = 1e-10, where the derivative of the Zalesak ratios is exact), on Sod (FCT active), a smooth wave
    and a mild asymmetric expansion (RP_FLOORS, the full time) whose run with the 8-input network (seed 17) floors
-   final pressures (required, 9 here), each with an 8-input and a 12-input network, and Sod with the 12-input
-   network under the gate (gate8=0.4, gate8win=8, gate8lo=0.15; the gate is a function of x8 and carries no
-   derivative either), along three random unit directions. On stronger expansions OPT2 and random networks floor
-   hundreds to thousands of final pressures, and there the loss is not smooth: on rL=1 uL=-2.8 pL=0.4 rR=0.8
-   uR=3.1 pR=0.3, an 8-input network with 4140 floored final pressures gave central differences between -3.6 and 56
-   along one direction over h = 1e-3 .. 1e-6.
+   final pressures (required; 1 here, with 3 cells under the fail-safe pfs=2; 9 with pfs=-1), each with an 8-input
+   and a 12-input network, and Sod with the 12-input network under the gate (gate8=0.4, gate8win=8, gate8lo=0.15;
+   the gate is a function of x8 and carries no derivative either), along three random unit directions. On stronger
+   expansions OPT2 and random networks floor hundreds to thousands of final pressures, and there the loss is not
+   smooth (measured without the fail-safe): on rL=1 uL=-2.8 pL=0.4 rR=0.8 uR=3.1 pR=0.3, an 8-input network with
+   4140 floored final pressures gave central differences between -3.6 and 56 along one direction over
+   h = 1e-3 .. 1e-6.
    (a) op by op (jax.disable_jit), the reverse-mode gradient (jax.grad, used for training) against jvp <= 1e-12;
    (b) spread = |jvp jitted - jvp op by op| / |jvp|: how much the derivative depends on round-off. Where the
        antidiffusive flux A of a face is at round-off level, its FCT factor is a ratio of round-off quantities (SPEC2
@@ -89,6 +94,8 @@ import jax.numpy as jnp  # noqa: E402
 BIN = RS.BIN
 OUT = os.path.join(ROOT, "build", "golden2")
 PRESS = ["ce=1", "warm=1", "picard=3", "pos=1", "prelax=1"]
+BASEK = ["slope=flux", "pfs=2"] + PRESS   # the base configuration (SPEC2 sections 2-5 and 11; the driver defaults)
+PEREXP = ["bc=periodic", "rL=1", "rR=1", "pL=0.1", "pR=0.1", "uL=2", "uR=-2"]   # an expansion at the boundary
 GTOL = 1e-14
 GTOL_FIX = {"rpcontact": 3e-10, "contact1e5": 2e-11}   # smallest attainable (golden_test.py)
 TOL_DT = 1e-14
@@ -152,7 +159,7 @@ def case_list(nets):
     add("dblrare opt", "dblrare", 200)
     add("smooth opt cfl0.95", "smooth", 64, ["cfl=0.95"])
     add("smooth opt cfl0.4", "smooth", 64, ["cfl=0.4"])
-    add("smooth opt fct0", "smooth", 64, ["fct=0"])
+    add("smooth opt fct0", "smooth", 64, ["fct=0", "pfs=-1"])
     add("colliding opt", "colliding", 400)
     add("blast opt", "blast", 400)
     add("sod net r12s1", "sod", 200, ["dose=net"], nets["r12s1"])
@@ -166,13 +173,20 @@ def case_list(nets):
     add("smooth net r10s4 gate", "smooth", 64, ["dose=net", "gate8=0.4"], nets["r10s4"])
     add("colliding net r12s2 gate", "colliding", 400, ["dose=net", "gate8=0.3", "gate8win=4", "gate8lo=0.1"],
         nets["r12s2"])
+    # the positivity fail-safe (SPEC2 section 11): without it, the window 0 with threshold 3 p_eps, the least
+    # dissipative corner of the box, a periodic expansion with a network and the window 3 (the times put cells at the
+    # threshold into the last stage, the stage of the dump)
+    add("dblrare opt nopfs", "dblrare", 200, ["pfs=-1"])
+    add("dblrare opt pfs0 k3", "dblrare", 200, ["pfs=0", "pfsk=3", "T=0.05"])
+    add("dblrare corner", "dblrare", 200, ["dose=const", "m=0", "s2=2", "T=0.05"])
+    add("perexp net r12s1 pfs3", "rp", 128, PEREXP + ["dose=net", "pfs=3", "T=0.08"], nets["r12s1"])
     return C
 
 
 def full_keys(c):
-    """The C++ keys of a case: the base configuration (slope=flux, the driver defaults) with PRESS, overridden by
-    the case's keys."""
-    kv = dict(k.split("=", 1) for k in ["slope=flux"] + PRESS)
+    """The C++ keys of a case: the base configuration BASEK (slope=flux pfs=2, the driver defaults) with PRESS,
+    overridden by the case's keys."""
+    kv = dict(k.split("=", 1) for k in BASEK)
     for k in c["keys"]:
         a, b = k.split("=", 1)
         kv[a] = b

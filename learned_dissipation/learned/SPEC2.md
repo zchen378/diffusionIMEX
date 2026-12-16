@@ -190,7 +190,8 @@ can lower the bound of a cell next to near-vacuum to `RHO_MIN` (case DoubleRare1
 Zalesak's factors `R+`, `R-` from the antidiffusive inflows `(dts/dx) A_rho`, one factor per face
 `alpha = min(R+_down, R-_up)` by the sign of `A_rho`, applied to all three components: `F = FL + alpha A`.
 `Stats::fct_viol` is the largest violation of `[mn, mx]` by the substep with the limited flux, relative to
-`max(1, |mx|)`. With `fct=0` the flux of section 2 is used unlimited.
+`max(1, |mx|)`. With `fct=0` the flux of section 2 is used unlimited. With `pfs >= 0` the factor is set to 0 on the
+faces next to cells at the pressure threshold before the flux is formed (section 11).
 
 `alpha` is not a continuous function of the state where the antidiffusive flux and the room left by the bounds are
 both at round-off level (the factor is then a ratio of round-off quantities; its effect on the flux, `alpha A`, stays at
@@ -198,7 +199,7 @@ round-off). Measured with the twin: changing the values of the state before the 
 network) by at most one ulp each moved the `alpha` of a face of the last stage by 1.
 
 Defaults: `fct=1` with `slope=flux`; `fctrelax=0.25` with `fct=1`; `fctratio=0.5`; `relfloor=0.5` with
-`fctrelax > 0`. Refused: `fct=1` with `slope=minmod`, `fctrelax > 0` with `fct=0`, `relfloor > 0` with
+`fctrelax > 0`; `pfs=-1`. Refused: `fct=1` with `slope=minmod`, `fctrelax > 0` with `fct=0`, `relfloor > 0` with
 `fctrelax = 0`.
 
 ## 5. Pressure stage
@@ -215,15 +216,29 @@ Recommended with the flux form (the base configuration of phase 3): `ce=1 warm=1
 the stages (solves at the iteration cap, relative residual 1.3) and the run ends non-finite with `ce=1 jacobi=1`;
 without `jacobi` the largest relative residual is 8.4e-10 and the error equals the host's.
 
+GMRES restarts. The driver's GMRES restarts every 30 iterations (`grestart`, default of `imex1d::Params`). On RP0 the
+pressure system is ill-conditioned (density ratio 1e5; acoustic Courant number about 1500 in the light gas) and
+restarted GMRES stagnates: in the base configuration (`dose=opt`) 20 to 33 % of the pressure solves of the runs at N =
+150, 180, 220 and 300 stop at the iteration cap (`gmaxit` 4000; 7 % at N = 400), and OPT2 blows up at N = 120 and 200
+(at N = 200 the velocity error in the light gas next to the outflow boundary grows by about 11 % per step from 1e-7 at
+step 88 to 3e-3 at step 184; max nu 3.497, 2509 steps instead of 255) and at N = 250 (max nu 0.491 at t = 0.45; the
+run to T = 0.5 had not ended after 900 s), but not at N = 150, 180, 220, 300, 400 and 800. A tighter tolerance with
+more iterations does not help (N = 200, `gtol=1e-12 gmaxit=20000`: max nu 7.7), and host2 itself blows up at N = 100
+(step 9). The twin, which solves the systems exactly, runs OPT2 stably at N = 100, 120, 200 and 250, and so does the
+C++ with `grestart=N+8`, GMRES without restart (no solve at the cap; also host2, MEC2 and host2+P at N = 100 and 200;
+N = 250 in 2 s). `learned/evaluate2.py` therefore runs every method with `grestart=N+8` by default (`--grestart`); the
+driver's default is unchanged, and the numbers of section 11 are with it.
+
 ## 6. Driver (`main_ldo1d <test> <N> ldo2 [key=value ...]`) and diagnostics
 
 Keys: `slope=minmod|flux`, `dose=host|mec|const|opt|net` (default `host` with `minmod`, `opt` with `flux`), `m=`,
 `mu=`, `s2=`, `mfac=`, `optc=`, `box=0|1`, `weights=<file>`, the gate `gate8= gate8win= gate8lo=` (section 10; also
-keys of method `ldo`), `fct=0|1`, `fctrelax=`, `fctratio=`, `relfloor=`, the pressure keys `ce= jacobi= warm= picard=
+keys of method `ldo`), `fct=0|1`, `fctrelax=`, `fctratio=`, `relfloor=`, the fail-safe `pfs= pfsk=` (section 11),
+the pressure keys `ce= jacobi= warm= picard=
 pos= prelax= peps= ptheta= pm0= pnewton=`, `startup=<n>`, `dump=<file>`, `dumpstate=<file>`, `trace=<file>`, and the
 common keys (`cfl=`, `T=`, `closure=`, `gtol=`, ...). The other keys of method `ldo` (`a= cev= evmax= p2cap= mguard=
 map2= map3= map4= floornu= floorw= floordu= s2f= sdose= s2opt= gateopt= optwin=`) are refused with `ldo2`, and
-`slope= m= mu= mfac= optc= box= relfloor= dumpstate=` with the other methods.
+`slope= m= mu= mfac= optc= box= relfloor= dumpstate= pfs= pfsk=` with the other methods.
 
 Output file: the header of 20 doubles of `main_ldo1d` (SPEC.md section 8) with, for `ldo2`, `diag[0]` = fraction of
 limited faces (`alpha < 1`), `diag[3]` = mean `m_h`, `diag[4]` = pressure-floor clips, `diag[5]` = `fct_viol`,
@@ -244,22 +259,30 @@ of `3 + 4N` doubles `steps t dt rho[N] q[N] E[N] p[N]` (the last record has `dt 
 
 1. `ldo2 slope=minmod dose=host|mec` against `host2|mec2`: bit for bit on 15 configurations (Riemann problems, smooth
    advection, contacts, colliding streams, blast, noise, an acoustic wave, the MK closure).
-2. The base configuration on the 10 Riemann problems of `run_suite` (N = 200), smooth advection (cfl 0.95 and 0.4),
-   contacts (p = 1 and 1e5), colliding streams, blast and noise: finite, `fct_viol < 1e-12`, no stage density raised
-   to `RHO_MIN`, no p-floor clip, invalid faces only where a stage velocity takes `nu` above 1 (section 3), mass,
-   momentum and energy conserved to 1e-12 on the periodic problems, and the dumped faces carry exactly the opt dose.
+2. The base configuration (with `pfs=2`) on the 10 Riemann problems of `run_suite` (N = 200), smooth advection
+   (cfl 0.95 and 0.4), contacts (p = 1 and 1e5), colliding streams, blast and noise: finite, `fct_viol < 1e-12`, no
+   stage density raised to `RHO_MIN`, no p-floor clip, invalid faces only where a stage velocity takes `nu` above 1
+   (section 3), mass, momentum and energy conserved to 1e-12 on the periodic problems, and the dumped faces carry
+   exactly the opt dose.
 3. `dose=net` with a zero last layer and output biases `(-0.5, -0.5, 0)` against `dose=opt`: bit for bit.
 4. Random networks: the dumped `(m_h, mu_l, s2)` equal the mapping of section 3 applied to the dumped features (an
    independent numpy evaluation, 1e-12) and lie in the box; the periodic runs conserve to 1e-12.
 5. The features of one step of length 1e-12 against an independent numpy implementation of SPEC.md section 2 on the
    initial state (1e-8: they are those of the last stage), and `nu` against `smax dt/dx` (as a velocity, 1e-9).
-6. The refused configurations of sections 3-6 and 10 exit with status 2.
+6. The refused configurations of sections 3-6, 10 and 11 exit with status 2.
 7. The resolution gate (section 10): random networks with 9, 10 and 12 inputs under a gate closed at every face
    (`gate8=2 gate8lo=1.5`; `x8 <= 1`) bit-identical to `dose=opt` on Sod, RP0, smooth, DoubleRare123 and blast, with
    and without the window; under open gates (the gate of the face; the window `W = 8`; the window with the dead zone
    0.15; `gate8=0.3 gate8win=3 gate8lo=0.1`) on Sod, Toro 3, the colliding streams and smooth advection, the dumped
    `(m_h, mu_l, s2)` equal the mapping of section 3 applied to the outputs scaled by the gate from the dumped `x8`
    (an independent numpy window mean; 1e-12), lie in the box, and the periodic runs conserve to 1e-12.
+8. The fail-safe (section 11): bit-identical to `pfs=-1` where no cell reaches the threshold (Sod, Lax, Toro 4,
+   smooth, contacts, colliding streams, noise; the driver's `pfs:` line counts no cell); on DoubleRare123, the
+   expansion `u = -+3` and a periodic expansion at the boundary, with windows 0, 2 and 5 and thresholds 10 and 1
+   `p_eps`, at times when the last stage has cells at the threshold, the dumped factor is 0 on every face within the
+   window of a cell of the dumped stage state whose pressure (independent numpy) is at most the threshold; the box
+   corner `(m_lo, 0, 2)` leaves the FCT bounds on DoubleRare123 and the `u = -+3` expansion without the fail-safe and
+   keeps them with it (finite, no stage density raised to `RHO_MIN`, max nu <= 1).
 
 `bands/tests/test_bands_second_order_flux.cpp`: the header against its tables (the node values and their
 construction rule, the 507 lookups of `second_order_flux_lookup_checks.json`) and `max |G| <= 1` at 7500 points of
@@ -268,16 +291,16 @@ the interpolated box. `learned/golden2_test.py`: the C++ against the twin (secti
 ## 8. JAX twin (`learned/twin2.py`) and golden test (`learned/golden2_test.py`)
 
 The twin implements `ldo2` with `slope=flux`, `ce=1` and `picard=3`: the doses of section 3, `box`, the gate of
-section 10, `fct`, `fctrelax`, `fctratio`, `relfloor`, `startup`, `acoustic_dt` and the pressure keys `pos`,
-`prelax`, `peps`, `ptheta`, `pm0`, `pnewton` (`opts_from_keys` maps the driver keys to `Opts2` and refuses the
-others). It takes from
-`learned/twin.py` the state, the test setups of `main_ldo1d` (`init_test`), the face features (SPEC.md section 2),
-the network (`mlp`) and the pressure update of the first-order operator (SPEC.md sections 4 and 11), called with the
-stage's `adt`. Entry points: `run(state, setup, opts, params)`, a Python loop over a jitted step with the time-step
-rule of `ldo2::run`; `rollout` and `make_rollout`, a `lax.scan` over a fixed number of steps for training (steps
-after `T` are masked, `dt` is under `stop_gradient`, `jax.checkpoint` per step, truncated backpropagation `tbptt=K`);
-`init_params`, a network whose last layer is zero with output biases `(-0.5, -0.5, 0)`, whose dose is `OPT2` with
-`mu = 0` (section 3).
+section 10, `fct`, `fctrelax`, `fctratio`, `relfloor`, the fail-safe `pfs`, `pfsk` of section 11, `startup`,
+`acoustic_dt` and the pressure keys `pos`, `prelax`, `peps`, `ptheta`, `pm0`, `pnewton` (`opts_from_keys` maps the
+driver keys to `Opts2` and refuses the others; its default is the driver's, `pfs=-1`, while `Opts2()` is the base
+configuration with `pfs=2`). It takes from `learned/twin.py` the state, the test setups of `main_ldo1d`
+(`init_test`), the face features (SPEC.md section 2), the network (`mlp`) and the pressure update of the first-order
+operator (SPEC.md sections 4 and 11), called with the stage's `adt`. Entry points:
+`run(state, setup, opts, params)`, a Python loop over a jitted step with the time-step rule of `ldo2::run`; `rollout`
+and `make_rollout`, a `lax.scan` over a fixed number of steps for training (steps after `T` are masked, `dt` is under
+`stop_gradient`, `jax.checkpoint` per step, truncated backpropagation `tbptt=K`); `init_params`, a network whose last
+layer is zero with output biases `(-0.5, -0.5, 0)`, whose dose is `OPT2` with `mu = 0` (section 3).
 
 Where the twin differs from the C++:
 
@@ -306,33 +329,36 @@ of the first stage) by 1.8e-8, with `|A| <= 1e-12` by 2.5e-10. Over a rollout (r
 evaluations; on a smooth wave (N = 32, 20 steps) by at most 4e-15. Evaluated op by op, forward and reverse mode agree
 to 1e-14.
 
-Where pressures are floored the derivative is approximate and, beyond a few floored cells, the loss is not smooth.
-The positivity solve takes the parameter `M` and the refinement of the floored rows under `stop_gradient` (twin.py,
-the pressure update of SPEC.md section 11), so the gradient leaves out the paths through them. On the Riemann problem
-`rL = 1, pL = 0.4, rR = 0.8, pR = 0.3` over its full time (N = 64, random networks, `fct_grad_delta = 1e-10`), the
-jitted jvp along three random directions against central differences (best `h` of 1e-3 .. 1e-6): `uL = -1, uR = 1.2`
-with 9 floored final pressures (summed over the steps, as `pos_floored_final`; 8 inputs, seed 17) within 2.8e-9,
-with 4 (seed 13) within 1.0e-9; `uL = -1.3, uR = 1.5` with 34 (seed 19) off by 2.8e-6 to 6.3e-5, nearly the same for
-every `h` (consistent with a left-out path); `uL = -2.8, uR = 3.1` with 4140 (seed 11) the jvps along eight
-directions were 6.1e2 to 2.7e4 in magnitude, the medians of the central differences over seven `h` at most 2.1, and
-along the first direction the central differences ranged from -3.6 to 56. OPT2 floors hundreds to thousands of
-final pressures on such expansions (section 9).
+Where pressures are floored the derivative is approximate and, beyond a few floored cells, the loss is not smooth. The
+positivity solve takes the parameter `M` and the refinement of the floored rows under `stop_gradient` (twin.py, the
+pressure update of SPEC.md section 11), so the gradient leaves out the paths through them. On the Riemann problem
+`rL = 1, pL = 0.4, rR = 0.8, pR = 0.3` over its full time (N = 64, random networks, `fct_grad_delta = 1e-10`, without
+the fail-safe of section 11), the jitted jvp along three random directions against central differences (best `h` of
+1e-3 .. 1e-6): `uL = -1, uR = 1.2` with 9 floored final pressures (summed over the steps, as `pos_floored_final`; 8
+inputs, seed 17) within 2.8e-9, with 4 (seed 13) within 1.0e-9; `uL = -1.3, uR = 1.5` with 34 (seed 19) off by 2.8e-6
+to 6.3e-5, nearly the same for every `h` (consistent with a left-out path); `uL = -2.8, uR = 3.1` with 4140 (seed 11)
+the jvps along eight directions were 6.1e2 to 2.7e4 in magnitude, the medians of the central differences over seven
+`h` at most 2.1, and along the first direction the central differences ranged from -3.6 to 56. OPT2 floors hundreds to
+thousands of final pressures on such expansions (section 9).
 
 `learned/golden2_test.py` (exit status 0 iff every check passes; the details are in its docstring):
 
-1. Teacher forcing on 25 cases: the base configuration on Sod, Toro 3, RP0 (`rpcontact`), the contact at `p = 1e5`,
-   DoubleRare123, the smooth wave at cfl 0.95 and 0.4, the colliding streams and the blast; the variants
-   `dose=const`, `mfac=2 optc=0.5 mu=0.02`, `box=0`, `fctrelax=0 relfloor=0`, `pos=0 prelax=0`, `fct=0` and
-   `startup=0`; random networks with 8, 10 and 12 inputs on six of these problems, and on three under the gate of
-   section 10 (Sod: `gate8=0.4 gate8win=8 gate8lo=0.15`; the smooth wave: `gate8=0.4`, the face's own `x8`; the
-   colliding streams: `gate8=0.3 gate8win=4 gate8lo=0.1`). From the C++ state before every step: the twin's `dt`
-   against the C++'s (bit for bit in every step of every case) and one twin step against the C++'s next state, per
-   field relative to its largest value, `<= max(1e-11, 1e3 gtol)` (largest: 1.9e-14 at `gtol = 1e-14` except the
-   colliding streams, 8.9e-13, and 3.4e-12 with the gate; 2.8e-7 on RP0 and 9.2e-9 on the contact at `p = 1e5`, where
-   GMRES attains only 3e-10 and 2e-11). The last stage of the last step, op by op: the dose of every face from the
-   dumped `nu` and features, and every dumped field from the C++'s own stage state (`dumpstate=`), both bit for bit
-   (on Toro 3, 20 faces within 10 cells of a subnormal stage value are excluded: one of them differs, by the FCT
-   factor above).
+1. Teacher forcing on 29 cases, in the base configuration (with `pfs=2`) unless stated: Sod, Toro 3, RP0
+   (`rpcontact`), the contact at `p = 1e5`, DoubleRare123, the smooth wave at cfl 0.95 and 0.4, the colliding streams
+   and the blast; the variants `dose=const`, `mfac=2 optc=0.5 mu=0.02`, `box=0`, `fctrelax=0 relfloor=0`,
+   `pos=0 prelax=0`, `fct=0 pfs=-1` and `startup=0`; random networks with 8, 10 and 12 inputs on six of these
+   problems, and on three under the gate of section 10 (Sod: `gate8=0.4 gate8win=8 gate8lo=0.15`; the smooth wave:
+   `gate8=0.4`, the face's own `x8`; the colliding streams: `gate8=0.3 gate8win=4 gate8lo=0.1`); four cases on the
+   fail-safe of section 11: DoubleRare123 with `pfs=-1`, with `pfs=0 pfsk=3` and with the least dissipative corner of
+   the box (`dose=const m=0 s2=2`), and an expansion at the periodic boundary with a 12-input network and `pfs=3` (the
+   last three end where the last stage has cells at the threshold, so that the stage check below covers the
+   fail-safe's factor 0). From the C++ state before every step: the twin's `dt` against the C++'s (bit for bit in
+   every step of every case) and one twin step against the C++'s next state, per field relative to its largest value,
+   `<= max(1e-11, 1e3 gtol)` (largest: 3.0e-14 at `gtol = 1e-14` except the colliding streams, 8.9e-13, and 3.4e-12
+   with the gate; 2.8e-7 on RP0 and 9.2e-9 on the contact at `p = 1e5`, where GMRES attains only 3e-10 and 2e-11). The
+   last stage of the last step, op by op: the dose of every face from the dumped `nu` and features, and every dumped
+   field from the C++'s own stage state (`dumpstate=`), both bit for bit (on Toro 3, 20 faces within 10 cells of a
+   subnormal stage value are excluded: one of them differs, by the FCT factor above).
 2. Whole runs: the final `rho`, `u`, `p` of the twin against the C++'s within `max(1e-9, 10 spread)`, the spread
    being the largest change of the final state under `cfl` + 1 or 2 ulp and a 10 times looser `gtol` (the FCT factor
    and the clamps are discontinuous at round-off level); equal step counts where the spread is at most 1e-9.
@@ -340,23 +366,27 @@ final pressures on such expansions (section 9).
    `rollout` against `run`, the zero network of `init_params` against `dose=opt` (bit for bit in `run`), a random
    12-input network under a gate closed at every face against `dose=opt` (bit for bit in `run`), the batched
    rollout against single ones.
-4. Gradients of a rollout loss (`fct_grad_delta = 1e-10`, `dt` frozen) on Sod (30 steps), the smooth wave (20 steps) and
-   the expansion `uL = -1, uR = 1.2` above (full time; its run with the 8-input network must floor final pressures),
-   each with an 8-input and a 12-input network, and Sod with the 12-input network under the gate
-   (`gate8=0.4 gate8win=8 gate8lo=0.15`; the gate, a function of `x8`, carries no derivative either): reverse mode
-   against jvp op by op (`<= 1e-12`); with 8-input networks the jitted jvp against central differences within
-   `max(1e-5, 10 spread)`, the spread being the relative difference between the jitted and the op-by-op jvp (above);
-   with 12-input networks reported only (`x8..x11` carry no derivative); the gradient finite.
+4. Gradients of a rollout loss (`fct_grad_delta = 1e-10`, `dt` frozen) on Sod (30 steps), the smooth wave (20 steps)
+   and the expansion `uL = -1, uR = 1.2` above (full time; its run with the 8-input network must floor final
+   pressures: 1, with 3 cells under the fail-safe; 9 with `pfs=-1`), each with an 8-input and a 12-input network, and
+   Sod with the 12-input network under the gate (`gate8=0.4 gate8win=8 gate8lo=0.15`; the gate, a function of `x8`,
+   carries no derivative either): reverse mode against jvp op by op (`<= 1e-12`); with 8-input networks the jitted jvp
+   against central differences within `max(1e-5, 10 spread)`, the spread being the relative difference between the
+   jitted and the op-by-op jvp (above); with 12-input networks reported only (`x8..x11` carry no derivative); the
+   gradient finite.
 
 ## 9. OPT2 in strong expansions
 
 OPT2 (section 3: `m = m_lo`, `mu = 0`, `s2 = 1 + nu^2`) is under-dissipative where two rarefactions open a
 near-vacuum: the pressure update of section 5 then floors many pressures (counts summed over the steps, SPEC.md
-section 11). Measured with the C++ (base keys, `dose=opt`): DoubleRare123 (`dblrare`, N = 200; exact star pressure
-1.9e-3): 534 floored pressures in the solves, 187 floored final pressures, 186 relaxed cells; `rptworare`
-(N = 200): none. The Riemann problem `rL = 1, pL = 0.4, rR = 0.8, pR = 0.3` (N = 64, full time) with
-`uL = -1.6, uR = 1.8` (exact star pressure 4.5e-3): 887 floored final pressures, 2658 in the solves; the twin
-also floors 887 final pressures. The twin on the same problem with `(uL, uR) = (-2.0, 2.2), (-2.2, 2.5), (-2.4, 2.7),
+section 11). The measurements of this section were made without the fail-safe of section 11 (`pfs=-1`, the other
+keys of the base configuration). With the C++ (`dose=opt`): DoubleRare123 (`dblrare`, N = 200; exact star pressure
+1.9e-3): 534 floored pressures in the solves, 187 floored final pressures, 186 relaxed cells, max nu 1.220, smallest
+final density 4.134e-3; with `pfs=2`: 1218, 401 and 389, max nu 0.452, smallest final density 5.821e-3 (426 cells
+at the threshold and 1456 faces set to the first-order flux, summed over the stages). `rptworare` (N = 200): no
+floored pressure. The Riemann problem `rL = 1, pL = 0.4, rR = 0.8, pR = 0.3` (N = 64, full time) with
+`uL = -1.6, uR = 1.8` (exact star pressure 4.5e-3): 887 floored final pressures, 2658 in the solves; the twin also
+floors 887 final pressures. The twin on the same problem with `(uL, uR) = (-2.0, 2.2), (-2.2, 2.5), (-2.4, 2.7),
 (-2.6, 2.9), (-2.8, 3.1)` (the last: exact star pressure 4.3e-6): 1510, 1925, 2379, 3186 and 3599 floored final
 pressures. A random 12-input network (16, 16 hidden units, seed 13, gain 0.5) floors none on these six Riemann
 problems (on the last, over the faces and steps: mean `m_h` 0.45, mean `mu_l` 0.23, mean `s2` 1.62). Random 8-input
@@ -400,3 +430,61 @@ Refused (status 2): `gate8` negative or not finite; `gate8 > 0` without `dose=ne
 Twin: `Opts2.gate8`, `gate8win`, `gate8lo`; `twin2.gate_scale` (the window mean of `twin.gate_window_mean`). The gate
 carries no derivative (`x8` under `stop_gradient`, as in twin.py): the gradient flows through `g8 z`, not through
 `g8`.
+
+## 11. Positivity fail-safe (`pfs=`, `pfsk=`)
+
+Why. Networks trained under the gate of section 10 (two pilot runs of `learned/train2.py` without the fail-safe, 60
+iterations, `gate8=0.4 gate8win=8 gate8lo=0.15` and `gate8=0.75 gate8win=8 gate8lo=0.45`) failed on DoubleRare123
+although their dose stays inside the box (C++, N = 400, checkpoints every 10 iterations): the checkpoints of
+iterations 40, 50 and 60 of the first run and 20, 40, 50 and 60 of the second left the FCT bounds (`fct_viol` 1.2e-5
+and 2.3e-5 at iterations 40 and 20) or ended non-finite; the others kept the bounds (iterations 0 to 30 of the first
+run, 0, 10 and 30 of the second; max nu up to 2.04, and 9.70 at iteration 30 of the second). In a failing run the two
+cells at the centre overshoot in velocity during the startup steps, their pressures reach the positivity floor, and
+they keep ejecting mass while their velocity grows (to 1e24 in the trace of a non-finite run); OPT2 reaches
+`|u| = 3.16` there and recovers. The box is a set of linear stability: the least dissipative corner of the box,
+`(m_h, mu_l, s2) = (m_lo, 0, 2)` (`dose=const m=0 s2=2`, `m_h` clamped to `m_lo`), fails in the same way without the
+fail-safe, on DoubleRare123 (N = 200: `fct_viol` 3.0e-5, 3234 stage densities raised to `RHO_MIN`, max nu 11.4) and on
+the stronger symmetric expansion `rL = rR = 1, uL = -3, uR = 3, pL = pR = 0.4` (T = 0.1, N = 200: `fct_viol` 0.26, max
+nu 8.0e6, max `|u|` 1300 at the end), so the failure is the operator's near vacuum, not the network's.
+
+Definition (`Params::pfs = W >= 0`; needs `fct=1`). Per stage, after Zalesak's factors of section 4: every cell `i`
+whose pressure in the explicit stage state, `imex1d::pres(Qe_rho_i, Qe_q_i, Qe_E_i)` (floored at `P_MIN`), is at most
+`pfsk p_eps` (`Params::pfsk`, default 10; `p_eps` the key `peps=`, default 1e-7) sets `alpha = 0` on the faces
+`i-W .. i+1+W` (periodic: face indices modulo `N`, face `N` is face 0; transmissive: the faces `0..N`). These faces
+take the first-order Rusanov flux `FL` of section 4 in all three components. The rule does not look at the dose: it
+acts on `const`, `opt` and `net` alike. Where no cell is at the threshold the operator is unchanged bit for bit. A
+cell whose pressure was floored in the last pressure stage is at the threshold in the next stage: the floor keeps
+`E - k` below `p_eps / (gamma - 1)` and stores the positive surrogate in `p` only (SPEC.md section 11). In the base
+configuration of `verify_ldo2.py` (part 2) the fail-safe acts on DoubleRare123 (426 cells, summed over the stages),
+the two-shock problem `rptwoshocks` (296), the blast (12) and Toro 3 (5), and on none of the other 13 problems.
+
+Diagnostics: `Stats::pfs_cells` (cells at the threshold, summed over the stages) and `Stats::pfs_faces` (faces given
+`alpha = 0`, faces `0..N` summed over the stages); with `pfs >= 0` the driver prints `pfs: cells ..., faces ...`.
+Refused (status 2): `pfs` not an integer in `[-1, 16]` (`ldo2::kPfsMax`); `pfs >= 0` with `fct=0` (so also with
+`slope=minmod`); `pfsk` not finite or `<= 0`; `pfsk` other than 10 with `pfs = -1`; `pfs=`, `pfsk=` with the other
+methods. Default `pfs=-1` (off); the base configuration of phase 3 sets `pfs=2` (`experiments/verify_ldo2.BASE`,
+`twin2.BASE`, `golden2_test.BASEK`, the default of `train2.py --pfs`).
+
+Choice of the window and the threshold, measured with a copy of the operator (the same rule, bit for bit on
+DoubleRare123): six expansions, DoubleRare123 at N = 400 (`dblrare`), at N = 200 and 800 (the same data with `rp`)
+and at N = 400 with cfl 0.8, the `u = -+3` expansion above (N = 400) and an asymmetric one (`rL = 1, uL = -1.5,
+pL = 0.4, rR = 0.5, uR = 2.5, pR = 0.2`, T = 0.12, N = 400), each with OPT2 and six checkpoints of the two pilot
+runs; a run fails if it is not finite, has `fct_viol > 1e-12` or raises a stage density to `RHO_MIN`. Without the
+fail-safe 18 of the 42 runs fail (OPT2 none; its max nu 1.45 at cfl 0.4 and 2.38 at cfl 0.8); with `pfs=2` and the
+threshold 10 or 1 `p_eps` none, max nu 0.473 at cfl 0.4 and 0.845 at cfl 0.8; with `pfs=1` and the threshold 1
+`p_eps` none, but OPT2 floors up to 27210 final pressures (the `u = -+3` expansion; 320 with `pfs=2`). Two other
+rules were tried in the same copy and rejected: the first-order flux on both faces of a cell whose substep velocity
+leaves the range of the velocities around it (stable on DoubleRare123, but OPT2's error on the 21 cases of
+`learned/evaluate2.py` grew by a factor 3.00 in the geometric mean, by up to 183 on smooth advection), and closing
+the network's gate within 4 faces of cells at the threshold (stable for the checkpoints 40 to 60 of the first pilot
+run, not for those of the second: 2702 floored final pressures and max nu 11 at iteration 40). DoubleRare123 was
+used to design the fail-safe; it is not a held-out test of it.
+
+Cost: OPT2 with `pfs=2` against OPT2 with `pfs=-1` on the 21 suite cases of `learned/evaluate2.py` (C++, L1(rho)):
+17 cases bit-identical (no cell at the threshold); DoubleRare123 +5.0% (4.220e-3 to 4.432e-3; floored final
+pressures 187 to 451, max nu 1.22 to 0.452), the blast +1.5%, the colliding streams +0.17% (floored final pressures
+3068 to 124), Toro 3 -0.28%; geometric mean of the ratios 1.0030.
+
+Twin: `Opts2.pfs` (default 2, the base configuration; `opts_from_keys` maps a missing `pfs=` to -1, the driver's
+default), `Opts2.pfsk`, `twin2.pfs_faces`; `run()`'s info has `pfs_cells` and `pfs_faces`. The mask is a comparison
+and carries no derivative; the faces it sets have `alpha = 0`, whose derivative is 0.

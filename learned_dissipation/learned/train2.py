@@ -13,7 +13,9 @@ from the first iteration (round 4's --clip-early), and Adam with a warm-up and a
 
 What differs from train.py:
 - the operator: twin2.Opts2(dose='net', clamp_grad='pass') on the base configuration of SPEC2 (flux form, the box,
-  FCT with relaxed bounds and the relative floor, the pressure update ce=1 picard=3 pos=1 prelax=1);
+  FCT with relaxed bounds and the relative floor, the positivity fail-safe pfs=2 of SPEC2 section 11 (--pfs, --pfsk;
+  OPT2, the baseline of the loss and of the selection, with the same), the pressure update ce=1 picard=3 pos=1
+  prelax=1);
 - the network has 3 outputs (z0, z1, z2) -> (m_h, mu_l, s2) (SPEC2 section 3) and starts as OPT2: hidden layers
   Glorot with gain 0.5 and zero biases (as netio.init_lw), the last layer zero with output biases (-margin, -margin,
   0) (--init-margin, default 0), so that m_h = m_lo(nu), mu_l = 0 and s2 = 1 + nu^2 at every face: OPT2's dose bit
@@ -200,6 +202,8 @@ def main():
     ap.add_argument("--gate8", type=float, default=0.0, help="the resolution gate (SPEC2 section 10; 0: none)")
     ap.add_argument("--gate8win", type=int, default=0, help="the gate's window (faces on each side)")
     ap.add_argument("--gate8lo", type=float, default=0.0, help="the gate's dead zone")
+    ap.add_argument("--pfs", type=int, default=2, help="the positivity fail-safe's window (SPEC2 section 11; -1: off)")
+    ap.add_argument("--pfsk", type=float, default=10.0, help="its threshold in units of p_eps")
     ap.add_argument("--overwrite", action="store_true", help="replace the run in --out")
     args = ap.parse_args()
     n_dev = len(jax.devices())
@@ -218,7 +222,9 @@ def main():
         if bad:
             ap.error(msg)
     try:
-        opts_net = dataclasses.replace(OPTS_NET, gate8=args.gate8, gate8win=args.gate8win, gate8lo=args.gate8lo)
+        opts_net = dataclasses.replace(OPTS_NET, gate8=args.gate8, gate8win=args.gate8win, gate8lo=args.gate8lo,
+                                       pfs=args.pfs, pfsk=args.pfsk)
+        opts_opt = dataclasses.replace(OPTS_OPT, pfs=args.pfs, pfsk=args.pfsk)
     except ValueError as e:
         ap.error(str(e))
     if os.path.exists(os.path.join(args.out, "config.json")) and not args.overwrite:
@@ -245,7 +251,7 @@ def main():
     buckets = [b for b in BUCKETS if b.name in args.buckets.split(",")]
     bsize = {b.name: TR.bucket_size(b, args.batch, n_dev) for b in buckets}
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
-               opts_net=dataclasses.asdict(opts_net), opts_base=dataclasses.asdict(OPTS_OPT),
+               opts_net=dataclasses.asdict(opts_net), opts_base=dataclasses.asdict(opts_opt),
                sizes=[args.features] + list(HIDDEN) + [T2.N_OUT], slow_problems=dict(p=SLOW, cfl=list(TR.SLOW_CFL)),
                data_round=DATA_ROUND, code=code_fingerprint())
     with open(os.path.join(args.out, "config.json"), "w") as f:
@@ -262,9 +268,9 @@ def main():
     for i, b in enumerate(buckets):
         n_pool, n_val = TR.bucket_size(b, args.pool), TR.bucket_size(b, args.val)
         pools[b.name], dropped = baseline(b, TR.make_pool(b, n_pool, 1000 * args.seed + 10 * i + 1, DATA_ROUND,
-                                                          slow=SLOW), n_dev)
+                                                          slow=SLOW), n_dev, opts=opts_opt)
         vals[b.name], dropped_v = baseline(b, TR.make_pool(b, n_val, 1000 * args.seed + 10 * i + 2, DATA_ROUND,
-                                                           slow=SLOW), n_dev)
+                                                           slow=SLOW), n_dev, opts=opts_opt)
         steps[b.name] = make_train_step(b, n_dev, opts_net)
         fwds[b.name] = make_forward(b, opts_net, n_dev)
         emit(dict(event="pool", bucket=b.name, n=len(pools[b.name]["cfl"]), dropped=dropped,
@@ -283,7 +289,7 @@ def main():
     sel = {}
     for role, which in sets:
         probs = TR.selection_problems(args.sel_N, which)
-        base = selection_errors(probs, OPTS_OPT)
+        base = selection_errors(probs, opts_opt)
         if not np.all(np.isfinite(base) & (base > 0.0)):
             raise RuntimeError(f"OPT2 run of the selection set {which!r} failed: errors {base.tolist()}")
         sel[role] = (probs, base)
