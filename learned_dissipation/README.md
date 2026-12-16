@@ -179,8 +179,8 @@ and 3: the level a and the dispersion channel s2) is specified in `learned/SPEC.
 3.7e-16 (rho) and 2.6e-13 (q, E, p at the GMRES tolerance 1e-14), per-face dumps to 5.6e-15, the s2 term's Fourier
 symbol to 1.2e-15, the one-step 3x3 Fourier matrices against the linear model, and the gradients against finite
 differences. Item 2 (FCT bound relaxation at smooth extrema) is round 3's `fctrelax=<kappa>` (`learned/SPEC.md`,
-section 13; off by default). Rounds 4 and 5 add network inputs (`x8`, `x9`) and a second output mapping
-(`learned/SPEC.md`, sections 2 and 14-17), also off by default: an 8-input network without the new keys runs as in
+section 13; off by default). Rounds 4 to 6 add network inputs (`x8` to `x11`) and a second output mapping
+(`learned/SPEC.md`, sections 2 and 14-18), also off by default: an 8-input network without the new keys runs as in
 round 3, bit for bit.
 
 **Round 1 result** (`learned/ROUND1.md`, reviewed independently):
@@ -271,9 +271,29 @@ round 3, bit for bit.
 * **The contacts:** the loss is in the `s2` channel. A round-3 `s2` at the faces of isolated monotone density
   fronts in a uniform flow recovers the contact gain in a test on the twin; why training gave it up was not
   measured in round 4. Round 5 gives the network the indicator as a tenth input (`x9`, `learned/SPEC.md` section
-  17; in training).
+  17; result below).
 * **Not done:** the regularisation of the pressure-feature derivative. The suite and the selection problems were
   used in this round's design decisions, so neither is a held-out test of it (`learned/ROUND4.md`, section 6).
+
+**Round 5 result** (`learned/ROUND5.md`):
+
+* **Operator** (`learned/SPEC.md`, sections 2 and 17): a tenth network input `x9`, whether the density is
+  monotone over the 17 faces around a face. The keys are round 4's.
+* **Network, three seeds** (C++, 21 suite cases, round-4 host, relative to S2MAX):
+  - suite 0.912 (0.907-0.914), round 4: 0.910 (0.906-0.916): on the suite round 5 is round 4;
+  - better than round 4 for every seed on Toro5 (0.808 against 0.839) and on the blast (0.988 against 1.021),
+    worse on CollidingStreams (0.419 against 0.374);
+  - the selection set (twin) is better for every seed, by 1.0-1.4 % (0.888-0.889 against 0.898-0.902): `x9`
+    feeds the level, at collisions and at stagnation;
+  - the contacts did not move (0.913; round 3: 0.790).
+* **Why the contacts did not move:** the round-3 gain is not a larger `s2` at the front but a grading of `s2`
+  across it, `s2 / (1 - x0^2)` about 1.2 at the downwind foot and 0.9 at the upwind foot (the corner is 0.75),
+  read off the one-sided smoothness inputs `x4` and `x5`. The round-4 and round-5 networks examined hold one
+  value across the front, and no constant does better than 0.89. A rule of two terms,
+  `0.6 (1 - x5) - 0.35 (1 - x4)` added to the network's `s2 / (1 - x0^2)` at isolated fronts, puts the three
+  selection contacts at 0.72-0.75 on the twin (round 3: 0.81-0.83). A warm start from the round-3 network loses
+  the round-3 contacts within 50 iterations, with `x9` as without it.
+* **Not done:** the gate with a dead zone; the regularisation of the pressure-feature derivative.
 
 ## Layout
 
@@ -294,24 +314,28 @@ round 3, bit for bit.
     learned/golden_test.py C++ vs twin: initial data, teacher-forced steps, dumps, Fourier tests, gradients, benchmark
     learned/exact.py       exact references of the training problems (Riemann problems, periodic entropy waves)
     learned/bands_jax.py   the exact 1D band in JAX (edges and their derivatives; band_capped for the round-2 mapping)
-    learned/train.py       training, rounds 1-5 (pools, truncated backpropagation, Adam, 4-device shard_map;
-                           rounds 2-5: selection sets run to the final time; --resume, --fct-relax)
+    learned/train.py       training, rounds 1-6 (pools, truncated backpropagation, Adam, 4-device shard_map;
+                           rounds 2-6: selection sets run to the final time; --resume, --fct-relax)
     learned/evaluate.py    C++ suite evaluation of trained weights against host, MEC, LW-FCT, EV-FCT, S2MAX and (round 2)
                            LW+s2f0.85, the best constant on the exact joint set
+    learned/distil_front.py  round 6: the hand rule on the front inputs and its distillation into a network
     learned/ROUND1.md      round-1 results, review and round-2 plan
     learned/ROUND2.md      round-2 results: pressure positivity, the exact joint set, training and evaluation
     learned/ROUND3.md      round-3 results: the live level channel, new training data, the FCT relaxation at smooth
                            extrema, seed noise
     learned/ROUND4.md      round-4 results: the resolution feature and its gate, the level as a floor in units of
                            the velocity range, dissipation at rest, three seeds
+    learned/ROUND5.md      round-5 results: the monotonicity feature, three seeds, and where the round-3 contact
+                           gain comes from (a grading of s2 across the front)
     learned/weights/round1/  the two round-1 checkpoints (not adopted), their configs and training logs
     learned/weights/round2/  the round-2 checkpoints, their configs and training logs
     learned/weights/round3/  the round-3 checkpoints, their configs and training logs
     learned/weights/round4/  the round-4 checkpoints (three final seeds and the earlier runs), configs and logs
+    learned/weights/round5/  the round-5 checkpoints (three seeds), configs and logs
 
 ## How to run
 
-    python learned_dissipation/experiments/verify_prototype.py      # checks 1-14
+    python learned_dissipation/experiments/verify_prototype.py      # checks 1-15
     python learned_dissipation/experiments/run_suite.py [--quick]
     python learned_dissipation/learned/golden_test.py               # about 40 min, 4 cores (needs jax, float64 on CPU)
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
@@ -336,6 +360,8 @@ round 3, bit for bit.
         --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r4g.json --md learned_dissipation/build/eval/r4g.md
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
         --round 5 [--seed 1|2] --out learned_dissipation/build/train/r5a --iters 600 --sel-alt --save-ckpts   # 10 inputs
+    python learned_dissipation/learned/evaluate.py <weights> --round 5 --label R5 --extra-N 100,200,800 \
+        --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r5a.json --md learned_dissipation/build/eval/r5a.md
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py
