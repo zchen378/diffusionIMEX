@@ -329,9 +329,10 @@ final pressures on such expansions (section 9).
    against the C++'s (bit for bit in every step of every case) and one twin step against the C++'s next state, per
    field relative to its largest value, `<= max(1e-11, 1e3 gtol)` (largest: 1.9e-14 at `gtol = 1e-14` except the
    colliding streams, 8.9e-13, and 3.4e-12 with the gate; 2.8e-7 on RP0 and 9.2e-9 on the contact at `p = 1e5`, where
-   GMRES attains only 3e-10 and 2e-11). The last stage of the last step, op by op: the dose of every face from the dumped `nu` and features,
-   and every dumped field from the C++'s own stage state (`dumpstate=`), both bit for bit (on Toro 3, 20 faces within
-   10 cells of a subnormal stage value are excluded: one of them differs, by the FCT factor above).
+   GMRES attains only 3e-10 and 2e-11). The last stage of the last step, op by op: the dose of every face from the
+   dumped `nu` and features, and every dumped field from the C++'s own stage state (`dumpstate=`), both bit for bit
+   (on Toro 3, 20 faces within 10 cells of a subnormal stage value are excluded: one of them differs, by the FCT
+   factor above).
 2. Whole runs: the final `rho`, `u`, `p` of the twin against the C++'s within `max(1e-9, 10 spread)`, the spread
    being the largest change of the final state under `cfl` + 1 or 2 ulp and a 10 times looser `gtol` (the FCT factor
    and the clamps are discontinuous at round-off level); equal step counts where the spread is at most 1e-9.

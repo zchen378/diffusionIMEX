@@ -564,8 +564,10 @@ of the face or its mean over a window of faces; where the gate is closed the dos
     python learned_dissipation/learned/golden2_test.py              # phase 3: C++ vs twin2
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train2.py \
         --out learned_dissipation/build/train/p3a [--seed 0] [--iters 400] --sel-alt --save-ckpts
-    python learned_dissipation/learned/evaluate2.py [<weights>] [--label NET] --extra-N 100,200,800 --extra-cfl 0.2,0.8 \
+    python learned_dissipation/learned/evaluate2.py [<weights>] [--label NET] \
+        [--keys gate8=0.75,gate8win=8,gate8lo=0.45] --extra-N 100,200,800 --extra-cfl 0.2,0.8 \
         --out learned_dissipation/build/eval/p3.json --md learned_dissipation/build/eval/p3.md
+        # --keys: the ldo2 keys the network was trained with (e.g. its resolution gate)
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py

@@ -1,7 +1,7 @@
 """Evaluate the operator on the second-order host with the C++ (main_ldo1d ldo2, learned/SPEC2.md) on the 1D suite.
 
-    python learned/evaluate2.py [<weights.txt>] [--label NET] [--out results.json] [--md table.md]
-                                [--extra-N 100,200,800] [--extra-cfl 0.2,0.8] [--jobs 4]
+    python learned/evaluate2.py [<weights.txt>] [--label NET] [--keys gate8=0.4,gate8win=8] [--out results.json]
+                                [--md table.md] [--extra-N 100,200,800] [--extra-cfl 0.2,0.8] [--jobs 4]
     python learned/evaluate2.py --from-json results.json [--md table.md]
 
 Methods, run by one copy of build/main_ldo1d (production GMRES settings):
@@ -11,7 +11,8 @@ Methods, run by one copy of build/main_ldo1d (production GMRES settings):
            prelax=1), which separates the effect of the pressure update from that of the flux form;
   OPT2     the operator's base configuration (experiments/verify_ldo2.BASE: flux form, the box, FCT with relaxed
            bounds and the relative floor, the pressure update) with the non-learned dose OPT2 = (m_lo(nu), 0, 1 + nu^2);
-  <label>  the base configuration with dose=net and the given weights (12, 10, 9 or 8 inputs, 3 outputs).
+  <label>  the base configuration with dose=net and the given weights (12, 10, 9 or 8 inputs, 3 outputs), and the
+           ldo2 keys of --keys (e.g. the resolution gate of SPEC2 section 10, with which the network was trained).
 Without weights only the four non-learned methods run.
 
 Every case of experiments/run_suite.py (the same references: exact Riemann solutions, the exact smooth and contact
@@ -20,7 +21,8 @@ Riemann problems at other resolutions (cfl as in the suite) and at N = 400 with 
 Riemann problems also L1(u), L1(p), the density overshoot, TV(rho) and TV(p) relative to the exact solution's and
 min p; for the operator the means of m_h, mu_l (= nu mu) and s2 over the faces, the FCT-limited fraction, the
 floored pressures (in the solves and final, summed over the steps) and relaxed cells of the positivity update, the
-faces outside the box's nu range and the largest face Courant number. Checks (ok): finite state; for ldo2 also the
+faces outside the box's nu range and the largest face Courant number; under the gate its mean scale and the
+fraction of closed faces. Checks (ok): finite state; for ldo2 also the
 FCT bounds (fct_viol < 1e-12) and no stage density raised to the minimum (rho clamps 0). The summary gives geometric
 means of L1(rho) ratios over the 21 suite cases, per group (smooth, contacts, Riemann, other) and with the three
 near-identical contact cases counted once; a case where either method's L1 is not finite is left out and counted.
@@ -54,14 +56,15 @@ LDO2 = {"mean_mu_l": (re.compile(r"mu_l=(\S+)"), float), "invalid": (re.compile(
         "max_nu": (re.compile(r"max nu (\S+?),"), float), "rho_clamps": (re.compile(r"rho clamps (\d+)"), int),
         "fct_relaxed": (re.compile(r"relaxed cells (\d+)"), int)}
 POS2 = re.compile(r"pos_floored_solve=(\d+) pos_floored_final=(\d+).*pos_relax_cells=(\d+)")
+GATE2 = re.compile(r"^gate: mean g8=(\S+), closed (\S+)$", re.M)
 
 
-def methods(weights=None, label="NET"):
+def methods(weights=None, label="NET", keys=()):
     m = {"host2": ("host2", []), "MEC2": ("mec2", []),
          "host2+P": ("ldo2", ["slope=minmod", "dose=host"] + V2.PRESS),
          "OPT2": ("ldo2", list(V2.BASE))}
     if weights:
-        m[label] = ("ldo2", [o for o in V2.BASE if o != "dose=opt"] + ["dose=net", f"weights={weights}"])
+        m[label] = ("ldo2", [o for o in V2.BASE if o != "dose=opt"] + ["dose=net", f"weights={weights}"] + list(keys))
     return m
 
 
@@ -93,6 +96,9 @@ def run(test, N, method, opts, outdir, name, binary):
             if mm is None:
                 raise RuntimeError(f"{name}: no {k} in the line {line!r}")
             d[k] = typ(mm.group(1))
+        g = GATE2.search(p.stdout)
+        if g:
+            d.update(gate_mean=float(g.group(1)), gate_closed=float(g.group(2)))
     return d
 
 
@@ -140,14 +146,25 @@ def metrics(c, d, meth):
                  fct_viol=d["fct_viol"], floored=d["floored"], floored_solve=d["floored_solve"],
                  relaxed=d["relaxed"], fct_relaxed=d["fct_relaxed"], invalid=d["invalid"], max_nu=d["max_nu"],
                  rho_clamps=d["rho_clamps"])
+        if "gate_mean" in d:
+            r.update(gate_mean=d["gate_mean"], gate_closed=d["gate_closed"])
     return r
+
+
+def net_keys(s):
+    """--keys: comma-separated ldo2 keys for the network method (each key=value)."""
+    keys = [k for k in (s or "").split(",") if k]
+    bad = [k for k in keys if "=" not in k or k.split("=", 1)[0] in ("dose", "weights")]
+    if bad:
+        raise SystemExit(f"--keys: not key=value or a key set by the evaluation: {bad}")
+    return keys
 
 
 def evaluate(args):
     RS.build()
     os.makedirs(RS.RUNS, exist_ok=True)
     W = os.path.abspath(args.weights) if args.weights else None
-    meths = methods(W, args.label)
+    meths = methods(W, args.label, net_keys(args.keys))
     cases = suite_cases([int(v) for v in args.extra_N.split(",") if v],
                         [float(v) for v in args.extra_cfl.split(",") if v])
     outdir = tempfile.mkdtemp(prefix="eval2_", dir=RS.RUNS)   # per process: concurrent evaluations do not collide
@@ -261,6 +278,16 @@ def write_md(res, labels, summary, path, title):
                       fmt(r.get("mean_s2"), "{:.4f}"), fmt(r.get("limited"), "{:.3f}"), str(r.get("floored", "-")),
                       str(r.get("invalid", "-"))]
         L.append(f"| {name} | " + " | ".join(cells) + " |")
+    gated = [lab for lab in net if any("gate_mean" in row[lab] for row in res.values())]
+    if gated:
+        L += ["", "## Resolution gate (SPEC2 section 10): mean scale g8 and fraction of closed faces", "",
+              "| case | " + " | ".join(f"{lab} mean g8 | {lab} closed" for lab in gated) + " |",
+              "|---" * (1 + 2 * len(gated)) + "|"]
+        for name, row in res.items():
+            cells = []
+            for lab in gated:
+                cells += [fmt(row[lab].get("gate_mean"), "{:.3f}"), fmt(row[lab].get("gate_closed"), "{:.3f}")]
+            L.append(f"| {name} | " + " | ".join(cells) + " |")
     with open(path, "w") as f:
         f.write("\n".join(L) + "\n")
 
@@ -269,6 +296,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("weights", nargs="?", default=None)
     ap.add_argument("--label", default="NET")
+    ap.add_argument("--keys", default="", help="ldo2 keys for the network method, comma-separated")
     ap.add_argument("--out", default=None)
     ap.add_argument("--md", default=None)
     ap.add_argument("--extra-N", default="")
@@ -295,7 +323,8 @@ def main():
     if a.out and not a.from_json:
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
         with open(a.out, "w") as f:
-            json.dump(dict(weights=W, labels=labels, methods=methods(W, a.label), summary=summary, results=res), f,
+            json.dump(dict(weights=W, labels=labels, methods=methods(W, a.label, net_keys(a.keys)), summary=summary,
+                           results=res), f,
                       indent=1)
     if a.md:
         os.makedirs(os.path.dirname(os.path.abspath(a.md)), exist_ok=True)
