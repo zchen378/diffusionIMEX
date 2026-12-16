@@ -1,6 +1,6 @@
 """Evaluate trained weights with the C++ operator (host1d/main_ldo1d, dose=net) on the 1D suite.
 
-    python learned/evaluate.py <weights.txt> --round 1|2|3|4 [--label NET] [--out results.json] [--md table.md]
+    python learned/evaluate.py <weights.txt> --round 1|2|3|4|5 [--label NET] [--out results.json] [--md table.md]
                                [--extra-N 100,200,800] [--extra-cfl 0.2,0.8]
     python learned/evaluate.py --from-json results.json [--label NET] [--out ...] [--md ...]
 
@@ -13,9 +13,9 @@ with the round-4 mapping (map4=1 gate8=0.4 floornu=1 floorw=4 floordu=1, section
 network trained with the largest face Courant number as the unit of the floor, with --floor-w 8 by default and
 --floor-w 0 for the unit of the whole domain; --floor-nu 0 for one trained with the floor per step, --level-map 3
 for one trained with map3, section 14, and --level-map 2 for one trained with map2, both without the gate unless
---gate8 is given).  The round must
-match the weights: the mappings read the network outputs differently (a 9-input network gets the feature x8 by
-itself).
+--gate8 is given); --round 5 is --round 4 (round 5 changed the network's inputs, not the operator's keys).  The round
+must match the weights: the mappings read the network outputs differently (a 9-input network gets the feature x8 by
+itself, a 10-input network x8 and x9).
 
 Runs every case of experiments/run_suite.py (the same references: exact Riemann solutions, the exact smooth and
 contact solutions, the MUSCL references of the colliding pulses and the blast) with the host fix and the Mach guard
@@ -315,65 +315,66 @@ def main():
     ap.add_argument("--label", default=None, help="name of the network column (default NET)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--md", default=None)
-    ap.add_argument("--round", type=int, choices=(1, 2, 3, 4), default=None,
+    ap.add_argument("--round", type=int, choices=(1, 2, 3, 4, 5), default=None,
                     help="host and mapping of the weights (required unless --from-json): 1 = round 1, 2 = round 2, "
                          "3 = round 3 (the operator of round 2: round 3 changed only the training), 4 = round 4 (map4 "
-                         "with the gate, and the relaxed FCT bounds)")
+                         "with the gate, and the relaxed FCT bounds), 5 = round 5 (the operator of round 4; a 10-input "
+                         "network)")
     ap.add_argument("--level-map", type=int, choices=(2, 3, 4), default=None,
-                    help="rounds 2-4: the network's level mapping, map2, map3 or map4 (default: 4 in round 4, 2 "
+                    help="rounds 2-5: the network's level mapping, map2, map3 or map4 (default: 4 from round 4 on, 2 "
                          "before)")
     ap.add_argument("--gate8", type=float, default=None,
-                    help="rounds 2-4, 9-input networks: the gate on the deviation from the corner, gate8=<x8> (SPEC "
-                         "section 15; default 0.4 with map4 in round 4, 0 = no gate otherwise)")
+                    help="rounds 2-5, networks with 9 or 10 inputs: the gate on the deviation from the corner, "
+                         "gate8=<x8> (SPEC section 15; default 0.4 with map4 from round 4 on, 0 = no gate otherwise)")
     ap.add_argument("--floor-nu", type=int, choices=(0, 1), default=None,
                     help="with map4: the floor in units of a face Courant number, floornu=1 (SPEC section 16; "
-                         "default 1 in round 4), or per step (0: the networks of runs r4c and r4d)")
+                         "default 1 from round 4 on), or per step (0: the networks of runs r4c and r4d)")
     ap.add_argument("--floor-w", type=int, default=None,
-                    help="with --floor-nu 1: the window of the floor's unit in faces, floorw=<W> (default in round 4: "
-                         "4, and 8 with --floor-du 0); 0: all faces (the network of run r4e)")
+                    help="with --floor-nu 1: the window of the floor's unit in faces, floorw=<W> (default from round "
+                         "4 on: 4, and 8 with --floor-du 0); 0: all faces (the network of run r4e)")
     ap.add_argument("--floor-du", type=int, choices=(0, 1), default=None,
                     help="with --floor-nu 1: the unit of the floor is the velocity range of the window, floordu=1 "
-                         "(SPEC section 16; default 1 in round 4), or its largest face Courant number (0: the "
+                         "(SPEC section 16; default 1 from round 4 on), or its largest face Courant number (0: the "
                          "networks of runs r4e and r4f)")
     ap.add_argument("--extra-N", default="100,200,800")
     ap.add_argument("--extra-cfl", default="", help="the Riemann problems again at N = 400 with these cfl numbers")
     ap.add_argument("--from-json", default=None, help="recompute summary and table from stored results")
     ap.add_argument("--fct-relax", type=float, default=None,
-                    help="rounds 2-4: every method of the operator (LW-FCT, EV-FCT, S2MAX, the control, the network) "
+                    help="rounds 2-5: every method of the operator (LW-FCT, EV-FCT, S2MAX, the control, the network) "
                          "with the FCT bounds relaxed at smooth extrema by this kappa (SPEC section 13); host and MEC "
-                         "unchanged (default 0.25 in round 4, 0 = off before)")
+                         "unchanged (default 0.25 from round 4 on, 0 = off before)")
     ap.add_argument("--fct-ratio", type=float, default=0.5, help="with --fct-relax: the curvature ratio sigma")
     args = ap.parse_args()
     if (args.weights is None) == (args.from_json is None):
         ap.error("give either the weights or --from-json")
     if args.from_json is None and args.round is None:
-        ap.error("--round 1|2|3|4 is required: rounds 1, 2-3 and 4 map the network outputs differently")
+        ap.error("--round 1|2|3|4|5 is required: rounds 1, 2-3 and 4-5 map the network outputs differently")
     if (args.level_map is not None or args.gate8 is not None) and (args.from_json or args.round == 1):
-        ap.error("--level-map and --gate8 apply to rounds 2-4 (not with --from-json)")
+        ap.error("--level-map and --gate8 apply to rounds 2-5 (not with --from-json)")
     if args.level_map is None:
-        args.level_map = 4 if args.round == 4 else 2
+        args.level_map = 4 if args.round >= 4 else 2
     if args.gate8 is None:
-        args.gate8 = 0.4 if (args.round == 4 and args.level_map == 4 and not args.from_json) else 0.0
+        args.gate8 = 0.4 if (args.round >= 4 and args.level_map == 4 and not args.from_json) else 0.0
     if not (args.gate8 >= 0.0 and math.isfinite(args.gate8)):
         ap.error("--gate8 must be finite and >= 0")
     if args.floor_nu is not None and (args.from_json or args.round == 1 or (args.floor_nu and args.level_map != 4)):
-        ap.error("--floor-nu scales the floor of map4 (rounds 2-4, not with --from-json)")
+        ap.error("--floor-nu scales the floor of map4 (rounds 2-5, not with --from-json)")
     if args.floor_nu is None:
-        args.floor_nu = int(args.round == 4 and args.level_map == 4 and not args.from_json)
+        args.floor_nu = int(args.round >= 4 and args.level_map == 4 and not args.from_json)
     if args.floor_du is not None and (args.from_json or (args.floor_du and not args.floor_nu)):
         ap.error("--floor-du is the unit of --floor-nu 1 (not with --from-json)")
     if args.floor_du is None:
-        args.floor_du = int(bool(args.floor_nu) and args.round == 4)
+        args.floor_du = int(bool(args.floor_nu) and args.round >= 4)
     if args.floor_w is not None and (args.from_json or args.floor_w < 0 or (args.floor_w > 0 and not args.floor_nu)):
         ap.error("--floor-w is the window of --floor-nu 1, an integer >= 0 (not with --from-json)")
     if args.floor_w is None:
-        args.floor_w = (4 if args.floor_du else 8) if (args.floor_nu and args.round == 4) else 0
+        args.floor_w = (4 if args.floor_du else 8) if (args.floor_nu and args.round >= 4) else 0
     if args.fct_relax is None:
-        args.fct_relax = 0.25 if (args.round == 4 and not args.from_json) else 0.0
+        args.fct_relax = 0.25 if (args.round >= 4 and not args.from_json) else 0.0
     if args.from_json is None and args.label is None:
         args.label = "NET"
     if args.fct_relax and (args.from_json or args.round == 1):
-        ap.error("--fct-relax evaluates rounds 2-4 (not with --from-json)")
+        ap.error("--fct-relax evaluates rounds 2-5 (not with --from-json)")
     if not (args.fct_relax >= 0.0 and math.isfinite(args.fct_relax)) or not (0.0 <= args.fct_ratio <= 1.0):
         ap.error("--fct-relax must be finite and >= 0, --fct-ratio in [0, 1]")
     if not args.fct_relax and args.fct_ratio != 0.5:

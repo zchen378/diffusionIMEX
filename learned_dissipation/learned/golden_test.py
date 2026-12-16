@@ -5,10 +5,11 @@
     python learned_dissipation/learned/golden_test.py --skip bench,grad --only sod,blast
         --only <s,...>   run only the cases whose label contains one of the substrings (the LeBlanc check of part 7:
                          label 'leblanc cfl=0.9 N=400 host pos'; part 8: e.g. 'map2', 's2f=', 'netcorner'; part 9:
-                         'fctrelax'; part 10: 'net9', 'netcorner9', 'map3', 'map4')
+                         'fctrelax'; part 10: 'net9', 'netcorner9', 'map3', 'map4'; part 11: 'net10',
+                         'netcorner10')
         --skip <part,..> skip parts: cases, upstream, pos (part 7, LeBlanc included), map2 (part 8), relax (part 9),
-                         round4 (part 10), fourier, matrix, grad (part 5 with 5b and 5c, the clamp_grad and
-                         floor_pass checks), bench
+                         round4 (part 10), round5 (part 11), fourier, matrix, grad (part 5 with 5b and 5c, the
+                         clamp_grad and floor_pass checks), bench
         --json <file>    where to write every number (default build/golden/golden_results.json)
         --workers <n>    parallel C++ runs (default 3)
 
@@ -209,6 +210,15 @@ process would otherwise exceed the kernel's limit on memory mappings).
    d. the gate: net9 with map4=1 gate8=0.4 on a wave of 200 cells per wavelength is at the corner at every face and
       gives S2MAX's final state (C++ and twin, 1e-9); on 8 cells per wavelength it leaves the corner;
    e. the refused map4 and gate8 key sets are refused by both implementations.
+11. Round 5 (SPEC sections 2 and 17): 10-input networks (the monotonicity feature x9) on the round-4 host with the
+   keys of the round-4 networks (map4=1 gate8=0.4 floornu=1 floorw=4 floordu=1 fctrelax=0.25), N = 200: the random
+   network net10 on the tests of part 10 with floorw (sod at cfl 0.1 and the blast included), and the 10-input
+   corner network on sod and smooth. Every check of parts 2 and 7 (the dump has 17 fields per face), and:
+   b. x9 of both implementations on initial data (the dump of a one-step run) against an independent numpy
+      evaluation of its definition (1e-12), the C++ against the twin bit for bit, and mirrored (the twin on random
+      densities and their mirror images, periodic and transmissive, bit for bit);
+   c. the corner network's final state against S2MAX on the same host (C++), 1e-9;
+   d. an 11-input network is refused by both implementations.
 """
 import argparse
 import gc
@@ -315,10 +325,13 @@ def cpp_run(test, N, keys, tag, trace=False, dump=False, timeout=600):
     if trace:
         R = np.fromfile(os.path.join(OUT, tag + ".trace")).reshape(-1, 3 + 4 * n)
         d["trace"] = dict(steps=R[:, 0].astype(np.int64), t=R[:, 1], dt=R[:, 2], S=R[:, 3:].reshape(-1, 4, n))
-    if dump:   # 15 doubles per face, or 16 with a 9-input network (x8 appended; SPEC section 8)
+    if dump:   # 15 doubles per face; 16 with a 9-input network (x8 appended), 17 with a 10-input one (x8 and x9;
+        # SPEC section 8)
         raw = np.fromfile(os.path.join(OUT, tag + ".dump"))
-        nine = raw.size == (n + 1) * len(T.DUMP_FIELDS9)
-        d["dump"] = raw.reshape(-1, len(T.DUMP_FIELDS9 if nine else T.DUMP_FIELDS))
+        nrec = raw.size // (n + 1)
+        if raw.size != (n + 1) * nrec or nrec not in (len(T.DUMP_FIELDS), len(T.DUMP_FIELDS9), len(T.DUMP_FIELDS10)):
+            raise RuntimeError(f"{tag}: a dump of {raw.size} doubles for {n + 1} faces")
+        d["dump"] = raw.reshape(-1, nrec)
     return d
 
 
@@ -358,6 +371,12 @@ def net_files():
     fn = os.path.join(OUT, "net_corner9.txt")   # part 10: the corner with 9 inputs (label 'netcorner9')
     netio.save(fn, netio.init_lw9(**CORNER2))
     files["corner9"] = fn
+    fn = os.path.join(OUT, "net_random10.txt")   # part 11: a random 10-input network (with x8 and x9; label 'net10')
+    netio.save(fn, netio.init_random(sizes=netio.SIZES10, seed=1))
+    files[10] = fn
+    fn = os.path.join(OUT, "net_corner10.txt")   # part 11: the corner with 10 inputs (label 'netcorner10')
+    netio.save(fn, netio.init_lw10(**CORNER2))
+    files["corner10"] = fn
     return files
 
 
@@ -578,6 +597,107 @@ def round4_list(nets):
     return cases
 
 
+def round5_list(nets):
+    """Part 11 (SPEC sections 2 and 17): the random 10-input network on the tests of floorw (ROUND4D_TESTS) and the
+    10-input corner network on sod and smooth, with the keys of the round-4 networks (ROUND4E_KEYS) on their host."""
+    cases = []
+    for name, test, extra, cfl in ROUND4D_TESTS:
+        for net in (10, "corner10"):
+            if net == "corner10" and test not in ("sod", "smooth"):
+                continue
+            c = make_case(test, 200, ["dose=net"] + ROUND4E_KEYS, True, cfl=cfl, net=net, nets=nets, extra=extra,
+                          name=name, pos="fix2")
+            c.update(round4=net)
+            cases.append(c)
+    return cases
+
+
+def x9_numpy(rho, periodic):
+    """x9 of SPEC section 2 at every face, written independently of both implementations: for the face f the cells
+    f-9..f+8 (periodic: modulo N; else the boundary cell repeated), the modulus of the net change of the density over
+    them divided by its total variation plus 1e-6 of the mean density at the face, at most 1."""
+    n, W = len(rho), T.X9_W
+    out = np.zeros(n + 1)
+    for f in range(n + 1):
+        idx = [(c % n) if periodic else min(max(c, 0), n - 1) for c in range(f - W - 1, f + W + 1)]
+        w = np.maximum(rho[idx], T.RHO_MIN)
+        out[f] = min(1.0, abs(w[-1] - w[0]) / (float(np.sum(np.abs(np.diff(w)))) + 1e-6 * 0.5 * (w[W] + w[W + 1])))
+    return out
+
+
+def x9_initial_data():
+    """Part 11b: x9 of both implementations on initial data (the dump of a one-step run, whose features are those of
+    the initial data) against x9_numpy, 1e-12; the C++ against the twin bit for bit (the same operations in the same
+    order); x8 of the 17-field dump against the twin; and x9 mirrored (the twin on random densities and their mirror
+    images, bit for bit, with both boundary conditions)."""
+    nets = net_files()
+    rows, ok = [], True
+    for test, N, extra in (("sod", 200, []), ("lax", 100, []), ("contact", 200, []), ("smooth", 100, []),
+                           ("colliding", 400, []), ("wave", 200, ["k=3", "amp=0.3"]), ("wave", 64, ["k=8", "amp=0.3"]),
+                           ("wave", 20, ["k=1", "amp=0.3"]), ("sod", 12, [])):
+        keys = ["dose=net", f"weights={nets[10]}", "T=1e-9"] + extra + ROUND4E_KEYS + FIX2
+        cpp = cpp_run(test, N, keys, f"x9_{test}_N{N}" + "".join(extra).replace("=", "").replace(".", "p"), dump=True)
+        opts, over = T.parse_keys(keys)
+        S0, su = T.init_test(test, N, **over)
+        rho = np.maximum(np.asarray(S0.rho), T.RHO_MIN)
+        ix = T._indices(len(rho), su.bc)
+        want = x9_numpy(rho, su.bc == "periodic")
+        x9t = np.asarray(T.monotonicity(jnp.asarray(rho), ix))
+        x8t = np.asarray(T.resolution(jnp.asarray(rho), ix))
+        D = cpp["dump"]
+        nrec = D.shape[1]
+        x9c, x8c = D[:, nrec - 1], D[:, nrec - 2]
+        ec, et = float(np.max(np.abs(x9c - want))), float(np.max(np.abs(x9t - want)))
+        bit = bool(np.array_equal(x9c, x9t))
+        e8 = float(np.max(np.abs(x8c - x8t)))
+        good = nrec == len(T.DUMP_FIELDS10) and ec <= 1e-12 and et <= 1e-12 and bit and e8 <= 1e-12 and cpp["steps"] == 1
+        ok &= good
+        rows.append(dict(test=test, N=N, keys=" ".join(extra), x9_min=float(x9c.min()), x9_max=float(x9c.max()),
+                         x9_mean=float(x9c.mean()), err_cpp=ec, err_twin=et, cpp_equals_twin=bit, err_x8=e8, passed=good))
+        print(f"  {test:9s} N={N:3d} {' '.join(extra):12s} x9 in [{x9c.min():.3f}, {x9c.max():.3f}], mean {x9c.mean():.3f}; "
+              f"max error C++ {ec:.1e}, twin {et:.1e}; C++ = twin bit for bit: {bit}; x8 C++ vs twin {e8:.1e}: "
+              f"{'PASS' if good else 'FAIL'}")
+    mirror = True
+    for bc in ("periodic", "transmissive"):
+        for n in (97, 16, 40):
+            v = 1.0 + np.random.default_rng([4, n]).uniform(size=n)
+            ix = T._indices(n, bc)
+            a = np.asarray(T.monotonicity(jnp.asarray(v), ix))
+            b = np.asarray(T.monotonicity(jnp.asarray(v[::-1].copy()), ix))
+            mirror &= bool(np.array_equal(a, b[::-1]))
+    ok &= mirror
+    print(f"  x9 of random densities and of their mirror images agree bit for bit (periodic and transmissive, 97, 16 "
+          f"and 40 cells): {'PASS' if mirror else 'FAIL'}")
+    return dict(rows=rows, mirror=mirror, passed=bool(ok))
+
+
+def round5_refusals():
+    """Part 11d: a network with 11 inputs is refused by both implementations (C++: main_ldo1d exits with status 1, as
+    for any unusable weights file; twin: ValueError from load_net's check), and the 10-input network runs."""
+    nets = net_files()
+    fn = os.path.join(OUT, "net_random11.txt")
+    netio.save(fn, netio.init_random(sizes=(11, 32, 32, 2), seed=1))
+    out = f"out={os.path.join(OUT, 'refused5.bin')}"
+    base = [BIN, "sod", "50", "ldo", "dose=net"] + ROUND4E_KEYS + FIX2 + [out]
+    r = subprocess.run(base + [f"weights={fn}"], capture_output=True, text=True)
+    r0 = subprocess.run(base + [f"weights={nets[10]}"], capture_output=True, text=True)
+    try:
+        T.check_net(T.as_params(netio.load(fn)))
+        twin = False
+    except ValueError:
+        twin = True
+    try:
+        T.check_net(T.as_params(netio.load(nets[10])))
+        twin10 = True
+    except ValueError:
+        twin10 = False
+    good = r.returncode == 1 and "inputs" in r.stderr and r0.returncode == 0 and twin and twin10
+    print(f"  11 inputs: C++ status {r.returncode} (...{r.stderr.strip()[-62:]}), twin refuses: {twin}; 10 inputs: C++ status "
+          f"{r0.returncode}, twin accepts: {twin10}: {'PASS' if good else 'FAIL'}")
+    return dict(cpp_status=r.returncode, cpp_status_10=r0.returncode, twin_refuses=twin, twin_accepts_10=twin10,
+                passed=bool(good))
+
+
 def x8_single_mode():
     """Part 10b: x8 of both implementations on a single Fourier mode (test wave, the dump of a one-step run, whose
     features are those of the initial data) against 1 + log2(sin^2(pi k / N)) / 10 clamped to [0, 1], at every face;
@@ -608,13 +728,14 @@ def x8_single_mode():
     return dict(rows=rows, mirror=mirror, passed=bool(ok))
 
 
-def round4_corner(rows):
+def round4_corner(rows, corner="corner9"):
     """Part 10c: the 9-input corner network under map3, and under map4 with the gate, gives S2MAX on the round-4 host
     (C++ final states; the level is -1 and s2 the corner at every face, whatever x8), to 1e-9 on sod and smooth
-    (measured at round-off times the runs' sensitivity)."""
+    (measured at round-off times the runs' sensitivity). Part 11c: the same for the 10-input corner network
+    (corner='corner10')."""
     out, ok = [], True
     for r in rows:
-        if r.get("round4") != "corner9":
+        if r.get("round4") != corner:
             continue
         keys = [k for k in r["keys"].split()
                 if not k.startswith(("dose=", "weights=", "map3=", "map4=", "gate8=", "floornu=", "floorw=",
@@ -1249,7 +1370,7 @@ def run_case(c, cpp, workers=3):
     tf = teacher_forcing(su, opts, params, base["trace"], TOL_STEP_RHO, tol_qep)
     D_cpp = base["dump"]
     D_tw, D_op = tf["dump_last"], tf["dump_op"]
-    dump_names = T.DUMP_FIELDS9 if D_cpp.shape[1] == len(T.DUMP_FIELDS9) else T.DUMP_FIELDS   # (x8 last)
+    dump_names = {len(f): f for f in (T.DUMP_FIELDS, T.DUMP_FIELDS9, T.DUMP_FIELDS10)}[D_cpp.shape[1]]   # (x8, x9 last)
     if D_tw.shape != D_cpp.shape or D_op.shape != D_cpp.shape:
         raise RuntimeError(f"{c['label']}: dump shapes differ (C++ {D_cpp.shape}, twin {D_tw.shape}, {D_op.shape})")
     # jit dump: every field on every face, except the alpha-dependent fields on FMA-degenerate faces (jit and op-by-op
@@ -2414,8 +2535,9 @@ def main():
     maps = sel(map2_list(nets)) if "map2" not in skip else []
     relaxs = sel(relax_list(nets)) if "relax" not in skip else []
     r4s = sel(round4_list(nets)) if "round4" not in skip else []
+    r5s = sel(round5_list(nets)) if "round5" not in skip else []
     tests = sorted({(c["test"], c["N"], tuple(sorted(T.parse_keys(c["phys"])[1].items())))
-                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s})
+                    for c in cases + ups + poss + leblanc + maps + relaxs + r4s + r5s})
     init_rows = initial_data([(t, N, dict(over)) for t, N, over in tests] + [
         ("wave", 64, dict(k=3.0, amp=0.1)), ("wave", 32, dict(k=15.0, amp=1e-6, var="u", M=2.0)),
         ("wave", 32, dict(k=7.0, amp=-1e-7, var="p", M=0.01))])
@@ -2474,6 +2596,22 @@ def main():
         res["round4"] = rows
         ok &= (all(r["passed"] for r in rows) and res["x8"]["passed"] and res["round4_corner"]["passed"]
                and res["gate"]["passed"] and res["round4_refused"]["passed"])
+        release_compiled()
+    if r5s:
+        rows = run_cases(r5s, "11. round 5 (SPEC sections 2 and 17): the 10-input network net10 (features x8 and x9) "
+                              "and the 10-input corner network with the keys of the round-4 networks (map4=1 gate8=0.4 "
+                              "floornu=1 floorw=4 floordu=1) on the round-4 host", args.workers)
+        print("== 11b. x9 on initial data (C++ and twin against numpy; C++ = twin bit for bit) and mirrored ==")
+        res["x9"] = x9_initial_data()
+        print("== 11c. the 10-input corner network against S2MAX (C++) ==")
+        res["round5_corner"] = round4_corner(rows, corner="corner10")
+        print("== 11d. a network with 11 inputs is refused ==")
+        res["round5_refused"] = round5_refusals()
+        for r in rows:
+            r.pop("_states", None)
+        res["round5"] = rows
+        ok &= (all(r["passed"] for r in rows) and res["x9"]["passed"] and res["round5_corner"]["passed"]
+               and res["round5_refused"]["passed"])
         release_compiled()
     if "fourier" not in skip:
         res["fourier"] = fourier_test(args.workers)

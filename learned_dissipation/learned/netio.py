@@ -7,6 +7,8 @@ Hidden layers use tanh, the last layer is linear: h_{l+1} = tanh(h_l @ W_l + b_l
     load(path) -> layers          read it back (numpy float64), as host1d/ldo_net.hpp reads it
     init_lw(sizes, seed)          small random weights, output biases (-2.5, 0): a ~ -0.99, s2 ~ 0 (close to LW-FCT)
     init_lw9(seed)                the same for the 9-input network of round 4 (SIZES9)
+    init_lw10(seed)               the same for the 10-input network of round 5 (SIZES10)
+    widen(layers, n_in)           a network with zero rows appended to W_0 (more inputs, the same function)
     init_random(sizes, seed, ...) larger random weights for tests (outputs spread over their whole range)
     forward(x, layers)            numpy reference forward pass, x of shape (..., n_in)
 """
@@ -172,6 +174,29 @@ def init_lw9(seed=0, gain=0.5, out_bias=(-2.5, 0.0), out_gain=0.05):
     row = np.random.default_rng([seed, 9]).normal(0.0, gain / np.sqrt(SIZES[0]), size=(1, W0.shape[1]))
     layers[0] = (np.vstack([W0, row]), b0)
     return layers
+
+
+SIZES10 = (10, 32, 32, 2)   # round 5: with x8 and the monotonicity feature x9 (SPEC section 2)
+
+
+def init_lw10(seed=0, gain=0.5, out_bias=(-2.5, 0.0), out_gain=0.05):
+    """init_lw for the 10-input network: the 9-input network of the same seed (init_lw9) with one more row of W_0, the
+    weights of x9, drawn from a stream of its own."""
+    layers = init_lw9(seed, gain, out_bias, out_gain)
+    W0, b0 = layers[0]
+    row = np.random.default_rng([seed, 10]).normal(0.0, gain / np.sqrt(SIZES[0]), size=(1, W0.shape[1]))
+    layers[0] = (np.vstack([W0, row]), b0)
+    return layers
+
+
+def widen(layers, n_in):
+    """The network with rows of zeros appended to W_0 up to n_in inputs: the same function of its first inputs,
+    whatever the new ones (a start for the training of a network with more features)."""
+    W0, b0 = layers[0]
+    if W0.shape[0] > n_in:
+        raise ValueError(f"the network has {W0.shape[0]} inputs, more than {n_in}")
+    out = [(np.vstack([W0, np.zeros((n_in - W0.shape[0], W0.shape[1]))]), b0)] + [(W, b) for W, b in layers[1:]]
+    return out
 
 
 def init_random(sizes=SIZES, seed=0, gain=2.0, out_bias_scale=0.5):

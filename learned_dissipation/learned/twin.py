@@ -158,6 +158,7 @@ RP_DEFAULTS = (1.0, 0.0, 1.0, 0.125, 0.0, 0.1)     # test 'rp' (SPEC section 11)
 DOSES = ("host", "lw", "lxf", "const", "net")
 DUMP_FIELDS = ("f", "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "a", "s2", "alpha", "mu_eff", "s2_eff", "nu")
 DUMP_FIELDS9 = DUMP_FIELDS + ("x8",)   # with a 9-input network (round 4): the resolution feature appended
+DUMP_FIELDS10 = DUMP_FIELDS9 + ("x9",)   # with a 10-input network (round 5): also the monotonicity feature
 
 
 # ------------------------------------------------------------------------------------------------------------
@@ -672,11 +673,13 @@ def as_params(layers):
     return params
 
 
-N_FEATURES = (8, 9)   # x0..x7 (SPEC section 2), and with x8, the resolution feature of round 4
+N_FEATURES = (8, 9, 10)   # x0..x7 (SPEC section 2); with x8, the resolution feature of round 4; with x8 and x9, the
+#                           monotonicity feature of round 5
 
 
 def check_net(params):
-    """The network of Dose::net: 8 or 9 inputs (N_FEATURES: 9 adds the resolution feature x8), 2 outputs, W_l of shape
+    """The network of Dose::net: 8, 9 or 10 inputs (N_FEATURES: 9 adds the resolution feature x8, 10 also the
+    monotonicity feature x9), 2 outputs, W_l of shape
     (n_in, n_out) with b_l of shape (n_out,) and each layer's input size equal to the previous output size
     (ldo1d::Net::load and advective_flux check the same)."""
     if not params:
@@ -686,7 +689,7 @@ def check_net(params):
         if W.ndim != 2 or b.ndim != 1 or W.shape[1] != b.shape[0]:
             raise ValueError(f"layer {l}: W {W.shape} and b {b.shape} do not form a dense layer")
         if l == 0 and W.shape[0] not in N_FEATURES:
-            raise ValueError(f"layer 0: {W.shape[0]} inputs, expected 8 or 9")
+            raise ValueError(f"layer 0: {W.shape[0]} inputs, expected 8, 9 or 10")
         if l > 0 and W.shape[0] != n_prev:
             raise ValueError(f"layer {l}: {W.shape[0]} inputs, expected {n_prev}")
         n_prev = W.shape[1]
@@ -839,6 +842,9 @@ def mlp(x, layers):
 # ------------------------------------------------------------------------------------------------------------
 # operator pieces
 # ------------------------------------------------------------------------------------------------------------
+X9_W = 8    # ldo1d kX9Window: x9 compares the density over the faces within this many faces of the face
+
+
 @functools.lru_cache(maxsize=None)
 def _indices(N, bc):
     """imex1d::Ext index maps (static numpy arrays)."""
@@ -853,7 +859,8 @@ def _indices(N, bc):
     f = np.arange(N + 1)
     i = np.arange(N)
     return dict(c0=ext(f - 2), c1=ext(f - 1), c2=ext(f), c3=ext(f + 1), cm1=ext(f - 3), c4=ext(f + 2),
-                im1=ext(i - 1), ip1=ext(i + 1), im2=ext(i - 2), ip2=ext(i + 2))
+                im1=ext(i - 1), ip1=ext(i + 1), im2=ext(i - 2), ip2=ext(i + 2),
+                w9=tuple(ext(f + o) for o in range(-X9_W - 1, X9_W + 1)))   # the cells f-W-1..f+W of x9
 
 
 def pres(r, q, E, eps):
@@ -932,8 +939,25 @@ def resolution(v, ix):
     return lax.stop_gradient(x8)
 
 
+def monotonicity(v, ix):
+    """SPEC section 2, x9 (round 5): the monotonicity of the density over the faces within X9_W of each face, from
+    the 2 W + 2 cells f-W-1..f+W (extended as the boundary condition does): |v(f+W) - v(f-W-1)| over the sum of the
+    moduli of the 2 W + 1 differences of neighbouring cells plus 1e-6 of the mean density at the face.  1 where the
+    density is monotone over the window (a front between two plateaus, a ramp), less where it has an extremum there
+    (0 at the centre of a symmetric pulse), 0 on a constant state.  The sum pairs the faces f-k and f+k, as
+    ldo1d::face_monotonicity does (mirror symmetric bit for bit).  Under stop_gradient, as x8."""
+    w = [v[c] for c in ix["w9"]]       # w[k]: the cell f - W - 1 + k
+    m = X9_W + 1                       # w[m - 1], w[m]: the cells left and right of the face
+    tv = jnp.abs(w[m] - w[m - 1])
+    for k in range(1, X9_W + 1):
+        tv = tv + (jnp.abs(w[m - k] - w[m - k - 1]) + jnp.abs(w[m + k] - w[m + k - 1]))
+    t = 1e-6 * (0.5 * (w[m - 1] + w[m]))
+    return lax.stop_gradient(jnp.minimum(1.0, jnp.abs(w[2 * X9_W + 1] - w[0]) / (tv + t)))
+
+
 def features(rc, uc, pc, lam, ix, n_feat=8):
-    """SPEC section 2: per-face features x0..x7, shape (N+1, 8), and with n_feat = 9 also x8 (resolution(rc)).
+    """SPEC section 2: per-face features x0..x7, shape (N+1, 8); with n_feat >= 9 also x8 (resolution(rc)), with
+    n_feat = 10 also x9 (monotonicity(rc)).
     rc = max(rho, RHO_MIN), uc = q / rc,
     pc = pres_state(S, eps, opts) per cell (pres() without positivity).  x4..x7 weight the two smoothness values with
     the upwind weight wu = (1 + r)/2, wd = (1 - r)/2, r = u_f / smax (continuous, mirror symmetric)."""
@@ -954,8 +978,10 @@ def features(rc, uc, pc, lam, ix, n_feat=8):
         ref = 0.5 * (v1 + v2)
         pL, pR = _phi(DL, DC, ref), _phi(DR, DC, ref)
         sm += [wu * pL + wd * pR, wu * pR + wd * pL]
-    if n_feat == 9:
+    if n_feat >= 9:
         sm.append(resolution(rc, ix))
+    if n_feat == 10:
+        sm.append(monotonicity(rc, ix))
     return jnp.stack(out + sm, axis=-1)
 
 
@@ -1019,8 +1045,8 @@ def advective_flux(S, lam, eps, steps, params, dv, grid, opts, want=None):
             z1 = z[:, 1]
             gated = float(opts.gate8) > 0.0
             if gated:   # SPEC section 15: the deviation from the corner (a, z1) = (-1, 0) scaled by the gate
-                if n_feat != 9:
-                    raise ValueError("gate8 needs a network with 9 inputs (the gate is a function of x8)")
+                if n_feat < 9:
+                    raise ValueError("gate8 needs a network with 9 or 10 inputs (the gate is a function of x8)")
                 g8 = jnp.minimum(1.0, lax.stop_gradient(feats[:, 8]) / float(opts.gate8))
                 z1 = g8 * z1
             n = 1.0 - x0 * x0
@@ -1572,8 +1598,8 @@ def step(state, dt, consts, grid, opts, params=None, steps=0, diag=False):
 def _dump(info, N):
     f = jnp.arange(N + 1, dtype=jnp.float64)
     cols = [f] + [info["feats"][:, k] for k in range(8)] + [info[k] for k in DUMP_FIELDS[9:]]
-    if info["feats"].shape[1] == 9:   # DUMP_FIELDS9
-        cols.append(info["feats"][:, 8])
+    for k in range(8, info["feats"].shape[1]):   # DUMP_FIELDS9, DUMP_FIELDS10: x8, x9 appended
+        cols.append(info["feats"][:, k])
     return jnp.stack(cols, axis=-1)
 
 
@@ -1703,8 +1729,8 @@ def _run_jit(S, consts, params, dv, grid, opts, want_diag, max_steps):
                dom_faces=_I0(), dom_excess=_F0(), max_mach=_F0(), guard_steps=_I0())
     if opts.positivity:
         st0.update(_pos_stats0())
-    nine = opts.dose == "net" and params is not None and params[0][0].shape[0] == 9
-    dump0 = jnp.zeros((N + 1, len(DUMP_FIELDS9 if nine else DUMP_FIELDS))) if want_diag else jnp.zeros(())
+    n_in = int(params[0][0].shape[0]) if (opts.dose == "net" and params is not None) else 8
+    dump0 = jnp.zeros((N + 1, len(DUMP_FIELDS) + (n_in - 8))) if want_diag else jnp.zeros(())
     want = "diag" if want_diag else "stats"
 
     def cond(c):
