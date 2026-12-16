@@ -250,7 +250,7 @@ round 3, bit for bit.
   its midpoint), the objective rewarded dissipation behind strong shocks below the noise (60-120 steps), and no
   feature measured the resolution.
 * **Operator** (`learned/SPEC.md`, sections 2 and 13-16; off by default, earlier results unchanged):
-  - a ninth input `x8`, the local wavelength of the density in cells, and a gate that returns the dose to S2MAX
+  - a ninth input `x8`, the local wavelength of the density in octaves, and a gate that returns the dose to S2MAX
     where the profile is resolved (`gate8=0.4`);
   - the level as a floor on the dissipation (`map4=1`), in units of the velocity range within 4 faces
     (`floornu=1 floorw=4 floordu=1`): an artificial viscosity `MU4(a) (max u - min u) dx / 2` with a learned
@@ -266,11 +266,12 @@ round 3, bit for bit.
     against 1.023); worse for every seed on the contacts (0.906 against 0.790), RP0, Toro3, Toro4, Sod (1.03) and
     the blast (1.02);
   - resolved waves: S2MAX to three digits at 200 cells per wavelength at every cfl tested (round 3: 1.06-1.62),
-    with one failure at 100 cells per wavelength and cfl 0.1 (1.51), a feedback through the gate;
+    with the largest failure at 100 cells per wavelength and cfl 0.1 (1.49-1.52), a feedback through the gate;
   - small time steps: a contact in a uniform flow at 0.84-0.94 from cfl 0.6 down to 0.02.
-* **Why the contacts lost:** one output serves density jumps in a uniform flow and the flanks of pulses. An
-  indicator of an isolated monotone front recovers the contact gain in a test on the twin; round 5 gives it to the
-  network as a tenth input (`x9`, `learned/SPEC.md` section 17; in training).
+* **The contacts:** the loss is in the `s2` channel. A round-3 `s2` at the faces of isolated monotone density
+  fronts in a uniform flow recovers the contact gain in a test on the twin; why training gave it up was not
+  measured in round 4. Round 5 gives the network the indicator as a tenth input (`x9`, `learned/SPEC.md` section
+  17; in training).
 * **Not done:** the regularisation of the pressure-feature derivative. The suite and the selection problems were
   used in this round's design decisions, so neither is a held-out test of it (`learned/ROUND4.md`, section 6).
 

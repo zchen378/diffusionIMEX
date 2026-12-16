@@ -27,14 +27,16 @@ Round 4 does items 1, 2, 3 and 5. Item 4 was not done: the round clips from the 
   - Host: the relaxed FCT bounds.
   - Training: a bucket of collisions over 360 steps, slow problems (cfl 0.02-0.3), 17 selection problems, clipping
     from the first iteration.
-- **Four mappings were needed (section 3).** Each earlier one failed in a measured way:
-  - a linear level (map3) adds dissipation in proportion at every face: the level channel alone costs 1-3 % on
-    every tube, contact and collision;
+- **Five mappings were tried (section 3).** Each of the first four failed in a measured way:
+  - a linear level (map3) adds dissipation in proportion at every face: the level channel alone costs up to 2 % on
+    the tubes and 2-3 % on the contacts and the shock collisions;
   - a floor per step is a viscosity that grows like `1/dt`: a contact at cfl 0.02 had 3 times S2MAX's error;
   - a unit taken over the whole domain makes one wave's floor depend on a faster wave elsewhere: the blast at 1.10;
   - the largest Courant number nearby as the unit acts on contacts in a uniform flow: 4-8 % lost there.
 
-  The velocity range within 4 faces has none of these failures on the problems tested.
+  With the velocity range within 4 faces the two contact failures are gone (0.84-0.94 at small cfl; the level
+  alone leaves a contact at 1.000). The other two are reduced, not removed: the blast is at 0.999-1.049 (the level
+  alone 1.044-1.061), and the level alone still costs up to 2 % on the tubes.
 - **Result, three seeds (section 4; C++, 21 cases, round-4 host, relative to S2MAX).**
   - Suite **0.910** (0.906-0.916); the round-3 networks on the same host 0.932 (0.929-0.936); FRONT 0.972.
   - **The gain over round 3 is one case**: CollidingStreams 0.374 against 1.046. On the other 20 cases round 4 is
@@ -46,16 +48,18 @@ Round 4 does items 1, 2, 3 and 5. Item 4 was not done: the round clips from the 
 - **Small time steps (section 4.4).** A contact in a uniform flow is at 0.84-0.94 of S2MAX from cfl 0.6 down to
   0.02, and nine selection problems improve as cfl falls from 0.4 to 0.05.
 - **Resolved waves (section 4.5).** At 200 cells per wavelength the network is S2MAX to three digits at every cfl
-  and Mach number tested (round 3, mean of three seeds: 1.06-1.62). One failure remains: at 100 cells per
-  wavelength and cfl 0.1 it loses 51 %, through a feedback between the network's output and the gate's input. A
+  and Mach number tested (round 3, mean of three seeds: 1.06-1.62). The largest failure: at 100 cells per
+  wavelength and cfl 0.1 it loses 49-52 %, through a feedback between the network's output and the gate's input
+  (beside it: 5-6 % at 67 cells per wavelength, and 26 % for one seed at 100 cells, Mach 0.05, cfl 0.5). A
   gate with a dead zone removes it on the twin, at a cost of 1-2 % on the periodic validation pools (no
   retraining; not adopted).
 - **What the network does (section 5).**
   - On the 17 selection problems: both channels 0.900, the level alone 0.940, `s2` alone 0.973.
   - The level acts at shocks beside gas at rest and on the noise behind them, and nowhere on a contact in a
     uniform flow.
-  - The contact gain of round 3 is partly lost because one output serves density jumps in a uniform flow and the
-    flanks of pulses. Telling the two apart by a test on the twin recovers it (selection 0.889): round 5.
+  - The contact gain of round 3 is partly lost, in the `s2` channel. A test on the twin that gives the round-3
+    `s2` to the faces of isolated density fronts in a uniform flow recovers it (selection 0.889). Why training
+    gave it up is a reading, not a measurement (section 5.4); round 5 takes it up (`ROUND5.md`).
 - **Noise (section 4.6).** The three seeds agree to 1.1 % on the suite and to 0.4 % on the selection set.
 - **Not done, and limits of these numbers (section 6).** The pressure-feature regularisation; the suite and the
   selection problems were used in this round's design decisions, so neither is a held-out test of it.
@@ -146,10 +150,10 @@ default: an 8-input network without the new keys runs as in round 3, bit for bit
    so `a = -1, -0.6, -0.2, 0, 0.5, 1` ask for at least `0, 0.0058, 0.025, 0.047, 0.22, 1` times `nuw`. A face whose
    frontier dissipation `mu_lo` exceeds the floor keeps the frontier bit for bit. The floor is the viscosity
    `MU4(a) (max u - min u) dx / 2`: an artificial viscosity of von Neumann and Richtmyer's form whose coefficient
-   the network sets face by face, with the velocity jump taken over 9 faces. It is the fourth mapping of the round,
+   the network sets face by face, with the velocity jump taken over 9 faces. It is the fifth mapping of the round,
    and each of its parts answers a failure:
-   - the first mapping (`map3=1`, section 14: linear between the frontier and the top of the band) acts at rest as
-     well, but everywhere and far too strongly (section 3.1);
+   - the first mapping (`map3=1`, `SPEC.md` section 14: linear between the frontier and the top of the band) acts
+     at rest as well, but everywhere and far too strongly (section 3.1);
    - the floor per step (`map4=1` alone) is a viscosity that grows like `1/dt` (section 3.4);
    - a unit taken over the whole domain makes the floor of one wave depend on a faster wave elsewhere
      (section 3.6);
@@ -248,8 +252,8 @@ CollidingStreams; the other channel at the corner):
 | entropy wave k = 3 / M = 0.05 | 1.028 / 1.293 | 1.000 / 1.218 | 1.028 / 1.239 |
 | **geometric mean (15)** | **0.997** | **1.013** | **0.997** |
 
-The level channel does what it should at rest and costs 1-3 % on every tube, contact and collision; the `s2` channel
-carries the gains of rounds 2 and 3 on tubes and contacts.
+The level channel does what it should at rest and costs 0.1-1.9 % on the tubes and 2-3 % on the contacts and the
+shock collisions; the `s2` channel carries the gains of rounds 2 and 3 on tubes and contacts.
 
 ### 3.2 Constant floors: what a mapping must allow
 
@@ -277,8 +281,9 @@ map3 for comparison (without the gate the map4 columns are the same to the digit
 
 ### 3.3 r4b_pass: a straight-through floor diverges
 
-r4b_pass is the final configuration with round 3's `clamp_pass` as the training derivative of the floor: an inactive
-floor passes every request for more dissipation to the network, and none for less.
+r4b_pass is the configuration of r4c (section 3.4: the floor per step, no slow problems, 15 selection problems) with
+round 3's `clamp_pass` as the training derivative of the floor: an inactive floor passes every request for more
+dissipation to the network, and none for less.
 
 - The training losses were normal for 38 iterations (per100 0.85-0.90 of S2MAX), rose from iteration 37 in the Riemann
   buckets, and reached 2.5-11 (periodic), 2 (Riemann) and 3-3.9 (long) by iterations 43-48.
@@ -377,7 +382,7 @@ iterations:
 | iteration | 50 | 100 | 150 | 200 | 250 | 300 | 350 | 400 | 450 | 500 | 550 | 600 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | sel (17 problems) | 0.980 | 0.940 | 0.928 | 0.927 | 0.920 | 0.915 | 0.912 | 0.911 | 0.908 | 0.908 | 0.908 | 0.910 |
-| alt (13 problems) | 0.974 | 0.970 | 0.967 | 0.966 | 0.962 | 0.959 | 0.958 | 0.959 | 0.958 | 0.956 | 0.956 | 0.959 |
+| alt (13 problems) | 0.974 | 0.970 | 0.966 | 0.966 | 0.962 | 0.959 | 0.958 | 0.959 | 0.957 | 0.956 | 0.956 | 0.958 |
 | stagnation | 1.007 | 0.690 | 0.698 | 0.667 | 0.665 | 0.676 | 0.659 | 0.645 | 0.642 | 0.663 | 0.652 | 0.640 |
 | stagnation_strong | 1.079 | 0.838 | 0.763 | 0.764 | 0.739 | 0.723 | 0.712 | 0.701 | 0.691 | 0.692 | 0.693 | 0.694 |
 | slow contact / slow tube | 0.90 / 1.01 | 0.96 / 0.93 | 0.94 / 0.87 | 1.00 / 0.85 | 0.97 / 0.84 | 0.93 / 0.83 | 0.94 / 0.82 | 0.95 / 0.82 | 0.95 / 0.81 | 0.94 / 0.82 | 0.94 / 0.82 | 0.95 / 0.82 |
@@ -556,11 +561,11 @@ problems improve until about iteration 450. The selected checkpoints:
 | **geometric mean (17)** | **0.898** | **0.902** | **0.900** | **0.900** |
 | geometric mean of the 13 problems of rounds 2 and 3 | 0.953 | 0.958 | 0.955 | 0.956 |
 
-The seeds agree to 0.4 % on the selection score and to 0.01 on every problem but the strong collision (0.826 to
-0.859) and the slow tube. From iteration 300 on a run's score stays within 0.6 % of its best (r4g: 0.898 to 0.903),
-so the selection of the checkpoint adds little bias. Against the single-seed runs of the earlier units (r4e 0.908,
-r4f 0.913) the velocity range gains 1 % on this set: the two contacts (0.905 and 0.912 against 0.92 to 0.94) and
-the slow contact (0.871 against 0.95 and 0.96).
+The seeds agree to 0.4 % on the selection score and to 0.013 on every problem but the strong collision (0.826 to
+0.859) and the slow tube (0.812 to 0.830). From iteration 300 on a run's score stays within 0.6 % of its best (r4g:
+0.898 to 0.903), so the selection of the checkpoint adds little bias. Against the single-seed runs of the earlier
+units (r4e 0.908, r4f 0.913) the velocity range gains 1 % on this set: the two contacts (0.905 and 0.912 against
+0.92 to 0.94) and the slow contact (0.871 against 0.95 and 0.96).
 
 The round-3 network r3 (iteration 450), rewritten as a 9-input network of the round-4 mapping (section 5.4), scores
 0.978 on the 17 problems: better on the contacts (0.83, the slow one 0.81), worse on everything round 4 adds
@@ -641,14 +646,14 @@ by more than 0.003:
 - **Toro5: 0.84** (round 3: 0.98). Toro's test 5, a collision of two streams; both channels contribute (0.92 each
   alone).
 - **Contacts and RP0: 0.90-0.91 and 0.88, where round 3 had 0.79 and 0.68.** RP0 is a contact with density ratio 1e5
-  in a uniform flow. This is the `s2` channel: the level changes nothing there (section 5.1), and the round-4 `s2`
-  goes less far beyond the corner at a density jump than round 3's (section 5.2).
-- **Toro3, Toro4: 0.91, 0.89** (round 3: 0.85, 0.84), with the largest spread between seeds (0.889-0.935 and
-  0.870-0.908).
+  in a uniform flow. This is the `s2` channel: the level changes nothing there (section 5.1). How the two rounds'
+  `s2` differ at a density jump: section 5.2 and its note.
+- **Toro3, Toro4: 0.91, 0.89** (round 3: 0.85, 0.84), with a spread between seeds of 0.04-0.05 (0.889-0.935 and
+  0.870-0.908); only the blast and RP0 spread as much.
 - **Sod: 1.03, worse than S2MAX for every seed**, and TwoRare 1.02. Both are the `s2` channel (section 5.1).
 - **Blast: 1.02** (0.999-1.049; round 3: 0.93). The level channel alone is at 1.05, the `s2` channel alone at 0.97
   (section 4.4).
-- **Smooth flow.** At cfl 0.95 and N = 200, 400 the network is S2MAX to three digits (round 3: 1.03, 1.06). At cfl
+- **Smooth flow.** At cfl 0.95 and N = 200, 400 the network is within 0.13 % of S2MAX (round 3: 1.03, 1.06). At cfl
   0.4: 0.85, 1.01, 1.02 for N = 100, 200, 400 (round 3: 0.91, 1.01, 1.15). r3x and FRONT are better at cfl 0.4 and
   N = 200 (0.90, 0.86): returning to S2MAX is not the best dose there.
 
@@ -674,8 +679,10 @@ the three seeds; round 3 on the same host in brackets.
 | FRONT, geometric mean (10) | 0.979 | 0.979 | 0.979 | 0.978 | 0.975 | 0.990 |
 
 - **Over the 50 sweep runs** round 4 is at 0.875 (0.871-0.880) and round 3 at 0.938 (0.936-0.941); without the five
-  CollidingStreams runs, 0.947 (0.943-0.954) against 0.925 (0.924-0.927). The picture of the suite holds at every N
-  and cfl.
+  CollidingStreams runs, 0.947 (0.943-0.954) against 0.925 (0.924-0.927). The picture of the suite holds in every
+  column in the mean, with two qualifications: at cfl 0.8 the two rounds are level without CollidingStreams (0.969
+  against 0.971, the seeds overlapping), and at N = 800 round 4's lead on all ten (0.909 against 0.921) is not
+  there for every seed.
 - **CollidingStreams: 0.25 to 0.58.** The gain is largest at cfl 0.2 and smallest at cfl 0.8 and at N = 800.
 - **The gains shrink at N = 800**: the 9 other Riemann problems are at 0.971 there (0.934 at N = 400), Toro3 and
   Toro4 at 0.97 (round 3: 0.87, 0.86). The training data has N = 100 and 200.
@@ -714,7 +721,7 @@ from cfl 0.15 down (r4c, section 3.4).
 Every problem improves relative to S2MAX as the time step shrinks, with one exception of 1 % (the weakest tube
 between cfl 0.2 and 0.1).
 
-**Blast** (two interacting blast waves, N = 800): 1.021 (0.999, 1.014, 1.049 for the three seeds). The level
+**Blast** (two interacting blast waves, N = 800): 1.021 (0.999, 1.015, 1.049 for the three seeds). The level
 channel alone is at 1.050 (1.044-1.061), the `s2` channel alone at 0.967 (0.963-0.971): the level costs about 5 %
 there and the `s2` channel does not make up for it. The earlier units gave 1.088 (floor per step, r4c), 1.103
 (unit of the whole domain, r4e) and 1.011 (largest `x0` within 8 faces, r4f).
@@ -746,11 +753,12 @@ FRONT, for comparison:
 - **At 200 cells per wavelength the gate holds the corner**: 1.000 for every seed in all five rows, where the
   round-3 seeds are at 1.03-1.79.
 - **From 50 cells per wavelength down the network gains**, up to a factor 8 at cfl 0.1 (0.13-0.15 at 12.5-25 cells).
+  The exception is `eps = 1`, cfl 0.9: every seed is 0.8-1.6 % behind S2MAX at 50 and at 33 cells.
   It is better than round 3 in 43 of the 45 cells of the table (not at 25 cells, `eps = 1`, cfl 0.9, and not in the
   failing cell below).
 - **At 8 cells per wavelength** it is at 0.76-0.89, where round 3 is at 1.4-3.2.
 - **One cell fails: 100 cells per wavelength at cfl 0.1, 1.49-1.52 for the three seeds.** Next to it, 66.7 cells
-  at cfl 0.1 is at 1.05-1.07, and one seed (r4gs2) is at 1.26 at 100 cells, Mach 0.05, cfl 0.5 (the others: 0.94,
+  at cfl 0.1 is at 1.05-1.06, and one seed (r4gs2) is at 1.26 at 100 cells, Mach 0.05, cfl 0.5 (the others: 0.94,
   0.98).
 - **S2MAX is not the best constant at small cfl or Mach number.** FRONT is at 0.62-0.83 from 50 to 200 cells per
   wavelength at cfl 0.1, and from 50 to 100 cells at Mach 0.05, cfl 0.5. The network, held at or near S2MAX by the
@@ -814,9 +822,9 @@ selection set and the recipe are the same.
   (0.850-0.897), Toro3 (0.889-0.935), Toro4 (0.870-0.908), MovingSod (0.926-0.957), smooth at N = 200, cfl 0.4
   (0.994-1.024) and Toro5 (0.830-0.850).
 - **Between the rounds.** Three seeds against three separate completely on the suite (round 4 better), on the suite
-  without CollidingStreams (round 3 better) and on 16 single cases (section 4.2): the strongest statement three
-  seeds each allow (p = 0.05, one-sided permutation test). Differences between single runs of less than about 1 %
-  on the suite are within the noise: r4e against r4f (0.928 against 0.921) is such a difference.
+  without CollidingStreams (round 3 better) and on 16 single cases (the marked ones of section 4.2): the strongest
+  statement three seeds each allow (p = 0.05, one-sided permutation test). Differences between single runs of less
+  than about 1 % on the suite are within the noise: r4e against r4f (0.928 against 0.921) is such a difference.
 - **Within a run.** From iteration 300 on a run's selection score stays within 0.6 % of its best (section 3.8): the
   choice of the checkpoint adds little.
 
@@ -844,7 +852,7 @@ The suite's Riemann problems at N = 400:
 
 | case | full network | level only | s2 only |
 |---|---|---|---|
-| Sod | 1.032 | 1.005 | 1.025 |
+| Sod | 1.031 | 1.005 | 1.025 |
 | Lax | 0.922 | 1.004 | 0.919 |
 | Toro3 | 0.910 | 1.004 | 0.926 |
 | Toro4 | 0.888 | 0.994 | 0.905 |
@@ -857,15 +865,16 @@ The suite's Riemann problems at N = 400:
 | **geometric mean (10)** | **0.853** | **0.904** | **0.957** |
 | without CollidingStreams (9) | 0.934 | 0.991 | 0.946 |
 
-- **The level carries the gains at rest.** The stagnation problems (0.63, 0.69), CollidingStreams (0.40-0.42) and
-  the shock collision (0.96) are the same with the level alone as with both channels. With `s2` alone all four are
+- **The level carries the gains at rest.** With the level alone the stagnation problem (0.63) and the shock
+  collision (0.96) are where both channels put them; stagnation_strong (0.687 against 0.670) and CollidingStreams
+  (0.417 against 0.402 at N = 200, 0.396 against 0.374 at N = 400) are within 2-6 % of it. With `s2` alone all four are
   worse than S2MAX (1.02-1.08), as they are for the round-3 networks. On the strong collision, the slow tube and
   Toro5 the level alone is worth 8-10 %. Alone it costs up to 2 % on the tubes (1.002-1.019) and 5 % on the blast
   (section 4.4).
 - **The `s2` channel carries the gains on tubes and contacts**, as in rounds 2 and 3: the tubes are at 0.93-0.98
   and the contacts at 0.87-0.91 with `s2` alone, RP0 at 0.88. On the suite's nine Riemann problems other than
   CollidingStreams it is at 0.946 alone, where the round-3 networks are at 0.906 (section 4.1).
-- **Sod and TwoRare are lost in the `s2` channel**: 1.025 and 1.022 alone (both channels: 1.032 and 1.022).
+- **Sod and TwoRare are lost in the `s2` channel**: 1.025 and 1.022 alone (both channels: 1.031 and 1.022).
 - **Together the channels gain more than the product of the two alone** (0.900 against 0.915 on the selection
   problems): the strong collision is at 0.843 against 0.881, the slow tube at 0.822 against 0.878.
 - On a contact in a uniform flow the level changes nothing (section 3.7): the full network and its `s2` channel
@@ -893,15 +902,19 @@ final time, and the floor and the frontier scale differently with the time step)
   that runs into gas at rest, or leaves gas at rest behind, it vanishes. There the level is +0.7 to +1 and the floor
   0.2 to 0.4, up to the Courant number of the velocity jump (`nuw` = 0.38 to 0.42 at cfl 0.4): first-order upwind
   dissipation for a wave of that speed, at a few faces.
-- **On the plateau behind the shocks, in proportion to the noise.** Between the two shocks of the stagnation problem
-  and of CollidingStreams the floor is above the frontier at 141 and 147 faces, with a median of 7e-5 and 2e-5 and a
-  90 % quantile of 5e-4 and 2e-4: the unit is the velocity range within 4 faces, which on the plateau is the
-  amplitude of the noise itself. The level there is +0.1 to +1, and its effect dies out with the noise.
+- **On the plateau behind the shocks, in proportion to the noise.** Between and at the two shocks of the stagnation
+  problem and of CollidingStreams the floor is above the frontier at 141 and 147 faces, with a median of 7e-5 and
+  2e-5 and a 90 % quantile of 5e-4 and 2e-4: the unit is the velocity range within 4 faces, which on the plateau is
+  the amplitude of the noise itself. The level there is +0.1 to +1, and its effect dies out with the noise.
 - **Nowhere on a contact in a uniform flow.** The level is above -0.999 at 31 and 22 faces of the two contacts
   (mean +0.46 and +0.66), where the unit is 1e-15 and 1e-16: no face has a floor above the frontier.
 - **`s2` goes beyond the corner wherever the gate is open**, to 1.0-1.3 `(1 - x0^2)` at shocks and behind them (cap
-  1.45), and only to 1.03-1.09 at the two contacts. The round-3 network r3 has 1.40 and 1.31 at the same contacts:
-  the difference is the lost part of the contact gain (section 5.4).
+  1.45), and only to 1.03-1.09 at the two contacts. The round-3 network r3 has 1.40 and 1.31 at the same contacts.
+  - *Note added in round 5.* The 1.40 and 1.31 are r3's largest values, at single faces at the foot of the front.
+    On the steep faces of a contact its `s2` is lower than round 4's (medians 0.95 and 1.04 `(1 - x0^2)` on the
+    contacts of the rp100 validation pool). The round-3 network grades `s2` across the front by the smoothness of
+    the density on the two sides; the round-4 networks hold it nearly constant there. The grading, not the size,
+    carries the contact gain (`ROUND5.md`).
 
 ### 5.3 The loss by family of problems
 
@@ -944,14 +957,15 @@ r3s2) are run as 9-input networks under the round-4 keys (section 5.4), on the r
 | | **all (64)** | **1.022** (1.021-1.023) | **0.784** (0.779-0.787) |
 
 - **Round 4 gains where it aimed**: collisions over a long horizon (0.64 on stagnation problems, 0.87 on the other
-  collisions, against 1.01-1.04), and every periodic family with structure below the gate's resolution (pulses 0.68
+  collisions, against 1.01-1.04), and every periodic family with structure below the gate's resolution (pulses 0.67
   and 0.70, Fourier modes with k > 3 0.71 and 0.92). The round-3 networks lose 18-21 % on the periodic pools of this
   round: its host has the relaxed FCT bounds and a quarter of its problems are slow, and neither was in their
   training.
 - **It gives back a part of round 3's gain on density jumps in a uniform flow**: boxes 0.94 and 0.92 against 0.91
   and 0.89, contacts 0.93 and 0.92 against 0.90 and 0.87.
 - **On the short Riemann buckets it is at S2MAX, behind round 3** (0.988 and 0.989 against 0.973 and 0.985): 1-3 %
-  worse on tubes, collisions and general states over 60 to 120 steps.
+  worse on collisions, general states and the tubes of rp200 over 60 to 120 steps, and 4.2 % on the tubes of rp100
+  (0.8 % without the one problem of the last bullet).
 - **Low Fourier modes still lose** 2 % (N = 100) and 8 % (N = 200), and the loss is at small cfl: 9 % and 15 % on
   the problems with cfl < 0.3 (single problems up to 1.41-1.49), 0 % and 4 % on the others. These are waves of 33
   to 200 cells per wavelength. The feedback through the gate (section 4.5) is a part of it at most: with the dead
@@ -1049,9 +1063,11 @@ the same seed at the faces of an isolated density front in a uniform flow,
 - **A dump is of the last step**, which is cut to end at the final time: its Courant numbers are smaller than those
   of a regular step, and the floor and the frontier scale differently with them. Section 5.2 therefore uses the
   last full step, on the twin.
-- **Which code ran.** The evaluations of section 4 used the binary of commit 548e12d (the operator with the tenth
-  input of round 5, which a 9-input network does not use). The selection scores of the three seeds from that
-  binary (0.8983, 0.9020, 0.9004, section 5.1) agree with the twin's of the training runs (0.8983, 0.9020, 0.9003).
+- **Which code ran.** The three final seeds, the resolution study and the probes used the binary of commit 548e12d
+  (the operator with the tenth input of round 5, which a 9-input network does not use). The round-3 networks, r3x,
+  r4e and r4f were evaluated earlier in the round, with the binaries of their time; S2MAX, FRONT and LW-FCT are
+  bit-identical in all nine result files. The selection scores of the three seeds from the 548e12d binary (0.8983,
+  0.9020, 0.9004) agree with the twin's of the training runs (0.8983, 0.9020, 0.9003).
 - **One dimension, the first-order host.** Nothing here was run in 2D or on the second-order host.
 
 ## 7. Assessment and next steps
@@ -1063,7 +1079,8 @@ the same seed at the faces of an isolated density front in a uniform flow,
    floors up to the Courant number of the velocity jump, and on the noise behind (section 5.2).
 2. **The unit of the level decides whether it is usable.** Per step, per Courant number of the fastest gas of the
    domain, per Courant number of the fastest gas nearby: each trained, each scored about 0.91 on its selection set,
-   and each failed on problems outside it (small time steps, the blast, contacts). The velocity range within 4
+   and each failed: on small time steps and on the blast, outside the set, and (the last one) on the set's own
+   contacts. The velocity range within 4
    faces makes the level an artificial viscosity with a learned coefficient: independent of the time step, local,
    unchanged by a Galilean boost, zero on a contact in a uniform flow.
 3. **The gate holds the corner on resolved waves**: S2MAX to three digits at 200 cells per wavelength, where every
@@ -1074,9 +1091,11 @@ the same seed at the faces of an isolated density front in a uniform flow,
      cells per wavelength and cfl 0.1.
 4. **Round 3's gain on contacts was given back in part** (0.79 to 0.91; RP0 0.68 to 0.88), and with it the lead on
    the suite's other Riemann problems (0.934 against 0.906). The level is not the cause: it has no effect on a
-   contact in a uniform flow. The `s2` channel goes less far beyond the corner at a density jump, because the same
-   output serves the flanks of pulses. An indicator of an isolated monotone front, tested on the twin without
-   training, recovers the contacts and keeps the pulses.
+   contact in a uniform flow. The loss is in the `s2` channel. A round-3 `s2` at isolated monotone density fronts,
+   tested on the twin without training, recovers the contacts and keeps the pulses (section 5.5). Why training
+   gave the round-3 `s2` up is a reading (section 5.4: one output serves density jumps and the flanks of pulses),
+   not a measurement: r4h is one run of 74 iterations, in which the slow tube and the stagnation problem moved as
+   well, and r3x, round 3's recipe trained on the relaxed host, has the contacts at 0.919 too.
 5. **The suite score hides this.** 0.910 against 0.932 is one case; without it the order of the two rounds is
    reversed, for every seed. Neither number alone describes the round.
 6. **Clipping from the first iteration was enough**: no run froze, and three seeds agree to 1.1 % on the suite.
@@ -1084,7 +1103,7 @@ the same seed at the faces of an isolated density front in a uniform flow,
 **Open after round 4**
 - **Sod, 2-5 % worse than S2MAX at every N and cfl**, and TwoRare 2 %: the `s2` channel at weak waves and
   rarefactions. Round 3 is at 0.985-1.005 on Sod.
-- **The blast, 2 % worse** (level alone 5 %), and the spread between seeds is largest there (0.999-1.049).
+- **The blast, 2 % worse** (level alone 5 %), with the largest spread between seeds of the suite (0.999-1.049).
 - **Low Fourier modes at small cfl**, 9-15 % worse on the validation pools, of which the gate feedback explains a
   part at most (section 5.3).
 - **N = 800**: the gains on the Riemann problems other than CollidingStreams shrink from 0.934 to 0.971. The
