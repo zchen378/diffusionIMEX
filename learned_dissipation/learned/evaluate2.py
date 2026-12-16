@@ -50,6 +50,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -71,6 +72,37 @@ LDO2 = {"mean_mu_l": (re.compile(r"mu_l=(\S+)"), float), "invalid": (re.compile(
 POS2 = re.compile(r"pos_floored_solve=(\d+) pos_floored_final=(\d+).*pos_relax_cells=(\d+)")
 GATE2 = re.compile(r"^gate: mean g8=(\S+), closed (\S+)$", re.M)
 PFS2 = re.compile(r"^pfs: cells (\d+), faces (\d+)$", re.M)
+_CHILDREN = set()            # the main_ldo1d processes running now (killed on SIGTERM)
+_LOCK = threading.Lock()
+_STOP = threading.Event()    # set on SIGTERM: no new runs start
+
+
+def _on_sigterm(*_):
+    with _LOCK:
+        _STOP.set()
+        for proc in _CHILDREN:
+            proc.kill()
+    sys.exit(128 + signal.SIGTERM)   # the finally blocks of evaluate() drop the queued runs and the run directory
+
+
+def _spawn(cmd, timeout):
+    """subprocess.run(cmd, capture_output=True, text=True, timeout=timeout), the process registered so that SIGTERM
+    kills it."""
+    with _LOCK:
+        if _STOP.is_set():
+            raise RuntimeError("evaluation stopped (SIGTERM)")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _CHILDREN.add(proc)
+    try:
+        so, se = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    finally:
+        with _LOCK:
+            _CHILDREN.discard(proc)
+    return subprocess.CompletedProcess(cmd, proc.returncode, so, se)
 
 
 def methods(weights=(), labels=(), keys=()):
@@ -97,8 +129,7 @@ def run(test, N, method, opts, outdir, name, binary, timeout=None):
     counted as failed after `timeout` seconds."""
     out = os.path.join(outdir, re.sub(r"[^A-Za-z0-9_.+-]", "_", name) + ".bin")
     try:
-        p = subprocess.run([binary, test, str(N), method, *opts, f"out={out}"], capture_output=True, text=True,
-                           timeout=timeout)
+        p = _spawn([binary, test, str(N), method, *opts, f"out={out}"], timeout)
     except subprocess.TimeoutExpired:
         if os.path.exists(out):
             os.remove(out)
@@ -217,7 +248,7 @@ def evaluate(args):
     cases = suite_cases([int(v) for v in args.extra_N.split(",") if v],
                         [float(v) for v in args.extra_cfl.split(",") if v])
     outdir = tempfile.mkdtemp(prefix="eval2_", dir=RS.RUNS)   # per process: concurrent evaluations do not collide
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))   # so that the finally below runs
+    signal.signal(signal.SIGTERM, _on_sigterm)
     res = {}
     try:
         binary = os.path.join(outdir, "main_ldo1d")
@@ -230,8 +261,11 @@ def evaluate(args):
             keys = opts + c.get("extra", []) + gmres_keys(args.grestart, c["N"])
             return metrics(c, run(c["test"], c["N"], meth, keys, outdir, f"{c['name']}_{lab}", binary, args.timeout),
                            meth)
-        with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        ex = ThreadPoolExecutor(max_workers=args.jobs)
+        try:
             out = list(ex.map(one, jobs))
+        finally:   # after SIGTERM or an error: the queued runs do not start
+            ex.shutdown(wait=True, cancel_futures=True)
         for (c, lab), r in zip(jobs, out):
             res.setdefault(c["name"], {"_extra": bool(c.get("extra_case"))})[lab] = r
     finally:
