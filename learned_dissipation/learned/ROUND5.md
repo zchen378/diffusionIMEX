@@ -50,7 +50,7 @@ Round 5 does item 1. Item 2 was not done (section 6).
     loss of four buckets and nothing in the long one.
 - **Not done, and limits (section 6).** The dead-zone gate; the pressure-feature regularisation. Section 5 is the
   twin with one seed, and its rules were fitted on the selection set's own contacts.
-- **Next (section 7).** The two terms of the rule as inputs of the network: round 6 (`ROUND6.md`, in preparation).
+- **Next (section 7).** The two terms of the rule as inputs of the network: round 6 (`ROUND6.md`).
 
 ## 1. The input `x9`
 

@@ -295,6 +295,28 @@ round 3, bit for bit.
   the round-3 contacts within 50 iterations, with `x9` as without it.
 * **Not done:** the gate with a dead zone; the regularisation of the pressure-feature derivative.
 
+**Round 6 result** (`learned/ROUND6.md`):
+
+* **Operator** (`learned/SPEC.md`, sections 2 and 18): two more network inputs, `x10` and `x11`, the two terms of
+  round 5's rule: how far the density is from smooth on the downwind and on the upwind side of a face
+  (`1 - x5`, `1 - x4`), masked to isolated density fronts in a gas that moves at one speed. The keys are round 4's.
+* **Network, three seeds** (C++, 21 suite cases, round-4 host, relative to S2MAX):
+  - suite 0.857 (0.854-0.862), round 5: 0.912 (0.907-0.914): 5.6-6.5 % better seed by seed; over the suite and
+    the N and cfl sweeps (71 runs) 0.847 against 0.885;
+  - the contacts are at 0.680 (round 5: 0.913; round 3: 0.790), RP0 at 0.663 (0.903); ten cases are better than
+    in round 5 for every seed, one is worse (Toro4, 0.893 against 0.854);
+  - better than S2MAX on 15 of the 21 cases for every seed, better than FRONT on 16; Sod (1.008) and TwoRare
+    (1.021) are still worse than S2MAX;
+  - single modes are behind round 5 (0.674 against 0.647 over the 45 cells of the resolution table), and the
+    failing cell at 100 cells per wavelength and cfl 0.1 is still there (1.47-1.51).
+* **How the networks were made:** one network per seed was fitted by regression (`learned/distil_front.py`) to
+  a round-5 network with the rule `0.6 x10 - 0.35 x11` added to its `s2 / (1 - x0^2)`, which gives 0.865 on the
+  suite, and then trained for 300 iterations. A run from random weights (one seed) finds the grading by itself:
+  the same selection score (0.8547), 0.860 on the suite. Without the two inputs round 5 did not find it.
+* **What the inputs do:** with both set to zero the networks are round-5 networks; the gain needs both, and it is
+  in the `s2` channel.
+* **Not done:** the gate (round 7); the regularisation of the pressure-feature derivative.
+
 ## Layout
 
     bands/FIRST_ORDER.md, SECOND_ORDER.md     derivations, proofs, verification, review notes
@@ -327,11 +349,15 @@ round 3, bit for bit.
                            the velocity range, dissipation at rest, three seeds
     learned/ROUND5.md      round-5 results: the monotonicity feature, three seeds, and where the round-3 contact
                            gain comes from (a grading of s2 across the front)
+    learned/ROUND6.md      round-6 results: the two front inputs, the rule and its distillation, three seeds and
+                           a run from random weights
     learned/weights/round1/  the two round-1 checkpoints (not adopted), their configs and training logs
     learned/weights/round2/  the round-2 checkpoints, their configs and training logs
     learned/weights/round3/  the round-3 checkpoints, their configs and training logs
     learned/weights/round4/  the round-4 checkpoints (three final seeds and the earlier runs), configs and logs
     learned/weights/round5/  the round-5 checkpoints (three seeds), configs and logs
+    learned/weights/round6/  the round-6 checkpoints (three seeds, the distilled networks they start from, the
+                             run from random weights), configs and logs
 
 ## How to run
 
@@ -362,6 +388,11 @@ round 3, bit for bit.
         --round 5 [--seed 1|2] --out learned_dissipation/build/train/r5a --iters 600 --sel-alt --save-ckpts   # 10 inputs
     python learned_dissipation/learned/evaluate.py <weights> --round 5 --label R5 --extra-N 100,200,800 \
         --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r5a.json --md learned_dissipation/build/eval/r5a.md
+    XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train.py \
+        --round 6 [--seed 1|2] --init-from learned_dissipation/learned/weights/round6/r6dist_s0.txt --lr 1e-3 \
+        --out learned_dissipation/build/train/r6d --iters 300 --sel-alt --save-ckpts   # 12 inputs; ROUND6.md, Commands
+    python learned_dissipation/learned/evaluate.py <weights> --round 6 --label R6 --extra-N 100,200,800 \
+        --extra-cfl 0.2,0.8 --out learned_dissipation/build/eval/r6d.json --md learned_dissipation/build/eval/r6d.md
 
     python learned_dissipation/bands/first_order.py                 # about 5 min (proofs, checks, tables, figures)
     python learned_dissipation/bands/second_order.py
