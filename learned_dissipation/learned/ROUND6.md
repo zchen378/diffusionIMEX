@@ -27,29 +27,31 @@ Round 6 does that.
   - *From the distilled networks* (r6d, r6ds1, r6ds2, **the networks of the round**): 300 iterations; selection
     set 0.8545 / 0.8547 / 0.8542, where round 5 has 0.8889 / 0.8893 / 0.8884; the contacts at 0.70-0.72 /
     0.69-0.71 / 0.74.
-  - *From random weights* (r6c, one seed, round 5's recipe): 0.8547, the contacts at 0.71 / 0.70 / 0.76. **With
-    the two inputs training finds the grading by itself**; round 5, without them, did not.
+  - *From random weights* (r6c, one seed, round 5's recipe): 0.8547, the contacts at 0.71 / 0.70 / 0.75. **With
+    the two inputs training reaches the contact gain by itself**; round 5, without them, did not.
 - **Result, three seeds (section 4; C++, 21 cases, round-4 host, relative to S2MAX).**
   - Suite **0.857** (0.854-0.862); round 5: 0.912 (0.907-0.914); the rule alone (the distilled networks): 0.865;
     FRONT 0.972. **6.0 % better than round 5**, 5.6-6.5 % seed by seed.
   - The contacts are at 0.680 (round 5: 0.913; round 3: 0.790), RP0 at 0.663 (0.903), MovingSod at 0.892
-    (0.942). Ten cases are better than in round 5 for every seed and one is worse (Toro4, 0.893 against 0.854).
+    (0.942). Ten cases are better than in round 5 with every seed ahead of every seed of round 5 by more than
+    0.003, and one is worse in the same sense (Toro4, 0.893 against 0.854).
   - Over the suite and the sweeps (71 runs): 0.847 against 0.885, 4.1-4.5 % seed by seed; every column of the
     sweeps is better for every seed, most at N = 800 (0.851 against 0.914) and at cfl 0.2 (0.762 against 0.805).
   - Better than S2MAX on 15 of the 21 cases for every seed, better than FRONT on 16. Sod (1.008) and TwoRare
     (1.021) are still worse than S2MAX.
   - The run from random weights (r6c): suite 0.860, the contacts 0.685; 71 runs 0.856, behind every seed of the
     round and ahead of every seed of round 5 (0.882-0.888).
-  - **Single modes are behind round 5**: 0.674 against 0.647 over the 45 cells of the resolution table, the loss
-    at 12.5 cells per wavelength and below. The failing cell (100 cells per wavelength, cfl 0.1) is still there:
-    1.47-1.51.
+  - **Single modes are behind round 5**: 0.674 against 0.647 over the 45 cells of the resolution table, three
+    quarters of the loss at 12.5 cells per wavelength and below. The failing cell (100 cells per wavelength,
+    cfl 0.1) is still there: 1.47-1.51.
 - **What the networks do with the inputs (section 5).** With both set to zero they are round-5 networks (selection
-  problems 0.892, the contacts 0.90-0.91). With either one alone the contacts are at 0.80-0.93, and on RP0 the
-  downwind term without the upwind one gives 1.26. The gain is in the `s2` channel. On the validation pools it is
+  problems 0.892, the contacts 0.90-0.91). With either one alone the moving and the low-Mach contact are at
+  0.88-0.93; with `x10` alone the slow contact has 60 % of its gain, and RP0 is at 1.26. The gain is in the `s2`
+  channel. On the validation pools it is
   at the contacts and the boxes; a box or a pulse on a Fourier background is worse than in round 5.
 - **Limits (section 6).** The rule and the inputs were designed on the selection set's own contacts. The three
-  seeds start from networks fitted to the same rule. From random weights there is one run. What training with
-  the two inputs costs on Toro4 and on short single modes was not examined.
+  seeds start from networks fitted to the same rule. From random weights there is one run. What training costs
+  on Toro4 and on short single modes was not examined, nor whether the two inputs have a part in it.
 - **Next (section 7).** The gate on a window: round 7 (`ROUND7.md`).
 
 ## 1. The inputs `x10` and `x11`
@@ -253,9 +255,11 @@ validation faces of seed 0 of section 2.2 with a front input, an open gate (`x8 
 - **Training on the loss grows both terms of the rule, with the rule's signs**, for every seed: a positive weight
   on the downwind foot and a negative one, about half as large, on the upwind foot (the rule: 0.60 and -0.35).
   Nothing told the training which way to go; with these two inputs the grading is a direction the gradient has.
-- **It is slow from a network that has settled.** After 300 iterations, with the rate at 5 % of its peak, the
-  response is a third of the rule's, and the contacts have gone from 0.90 / 0.91 / 0.88 to 0.85 / 0.85 / 0.83, a
-  third of the way to the rule's 0.75 / 0.73 / 0.76. The selection set gains 1.2 % (0.8889 to 0.8786).
+- **It is slow.** After 300 iterations, with the rate at 5 % of its peak, the response is a third of the
+  rule's, and the contacts have gone from 0.90 / 0.91 / 0.88 to 0.85 / 0.85 / 0.83, a third of the way to the
+  rule's 0.75 / 0.73 / 0.76. The selection set gains 1.2 % (0.8889 to 0.8786). The run from random weights
+  (section 3.3) gets further; it also has twice the peak rate and twice the iterations, so the start is not the
+  only difference between the two.
 - **Other problems at iteration 300 of r6a**: the tubes, the general problem, the strong collision and the slow
   tube gain 0.3-1.8 %; `stagnation_strong` loses 2.3 %, `collide` 0.7 %, `transonic` 0.6 %, `expand_vac76` 0.5 %.
 
@@ -308,10 +312,12 @@ rate 2e-3. Beside it r5a, the same recipe and seed with 10 inputs (`ROUND5.md`, 
 
 In bold the selected checkpoints (r6c: it 550; r5a: it 350).
 
-- **With the two inputs, training from the corner network finds the grading by itself.** The two runs agree to
-  0.002 over the first 100 iterations (0.9061 against 0.9073). From there the contacts of r6c fall, 0.88 / 0.89 /
-  0.86 at iteration 100 to 0.74 / 0.74 / 0.77 at iteration 300 and 0.71 / 0.70 / 0.76 at the selected checkpoint,
-  while those of r5a stay at 0.90 / 0.91 / 0.88 to the end.
+- **With the two inputs, training from the corner network reaches the contact gain by itself.** The two runs
+  agree to 0.002 over the first 100 iterations (0.9061 against 0.9073). From there the contacts of r6c fall, 0.88 /
+  0.89 / 0.86 at iteration 100 to 0.74 / 0.74 / 0.77 at iteration 300 and 0.71 / 0.70 / 0.75 at the selected
+  checkpoint, while those of r5a stay at 0.90 / 0.91 / 0.88 to the end. What is measured is the error at the
+  contacts and the response to the two inputs (third item); the profile of `s2` across a front was not looked at
+  for any network of this round.
 - **It ends where the runs from the distilled networks end**: 0.8547 on the selection set (r6d, r6ds1, r6ds2:
   0.8545 / 0.8547 / 0.8542), the contacts at 0.713 / 0.699 / 0.755 (0.70-0.72 / 0.69-0.71 / 0.74), the second
   selection set at 0.9117 (0.9150 / 0.9148 / 0.9114), the validation loss of the five buckets at 0.8979 (r6d, on
@@ -396,17 +402,26 @@ Mean of the three seeds (range). Bold: every seed of that round better than ever
 | CollidingPulses | 2.164e-03 | 1.000 | 1.000 (1.000-1.000) | 1.000 (1.000-1.000) | 1.000 (1.000-1.000) |
 | Blast | 7.602e-02 | 0.983 | **0.971** (0.969-0.973) | 0.988 (0.987-0.988) | 0.983 (0.980-0.984) |
 
-- **Ten cases are better than in round 5 for every seed**: the three contacts (0.68 against 0.91), RP0 (0.66
+- **Ten cases are better than in round 5 for every seed** (every seed ahead of every seed of round 5 by more
+  than 0.003, the rule of the bold marks; without the margin the smooth wave at cfl 0.95 and N = 100 is an
+  eleventh, 1.007-1.013 against 1.014-1.017): the three contacts (0.68 against 0.91), RP0 (0.66
   against 0.90), MovingSod (0.89 against 0.94), Toro5 (0.78 against 0.81), Lax (0.90 against 0.92), Sod (1.008
   against 1.033), the smooth wave at cfl 0.4 and N = 400 (1.008 against 1.026) and the blast (0.971 against
   0.988).
 - **One case is worse for every seed: Toro4**, 0.893 (0.881-0.907) against 0.854 (0.835-0.873). The distilled
   networks are at round 5's value (0.860) and the run from random weights is at 0.916: the loss comes with
-  training on the loss when the two inputs are there, not with the rule. Toro3 goes the same way in the mean
-  (0.911 against 0.889; distilled 0.890; r6c 0.917), with the seeds overlapping.
-- **Against the distilled networks** every seed is better on Sod, MovingSod, RP0, the three contacts, the blast and
-  the smooth wave at cfl 0.4 with N = 100 and 400, and worse on Toro4.
-- **CollidingStreams stays at round 5's value**, 0.43 (0.414-0.443) against 0.42 (0.403-0.440); round 4 had 0.37.
+  training on the loss, not with the rule. That the two inputs have a part in it is not shown: round 4, trained
+  without `x9`, `x10` and `x11`, is at 0.888 (0.870-0.908) on this case, and no run continued a round-5 network
+  without the two inputs. Toro3 goes the same way (0.911 against 0.889; distilled 0.890; r6c 0.917; round 4:
+  0.910): every seed is worse than every seed of round 5, the closest pair by 0.0009 (0.907-0.916 against
+  0.862-0.906).
+- **Against the distilled networks** every seed is better than every distilled network by more than 0.003 on
+  Sod, MovingSod, RP0, the three contacts, the blast and the smooth wave at cfl 0.4 with N = 100 and 400, and
+  worse on Toro4. Against the distilled network it started from, each seed is also worse on Toro3 (by 0.046 /
+  0.001 / 0.016), Toro5 (0.031 / 0.004 / 0.015), CollidingStreams (0.005 / 0.013 / 0.012) and Lax (0.004 / 0.001 /
+  0.003).
+- **CollidingStreams is 2 % behind round 5**, 0.428 (0.414-0.443) against 0.419 (0.403-0.440): each seed is
+  behind the same seed of round 5, and the ranges overlap. Round 4 had 0.37.
 - **Sod is at 1.008** (round 5: 1.033, round 4: 1.031), **TwoRare at 1.021** as before.
 
 ### 4.3 Other resolutions and time steps
@@ -437,10 +452,12 @@ three seeds; round 5 in brackets.
 - **Every column is better than in round 5 for every seed** (the ranges of the geometric means of the 10 problems
   do not overlap), most at N = 800 (0.851 against 0.914) and at cfl 0.2 (0.762 against 0.805), least at cfl 0.8
   (0.916 against 0.921).
-- **The gain grows with the resolution where the problem holds a contact**: RP0 0.70 / 0.67 / 0.66 / 0.67 from
+- **On RP0, MovingSod, Toro5 and Lax the gain grows with the resolution**: RP0 0.70 / 0.67 / 0.66 / 0.67 from
   N = 100 to 800 against 0.86 / 0.87 / 0.90 / 0.97; MovingSod at N = 800 0.877 against 0.969, Toro5 0.763 against
-  0.909, Lax 0.875 against 0.942. At N = 100 and 200 MovingSod is 1.2 % and 0.5 % worse than in round 5 in the
-  mean of the seeds, Toro3 1.2 % and 1.0 %.
+  0.909, Lax 0.875 against 0.942. Not on the other problems that hold a contact: Sod gains 1.2 to 2.4 % at every
+  N, and Toro3 and Toro4 lose 2.5 % and 4.6 % at N = 400. At N = 100 and 200 MovingSod is 1.3 % and 0.5 % worse
+  than in round 5 in the mean of the seeds, Toro3 1.1 % and 1.0 %. CollidingStreams is 2.2 % behind at N = 400 and
+  3.5 % at N = 800 (0.572 against 0.553), each seed behind the same seed of round 5.
 - **Sod is still worse than S2MAX** at every resolution (1.008-1.031; round 5: 1.033-1.048), and better than
   S2MAX at cfl 0.2 (0.981). The runs worse than S2MAX by more than 2 % in the mean of the seeds, over the 71: Sod
   at N = 100 and 200 (1.031), TwoRare (1.021) and TwoRare at cfl 0.2 (1.023). The worst single run is Sod at
@@ -498,14 +515,26 @@ mean of the three seeds; round 5 in brackets.
 | Mach 0.05, cfl 0.5 | 1.000 (1.000) | 1.011 (1.001) | 0.827 (0.881) | 0.713 (0.703) | 0.471 (0.453) | 0.416 (0.404) | 0.323 (0.316) | 0.339 (0.251) | 0.853 (0.864) |
 
 - **On single modes round 6 is behind round 5**: the geometric mean of the 45 cells is 0.674 (0.666-0.689) against
-  0.647 (0.636-0.656); FRONT 0.831. The mean of the seeds is better than round 5's in 13 cells and worse in 25.
-- **The loss is at short waves and comes with the training, not with the rule.** At 12.5 cells per wavelength
-  round 6 is worse than round 5 for every seed in four of the five rows (0.38 against 0.31, 0.17 against 0.10,
-  0.51 against 0.43, 0.34 against 0.25), and at 8 cells in two (0.87 against 0.77 at cfl 0.1). The distilled
-  networks are at round 5's values there (0.32, 0.10, 0.42, 0.26 at 12.5 cells; geometric mean of the 45 cells
-  0.653). The run from random weights has the same loss (0.37, 0.17, 0.52, 0.33 at 12.5 cells; 0.665 over the 45
-  cells). By their definition the two inputs are zero on a single mode of 12.5 cells per wavelength (a window of
-  17 faces holds an extremum), so what changed is the network's response away from fronts.
+  0.647 (0.636-0.656); FRONT 0.831. The mean of the seeds is better than round 5's in 15 cells, worse in 25 and
+  equal in 5.
+- **Three quarters of the loss is at 12.5 and 8 cells per wavelength, and that part comes with the training,
+  not with the rule.** Over those 10 cells round 6 is at 0.564 and round 5 at 0.493: 73 % of the logarithm of the
+  ratio summed over the 45 cells. At 12.5 cells per wavelength round 6 is worse than round 5 for every seed in
+  four of the five rows (0.38 against 0.31, 0.17 against 0.10, 0.51 against 0.43, 0.34 against 0.25), and at 8
+  cells in two (0.87 against 0.77 at cfl 0.1). The distilled networks are at round 5's values there (0.32, 0.10,
+  0.42, 0.26 at 12.5 cells; 0.496 over the 10 cells; 0.653 over the 45). The run from random weights has the same
+  loss (0.37, 0.17, 0.52, 0.33 at 12.5 cells; 0.566 over the 10 cells; 0.665 over the 45). By their definition
+  the two inputs are zero on a single mode of 25 cells per wavelength or fewer (a window of 17 faces holds an
+  extremum), so what changed is the network's response away from fronts.
+- **The rest is there before the training.** Over the other 35 cells round 6 is at 0.709 (0.723 / 0.703 / 0.702)
+  and round 5 at 0.699 (0.700 / 0.703 / 0.696), and the distilled networks are at 0.707 already. At Mach 0.05 and
+  cfl 0.9 the distilled networks are worse than every seed of round 5 at 50, 33 and 25 cells per wavelength
+  (0.945 against 0.900, 0.794 against 0.709, 0.653 against 0.614), and at Mach 0.05, cfl 0.5 at 50 cells (0.766
+  against 0.703). Training takes part of that back (0.893, 0.763, 0.639; 0.713); at 33 cells and cfl 0.9 round 6
+  is still worse than every seed of round 5. On the exact mode the mask of the two inputs is open at 128 of the
+  200 faces at 50 cells per wavelength and at 76 at 33 cells, with the inputs at most 0.012 and 0.006 there.
+  Whether this part of the loss is the rule or its fit by a network was not measured: the rule itself was not
+  run on this table.
 - **Better than round 5 for every seed** at 33 and 25 cells per wavelength at `eps = 1`, cfl 0.9 and 0.5 (0.99
   against 1.01, 0.95 against 0.97; 0.65 against 0.68, 0.55 against 0.57).
 - **The failing cell is still there: 100 cells per wavelength at cfl 0.1, 1.51 / 1.50 / 1.47** for the three
@@ -550,20 +579,25 @@ The same network run with both front inputs, or one of them, replaced by zero at
 | Toro4 | 0.893 | 0.894 | 0.896 | 0.893 |
 | Toro5 | 0.779 | 0.812 | 0.805 | 0.785 |
 | MovingSod | 0.892 | 0.922 | 0.939 | 0.946 |
-| RP0 | 0.664 | 0.893 | 0.865 | 1.259 |
+| RP0 | 0.663 | 0.893 | 0.865 | 1.259 |
 | CollidingStreams | 0.428 | 0.428 | 0.428 | 0.428 |
 | DoubleRare123 | 0.995 | 0.996 | 0.995 | 0.996 |
 | TwoRare | 1.021 | 1.021 | 1.021 | 1.021 |
 | **geometric mean (10)** | **0.826** (0.823-0.832) | **0.861** (0.857-0.867) | **0.859** (0.855-0.866) | **0.890** (0.888-0.895) |
 
 - **Without the two inputs the networks are round-5 networks**: 0.892 on the selection set (round 5: 0.889), the
-  contacts at 0.90 / 0.91 / 0.90, the suite's Riemann problems at 0.861 (round 5: 0.856), RP0 at 0.89.
-- **The gain needs both inputs.** With either one removed the contacts are at 0.80-0.93 and the selection set at
-  0.884-0.893. On RP0 the downwind term without the upwind one is harmful: 1.26 with `x11 = 0`, where the full
-  network has 0.66 and the network without both 0.89.
-- **Where the inputs act besides the contacts**: RP0 (0.66 against 0.89), MovingSod (0.89 against 0.92), Toro5
-  (0.78 against 0.81), Lax (0.90 against 0.92), Sod (1.008 against 1.022), the strong collision (0.80 against
-  0.81) and the general problem (0.957 against 0.965). The five suite cases among them hold a contact.
+  contacts at 0.91 / 0.91 / 0.90, the suite's Riemann problems at 0.861 (round 5: 0.856), RP0 at 0.89.
+- **The moving and the low-Mach contact, RP0 and MovingSod need both inputs; other gains come with one.** With
+  either input removed the moving and the low-Mach contact are at 0.88-0.93 (0.91 without both) and MovingSod at
+  0.94-0.95 (0.92 without both). On RP0 the downwind term without the upwind one is harmful: 1.26 with
+  `x11 = 0`, where the full network has 0.66 and the network without both 0.89. The slow contact has 60 % of its
+  gain with `x10` alone (0.803; 0.896 without both, 0.741 with both); Lax and Toro5 have theirs with `x10` alone
+  (0.893 and 0.785; with both 0.899 and 0.779), Sod with `x11` alone (1.010; with both 1.008). The selection set
+  is at 0.884-0.893 with one input removed.
+- **Where the inputs act besides the contacts of the selection set**: RP0 (0.66 against 0.89), which is itself
+  a density jump in a uniform flow, the kind of problem the rule was designed on; MovingSod (0.89 against 0.92),
+  Toro5 (0.78 against 0.81), Lax (0.90 against 0.92), Sod (1.008 against 1.022), the strong collision (0.80
+  against 0.81) and the general problem (0.957 against 0.965). The five suite cases among them hold a contact.
 - **Where they do nothing** (to 0.002): the tubes of the selection set, the rarefactions, the waves, the
   stagnation problems, the slow tube, Toro3, Toro4, CollidingStreams. Toro4's loss against round 5 (section 4.2)
   is there with the inputs set to zero as well (0.894): it is not the inputs' doing.
@@ -583,7 +617,7 @@ selection problems at N = 200:
 | entropy wave k = 3 / M = 0.05 | 1.002 / 1.000 | 1.000 / 1.000 | 1.002 / 1.000 |
 | stagnation / stagnation_strong | 0.571 / 0.661 | 0.580 / 0.663 | 1.038 / 1.057 |
 | slow shock tube | 0.799 | 0.881 | 0.973 |
-| **geometric mean (17)** | **0.855 (0.889)** | **0.930 (0.931)** | **0.933 (0.973)** |
+| **geometric mean (17)** | **0.854 (0.889)** | **0.930 (0.931)** | **0.933 (0.973)** |
 
 The suite's Riemann problems at N = 400:
 
@@ -595,7 +629,7 @@ The suite's Riemann problems at N = 400:
 | Toro4 | 0.893 (0.854) | 0.988 (0.993) | 0.900 (0.887) |
 | Toro5 | 0.779 (0.808) | 0.899 (0.898) | 0.825 (0.916) |
 | MovingSod | 0.892 (0.942) | 1.001 (1.001) | 0.890 (0.938) |
-| RP0 | 0.664 (0.903) | 1.000 (1.000) | 0.664 (0.903) |
+| RP0 | 0.663 (0.903) | 1.000 (1.000) | 0.663 (0.903) |
 | CollidingStreams | 0.428 (0.419) | 0.439 (0.435) | 1.060 (1.046) |
 | DoubleRare123 | 0.995 (0.998) | 1.000 (1.000) | 0.996 (0.999) |
 | TwoRare | 1.021 (1.022) | 0.999 (1.000) | 1.021 (1.022) |
@@ -657,7 +691,7 @@ long one; arithmetic means as in the objective; mean and range over the three se
 |  | **all** (64) | 0.771 (0.768-0.774) | 0.768 (0.766-0.771) |
 
 - **The gain is where the inputs fire** (section 1): the contacts (0.87 against 0.93 at N = 100, 0.82 against 0.92
-  at N = 200) and the boxes (0.90 against 0.94, 0.84 against 0.92).
+  at N = 200) and the boxes (0.895 against 0.936, 0.84 against 0.92).
 - **Two families are worse than in round 5 for every network: a box or a pulse on a Fourier background**
   (0.936 against 0.917 and 0.932 against 0.919 for Fourier + box; 0.781 against 0.763 for Fourier + pulse at
   N = 200). The distilled networks have part of that loss already: 0.931 and 0.924 for Fourier + box (three
@@ -671,29 +705,37 @@ long one; arithmetic means as in the objective; mean and range over the three se
   section 4.5). Round 7 takes it up (`ROUND7.md`).
 - **The rule and the two inputs were designed on the selection set's own contacts** (`ROUND5.md`, sections 5.6, 5.7
   and 6): the coefficients 0.6 and -0.35, the two terms and the mask. The three contacts of the selection set are
-  therefore not a test of the inputs, and the suite's three contacts are of the same kind (a density jump in a
-  uniform flow). What was not used for the design: the validation pools (their contacts and boxes, section 5.3),
-  and the suite's other cases with a contact (RP0, MovingSod, Toro5, Lax; sections 4.2 and 5.1).
+  therefore not a test of the inputs, and the suite's three contacts and RP0 are of the same kind (a density
+  jump in a uniform flow). Of another kind, and not used for the design: the suite's other cases with a contact
+  (MovingSod, Toro5, Lax, Sod; sections 4.2 and 5.1). The validation pools (their contacts and boxes, section
+  5.3) were not used for the rule of section 2.1; a predecessor, the rule that replaces the network's value, was
+  scored on them by family before the additive form and the mask were fixed (`ROUND5.md`, section 5.6).
 - **The three seeds are not three independent trainings.** Each starts from a network fitted to the same rule
   on that seed's round-5 network; the seeds differ in the round-5 network, in the data and in 300 iterations.
   That they end within 0.0005 of each other on the selection set says little about the spread of the recipe.
-- **From random weights there is one run, one seed** (r6c). That training finds the grading by itself (section
-  3.3) rests on it and on the first 150 to 300 iterations of the three runs of section 3.1.
+- **From random weights there is one run, one seed** (r6c). That training reaches the contact gain by itself
+  (section 3.3) rests on it and on the first 150 to 300 iterations of the three runs of section 3.1. What is
+  measured for it is the error at the contacts and a response to the two inputs that has the rule's signs and is
+  mostly not linear; the profile of `s2` across a front was not measured for any network of the round. On the 71
+  runs it is behind every seed of the round (0.856 against 0.846-0.850).
 - **r6as1 and r6as2 were stopped at iteration 150.** Section 3.1 has seed 0 to iteration 300 and seeds 1 and 2
   to iteration 150.
-- **What training with the two inputs costs was not examined**: Toro4 (worse than in round 5 for every seed,
-  section 4.2) and single modes at 12.5 and 8 cells per wavelength (section 4.5). The distilled networks do not
-  have these losses (Toro4 0.860, the modes at round 5's values) and the run from random weights has both (Toro4
-  0.916, the modes as the three seeds): they come with training on the loss when the two inputs are there, from
-  either start. Which output moved, and where, was not looked at.
+- **What training costs was not examined**: Toro4 (worse than in round 5 for every seed, section 4.2) and
+  single modes at 12.5 and 8 cells per wavelength (section 4.5). The distilled networks do not have these losses
+  (Toro4 0.860, the modes at round 5's values) and the run from random weights has both (Toro4 0.916, the modes
+  as the three seeds): they come with training on the loss, from either start. Whether the two inputs have a
+  part in them is not known: no run trained without them from the same start, and round 4, without `x9`, `x10`
+  and `x11`, has Toro4 at 0.888. Which output moved, and where, was not looked at.
+- **Nor the loss on single modes of 33 to 50 cells per wavelength at Mach 0.05**, which the distilled networks
+  have before any training (section 4.5). The rule itself was not run on the resolution table.
 - **Nor what the rule costs**: a box or a pulse on a Fourier background is worse than in round 5 (section 5.3),
   and the distilled networks have part of that loss before any training (for the pulse at N = 200 nearly all of
   it).
 - **The response fit of section 3.1** uses the validation faces of seed 0 for every network, and only the faces
   with an open gate and the dose off the cap. It measures the part of the response that is linear in the two
   inputs; for r6c most of the response is not.
-- **Sod and TwoRare are still worse than S2MAX** (1.008-1.031 and 1.021); CollidingStreams is at round 5's 0.43
-  (round 4: 0.37).
+- **Sod and TwoRare are still worse than S2MAX** (1.008-1.031 and 1.021); CollidingStreams is at 0.43 (round 5:
+  0.42; round 4: 0.37).
 - **The pressure-feature derivative is still not regularised**; the round clips from the first iteration, as
   rounds 4 and 5.
 - **The suite is not a held-out test of the design of rounds 4 to 6** (`ROUND4.md`, section 6). Round 6 made its
@@ -710,26 +752,31 @@ long one; arithmetic means as in the objective; mean and range over the three se
    runs from 0.885 to 0.847, every seed, with the contacts at 0.68 (round 3: 0.79) and no group of cases worse in
    the mean of the seeds. Without the two inputs the same networks are round-5 networks (0.892 on the selection
    set, section 5.1).
-2. **With these inputs training finds the grading.** From the round-5 networks with rows of zeros it grows both
-   terms with the rule's signs, slowly (a third of the rule in 300 iterations). From random weights it reaches the
-   level of the distilled runs (r6c, one seed: 0.8547 on the selection set, the contacts at 0.71 / 0.70 / 0.76;
-   0.860 on the suite).
+2. **With these inputs training reaches the contact gain.** From the round-5 networks with rows of zeros it
+   grows both terms with the rule's signs, slowly (a third of the rule in 300 iterations). From random weights it
+   reaches the level of the distilled runs (r6c, one seed: 0.8547 on the selection set, the contacts at 0.71 /
+   0.70 / 0.75; 0.860 on the suite).
    Round 5 asked why training does not find the grading from `x4`, `x5` and `x9`; what is measured now is that it
-   finds it once the two products are inputs.
-3. **The distillation was a shortcut, not a need.** It gave three networks in 300 iterations each from the
-   round-5 networks that existed; the run from random weights reaches the same selection score in 550.
+   reaches the rule's errors at the contacts once the two products are inputs, with a response to them that has
+   the rule's signs. The profile of `s2` across a front was not measured for the networks of this round.
+3. **The distillation was a shortcut, not a need**, as far as one run shows. It gave three networks in 300
+   iterations each from the round-5 networks that existed; the run from random weights reaches the same
+   selection score in 550, and is behind every seed on the 71 runs (0.856 against 0.846-0.850).
 4. **Training adds little to the rule, and takes something away.** 0.5-0.6 % on the selection set and 1.0 % on
    the suite, on the contacts and in smooth flow; Toro4 and the shortest single modes are worse than before it,
-   and they are worse in the run from random weights as well.
-5. **Both inputs are needed** (section 5.1), and the gain is in the `s2` channel (section 5.2).
+   and they are worse in the run from random weights as well. Each seed is also behind the distilled network it
+   started from on Toro3, Toro5, CollidingStreams and Lax (section 4.2).
+5. **The moving and the low-Mach contact, RP0 and MovingSod need both inputs** (section 5.1); the slow contact,
+   Lax, Toro5 and Sod have most of their gain with one. The gain is in the `s2` channel (section 5.2).
 
 **Open after round 6**
 - **The gate feedback** at 100 cells per wavelength and cfl 0.1 (1.47-1.51). Next.
-- **What training with the two inputs loses**: Toro4, single modes at 12.5 cells per wavelength and below.
+- **What training loses**: Toro4 and Toro3, single modes at 12.5 cells per wavelength and below. And what the
+  distilled networks lose before it: single modes of 33 to 50 cells per wavelength at Mach 0.05.
 - **A box or a pulse on a Fourier background** is worse than in round 5, in part with the rule alone.
 - Everything open after round 4 (`ROUND4.md`, section 7): Sod and TwoRare 1-3 % worse than S2MAX, low Fourier
-  modes at small cfl, the pressure-feature derivative. CollidingStreams at N = 400 and above is where round 5
-  left it.
+  modes at small cfl, the pressure-feature derivative. CollidingStreams at N = 400 and above is 2 to 4 % behind
+  round 5.
 - **More seeds from random weights**, to know the spread of the recipe without the rule.
 
 **Next step (round 7)**

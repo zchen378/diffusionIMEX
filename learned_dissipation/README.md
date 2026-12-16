@@ -304,17 +304,21 @@ round 3, bit for bit.
   - suite 0.857 (0.854-0.862), round 5: 0.912 (0.907-0.914): 5.6-6.5 % better seed by seed; over the suite and
     the N and cfl sweeps (71 runs) 0.847 against 0.885;
   - the contacts are at 0.680 (round 5: 0.913; round 3: 0.790), RP0 at 0.663 (0.903); ten cases are better than
-    in round 5 for every seed, one is worse (Toro4, 0.893 against 0.854);
+    in round 5 and one is worse (Toro4, 0.893 against 0.854), every seed against every seed of round 5 by more
+    than 0.003;
   - better than S2MAX on 15 of the 21 cases for every seed, better than FRONT on 16; Sod (1.008) and TwoRare
     (1.021) are still worse than S2MAX;
-  - single modes are behind round 5 (0.674 against 0.647 over the 45 cells of the resolution table), and the
-    failing cell at 100 cells per wavelength and cfl 0.1 is still there (1.47-1.51).
+  - single modes are behind round 5 (0.674 against 0.647 over the 45 cells of the resolution table, three
+    quarters of the loss at 12.5 cells per wavelength and below), and the failing cell at 100 cells per
+    wavelength and cfl 0.1 is still there (1.47-1.51).
 * **How the networks were made:** one network per seed was fitted by regression (`learned/distil_front.py`) to
   a round-5 network with the rule `0.6 x10 - 0.35 x11` added to its `s2 / (1 - x0^2)`, which gives 0.865 on the
-  suite, and then trained for 300 iterations. A run from random weights (one seed) finds the grading by itself:
-  the same selection score (0.8547), 0.860 on the suite. Without the two inputs round 5 did not find it.
-* **What the inputs do:** with both set to zero the networks are round-5 networks; the gain needs both, and it is
-  in the `s2` channel.
+  suite, and then trained for 300 iterations (the selected checkpoints are at iterations 150, 250 and 250). A run
+  from random weights (one seed) reaches the contact gain by itself: the same selection score (0.8547), 0.860 on
+  the suite. Without the two inputs round 5 did not.
+* **What the inputs do:** with both set to zero the networks are round-5 networks. The moving and the low-Mach
+  contact, RP0 and MovingSod need both; the slow contact, Lax, Toro5 and Sod have most of their gain with one.
+  The gain is in the `s2` channel.
 * **Not done:** the gate (round 7); the regularisation of the pressure-feature derivative.
 
 ## Layout
