@@ -28,6 +28,9 @@ Network dose (SPEC2 section 3): z = mlp(x) with 3 outputs; m_h = clamp(m_lo + z0
 box is invalid.  Opts2.clamp_grad = 'pass' gives
 the three clamps the straight-through-inside derivative of twin.clamp_pass (training only; forward identical).
 A network whose last layer is zero with output biases (-0.5, -0.5, 0) is the opt dose (with mu_const = 0).
+Resolution gate (SPEC2 section 10; Opts2.gate8, gate8win, gate8lo; gate_scale): the outputs z are scaled by a gate
+from x8 (or its window mean), z = 0 where it is closed, so that the dose there is the opt dose; no derivative through
+the gate.  run()'s info also has sum_g8 and gate_closed.
 
 Agreement with the C++: the same operations in the same order (op by op without FMA contraction bitwise; under jit
 XLA may contract a*b+c into an FMA, 1-ulp differences), the pressure solves exact where the C++ uses GMRES to its
@@ -111,6 +114,9 @@ class Opts2:
     m_fac: float = 1.0            # dose=opt: m_h = m_fac nu^3/3
     opt_c: float = 1.0            # dose=opt: s2 = 1 + opt_c nu^2; dose=net: the centre of s2
     box: bool = True
+    gate8: float = 0.0            # dose=net with x8 (SPEC2 section 10): the outputs scaled by min(1, x8g / gate8)
+    gate8win: int = 0             # with gate8 > 0: x8g is the mean of x8 over the faces within gate8win faces
+    gate8lo: float = 0.0          # with gate8 > 0: the dead zone, clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1)
     fct: bool = True
     fct_relax: float = 0.25       # kappa
     fct_relax_ratio: float = 0.5  # sigma
@@ -141,6 +147,18 @@ class Opts2:
             raise ValueError(f"dose {self.dose!r}: one of {DOSES}")
         if self.dose == "net" and not self.box:
             raise ValueError("the network dose is always inside the box (box=True)")
+        if not (math.isfinite(float(self.gate8)) and float(self.gate8) >= 0.0):
+            raise ValueError(f"gate8 must be finite and >= 0 (got {self.gate8!r})")
+        if float(self.gate8) > 0.0 and self.dose != "net":
+            raise ValueError("gate8 scales the outputs of dose=net (a network with x8: 9, 10 or 12 inputs)")
+        if isinstance(self.gate8win, bool) or not isinstance(self.gate8win, int) or self.gate8win < 0:
+            raise ValueError(f"gate8win must be an integer >= 0 (got {self.gate8win!r})")
+        if self.gate8win > 0 and not float(self.gate8) > 0.0:
+            raise ValueError("gate8win is the window of the gate (gate8 > 0)")
+        if not (math.isfinite(float(self.gate8lo)) and float(self.gate8lo) >= 0.0):
+            raise ValueError(f"gate8lo must be finite and >= 0 (got {self.gate8lo!r})")
+        if float(self.gate8lo) > 0.0 and not (float(self.gate8) > 0.0 and float(self.gate8lo) < float(self.gate8)):
+            raise ValueError("gate8lo is the dead zone of the gate: 0 <= gate8lo < gate8 (gate8 > 0)")
         if not (self.fct_relax >= 0.0 and math.isfinite(self.fct_relax)):
             raise ValueError("fct_relax must be finite and >= 0")
         if self.fct_relax > 0.0 and not self.fct:
@@ -217,6 +235,13 @@ def opts_from_keys(keys):
             f["startup"] = int(kv.pop(k))
         elif k == "pnewton":
             f["pos_newton"] = int(kv.pop(k))
+        elif k in ("gate8", "gate8lo"):                 # SPEC2 section 10
+            f[k] = T1._strtod(k, kv.pop(k))
+        elif k == "gate8win":
+            v = T1._strtod(k, kv.pop(k))
+            if not (v >= 0.0 and v <= 1e6 and v == math.floor(v)):
+                raise ValueError(f"gate8win must be an integer >= 0 (got {v!r})")
+            f[k] = int(v)
     weights = kv.pop("weights", None)
     over = {}
     for k in ("cfl", "T"):
@@ -266,14 +291,32 @@ def _plain_clamp(z, lo, hi):
     return jnp.minimum(hi, jnp.maximum(lo, z))
 
 
-def face_dose(nu, x, params, opts, dv):
+def gate_scale(x8, N, bc, opts):
+    """SPEC2 section 10: the gate's scale per face (length N + 1) from the resolution feature x8 of the faces:
+    min(1, x8g / gate8), or with the dead zone clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1), where x8g is x8 or,
+    with gate8win = W > 0, its window mean (twin.gate_window_mean, as ldo2::gate_window_mean). No derivative (as the
+    gate of twin.py). None without the gate (gate8 = 0)."""
+    if not float(opts.gate8) > 0.0:
+        return None
+    x8g = lax.stop_gradient(x8)
+    if int(opts.gate8win) > 0:
+        x8g = T1.gate_window_mean(x8g, N, bc, int(opts.gate8win))
+    if float(opts.gate8lo) > 0.0:
+        return jnp.minimum(1.0, jnp.maximum(0.0, (x8g - float(opts.gate8lo))
+                                            / (float(opts.gate8) - float(opts.gate8lo))))
+    return jnp.minimum(1.0, x8g / float(opts.gate8))
+
+
+def face_dose(nu, x, params, opts, dv, g8=None):
     """(m_h, mu_l, s2, clamped, invalid) per face (SPEC2 section 3).  dv = (m_const, mu_const, s2_const, m_fac,
-    opt_c) as dynamic scalars."""
+    opt_c) as dynamic scalars; g8: the gate's scale per face (SPEC2 section 10; None: no gate)."""
     m_const, mu_const, s2_const, m_fac, opt_c = dv
     m_lo, m_hi, mu_hi, valid = box_lookup(nu)
     one, zero = jnp.ones_like(nu), jnp.zeros_like(nu)
     if opts.dose == "net":
         z = mlp(x, params)
+        if g8 is not None:   # the outputs scaled by the gate; a closed gate (g8 = 0) uses none of them
+            z = jnp.where(g8[:, None] > 0.0, g8[:, None] * z, 0.0)
         cl = clamp_pass if opts.clamp_grad == "pass" else _plain_clamp
         m = cl(m_lo + z[:, 0], m_lo, m_hi)
         mu = cl(nu * z[:, 1], zero, mu_hi)
@@ -319,7 +362,12 @@ def advective_div(rho, q, E, lam, lamf, eps, dx, grid, opts, params, dv, want=No
             x = features(rc, uc, pc, lam, ix, n_feat)
             if opts.feat_grad == "frozen":
                 x = lax.stop_gradient(x)
-    m, mu, s2, clamped, invalid = face_dose(nu, x, params, opts, dv)
+    g8 = None
+    if opts.dose == "net" and float(opts.gate8) > 0.0:   # SPEC2 section 10
+        if x is None or x.shape[1] < 9:
+            raise ValueError("gate8 needs a network with x8, its argument (9, 10 or 12 inputs)")
+        g8 = gate_scale(x[:, 8], N, grid.bc, opts)
+    m, mu, s2, clamped, invalid = face_dose(nu, x, params, opts, dv, g8)
     cb = 0.25 - s2 / 12.0
     cd = 0.5 * smax * m * (-0.25)
     cm = 0.5 * mu / lam
@@ -398,7 +446,8 @@ def advective_div(rho, q, E, lam, lamf, eps, dx, grid, opts, params, dv, want=No
         Fr, Fm, FE = fr, fm, fe
         alpha = jnp.ones_like(fr)
     if want is not None:
-        info.update(nu=nu, m=m, mu=mu, s2=s2, alpha=alpha, clamped=jnp.sum(clamped), invalid=jnp.sum(invalid))
+        info.update(nu=nu, m=m, mu=mu, s2=s2, alpha=alpha, clamped=jnp.sum(clamped), invalid=jnp.sum(invalid),
+                    g8=jnp.ones_like(nu) if g8 is None else g8)
         if want == "diag":
             info["feats"] = x
     return (Fr[1:] - Fr[:-1]) / dx, (Fm[1:] - Fm[:-1]) / dx, (FE[1:] - FE[:-1]) / dx, info
@@ -521,6 +570,7 @@ def _step(S, dt, consts, params, dv, grid, opts, want=None):
               clamped=sum(i["clamped"] for i in infos), invalid=sum(i["invalid"] for i in infos),
               sum_m=sum(jnp.sum(i["m"]) for i in infos), sum_mu=sum(jnp.sum(i["mu"]) for i in infos),
               sum_s2=sum(jnp.sum(i["s2"]) for i in infos), sum_alpha=sum(jnp.sum(i["alpha"]) for i in infos),
+              sum_g8=sum(jnp.sum(i["g8"]) for i in infos), gate_closed=sum(jnp.sum(i["g8"] == 0.0) for i in infos),
               min_alpha=functools.reduce(jnp.minimum, [jnp.min(i["alpha"]) for i in infos]),
               max_nu=functools.reduce(jnp.maximum, [jnp.max(i["nu"]) for i in infos]),
               fct_viol=functools.reduce(jnp.maximum, [i.get("fct_viol", jnp.float64(0.0)) for i in infos]),

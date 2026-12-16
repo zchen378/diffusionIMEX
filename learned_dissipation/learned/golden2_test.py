@@ -155,6 +155,11 @@ def case_list(nets):
     add("smooth net r8s3", "smooth", 64, ["dose=net"], nets["r8s3"])
     add("rpcontact net r10s4", "rpcontact", 200, ["dose=net"], nets["r10s4"])
     add("toro3 net r12s2", "toro3", 200, ["dose=net"], nets["r12s2"])
+    # the resolution gate (SPEC2 section 10): window and dead zone, the gate of the face itself, a periodic window
+    add("sod net r12s1 gate", "sod", 200, ["dose=net", "gate8=0.4", "gate8win=8", "gate8lo=0.15"], nets["r12s1"])
+    add("smooth net r10s4 gate", "smooth", 64, ["dose=net", "gate8=0.4"], nets["r10s4"])
+    add("colliding net r12s2 gate", "colliding", 400, ["dose=net", "gate8=0.3", "gate8win=4", "gate8lo=0.1"],
+        nets["r12s2"])
     return C
 
 
@@ -350,7 +355,8 @@ def teacher_forcing(c, d):
     nu_d = jnp.asarray(D[:, 1])
     X_d = jnp.asarray(D[:, kDUMP:]) if D.shape[1] > kDUMP else None
     with cpp_arithmetic():
-        m, mu, s2, _, _ = T2.face_dose(nu_d, X_d, params, key, dv)
+        g8 = T2.gate_scale(X_d[:, 8], su.grid.N, su.grid.bc, key) if float(key.gate8) > 0.0 else None
+        m, mu, s2, _, _ = T2.face_dose(nu_d, X_d, params, key, dv, g8)
     dose_mis = int(sum(np.sum(~same_bits(np.asarray(a), D[:, j])) for j, a in ((2, m), (3, mu), (4, s2))))
     # the last stage of the last step from the C++'s own explicit stage state (dumpstate=), op by op and jitted
     rho_e, q_e, E_e = (jnp.asarray(v) for v in d["dump_state"])
@@ -485,6 +491,10 @@ def part3():
         S_rol, t_rol, k_rol = roll(None, S0, su.consts)
         p0 = T2.init_params(n_in=12, seed=5)
         S_zero, n_zero, _ = T2.run(S0, su, dataclasses.replace(T2.BASE, dose="net"), p0)
+        # a random network under a gate closed at every face (x8 <= 1 < gate8lo; SPEC2 section 10) == opt
+        p_rand = T2.as_params(netio.init_random((12, 16, 16, 3), seed=9, gain=0.5))
+        S_cl, n_cl, info_cl = T2.run(S0, su, dataclasses.replace(T2.BASE, dose="net", gate8=2.0, gate8lo=1.5,
+                                                                  gate8win=8), p_rand)
         roll_net = T2.make_rollout(su.grid, dataclasses.replace(T2.BASE, dose="net"), n_run + 3)
         S_zr, t_zr, k_zr = roll_net(p0, S0, su.consts)
         d_rol = max(relmax(a, b) for a, b in zip(S_rol, S_run))
@@ -493,12 +503,15 @@ def part3():
                  zero_net_rollout_vs_opt_rollout=d_zr,
                  rollout_ok=bool(d_rol <= tol and int(k_rol) == n_run and abs(float(t_rol) - info["t"]) <= 1e-12),
                  zero_net_eq_opt=bool(bitwise(S_zero, S_run) and n_zero == n_run),
-                 zero_net_rollout_ok=bool(d_zr <= tol and int(k_zr) == n_run))
-        r["passed"] = r["rollout_ok"] and r["zero_net_eq_opt"] and r["zero_net_rollout_ok"]
+                 zero_net_rollout_ok=bool(d_zr <= tol and int(k_zr) == n_run),
+                 closed_gate_eq_opt=bool(bitwise(S_cl, S_run) and n_cl == n_run
+                                         and info_cl["gate_closed"] == info_cl["faces"]))
+        r["passed"] = r["rollout_ok"] and r["zero_net_eq_opt"] and r["zero_net_rollout_ok"] and r["closed_gate_eq_opt"]
         rows.append(r)
         print(f"  {test} N={N} ({n_run} steps, spread {spread:.1e}): rollout vs run {d_rol:.1e} (steps {int(k_rol)}), "
               f"zero network == opt in run() {r['zero_net_eq_opt']}, zero-network rollout vs opt rollout {d_zr:.1e} "
-              f"(tol {tol:.0e})  {'PASS' if r['passed'] else 'FAIL'}")
+              f"(tol {tol:.0e}), random network under a closed gate == opt in run() {r['closed_gate_eq_opt']}  "
+              f"{'PASS' if r['passed'] else 'FAIL'}")
     res["rollout"] = rows
     # batched rollout == single rollouts (two Riemann problems of the same grid, different data and cfl)
     probs = [T2.init_test("rp", 100, rL=1.0, uL=0.5, pL=1.0, rR=0.3, uR=0.1, pR=0.2),
@@ -525,12 +538,15 @@ def part3():
 # ------------------------------------------------------------------------------------------------------------------
 RP_FLOORS = dict(rL=1.0, uL=-1.0, pL=0.4, rR=0.8, uR=1.2, pR=0.3)
 GRAD_CASES = (   # label, test, N, overrides, steps (None: full T + 2), (sizes, seed) of netio.init_random (gain 0.5)
+                 # [, Opts2 fields]
     ("sod 30 steps", "sod", 64, {}, 30, ((8, 16, 16, 3), 11)),
     ("sod 30 steps", "sod", 64, {}, 30, ((12, 16, 16, 3), 13)),
     ("smooth 20 steps", "smooth", 32, {"cfl": 0.9}, 20, ((8, 16, 16, 3), 11)),
     ("smooth 20 steps", "smooth", 32, {"cfl": 0.9}, 20, ((12, 16, 16, 3), 13)),
     ("rp floors full T", "rp", 64, RP_FLOORS, None, ((8, 16, 16, 3), 17)),   # floors final pressures (checked)
     ("rp floors full T", "rp", 64, RP_FLOORS, None, ((12, 16, 16, 3), 13)),
+    # with the resolution gate (SPEC2 section 10; options of Opts2)
+    ("sod 30 steps gate", "sod", 64, {}, 30, ((12, 16, 16, 3), 13), dict(gate8=0.4, gate8win=8, gate8lo=0.15)),
 )
 TOL_REV = 1e-12    # reverse mode against jvp, both op by op
 
@@ -549,10 +565,11 @@ def part4(n_dir=3, hs=(1e-3, 1e-4, 1e-5, 1e-6)):
           f"reverse mode against jvp op by op <= {TOL_REV:g}; spread = |jvp jitted - jvp op by op| / |jvp|; jitted "
           f"jvp against central differences <= max({TOL_GRAD:g}, {CHAOS_FACTOR:g} spread) with 8 inputs (12 inputs: "
           f"reported, x8..x11 carry no derivative); the gradient finite op by op and, jitted, with the default pad ==")
-    for label, test, N, over, n_steps, (sizes, seed) in GRAD_CASES:
+    for case in GRAD_CASES:
+        label, test, N, over, n_steps, (sizes, seed) = case[:6]
         S0, su = T2.init_test(test, N, **over)
         if True:
-            opts = dataclasses.replace(T2.BASE, dose="net", fct_grad_delta=1e-10)
+            opts = dataclasses.replace(T2.BASE, dose="net", fct_grad_delta=1e-10, **(case[6] if len(case) > 6 else {}))
             p0 = T2.as_params(netio.init_random(sizes, seed=seed, gain=0.5))
             _, n_run, info = T2.run(S0, su, opts, p0)
             floored = int(info["pos_floored_final"])

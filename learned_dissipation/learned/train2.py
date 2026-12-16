@@ -21,6 +21,8 @@ What differs from train.py:
   level). OPT2 is the lower corner of the box in m_h and mu_l: those two channels can only add dissipation; s2 moves
   both ways in [1, 2]. With clamp_grad='pass' a clamped output still receives the part of the gradient that moves it
   back inside (twin.clamp_pass);
+- with --gate8 > 0 (and --gate8win, --gate8lo) the network's outputs are scaled by the resolution gate of SPEC2
+  section 10: where it is closed the dose is OPT2's and the problem contributes no gradient;
 - the loss of a problem is the sum of its window errors over that of OPT2 on the same problem (es_base), and the
   checkpoint is chosen by the geometric mean over a selection set (train.SELECTION_SETS, run to the final time with
   twin2.run at --sel-N cells) of L1(rho) / L1(rho) of OPT2;
@@ -195,6 +197,9 @@ def main():
     ap.add_argument("--init-from", default=None, help="start from these weights (netio format, 3 outputs)")
     ap.add_argument("--init-margin", type=float, default=0.0,
                     help="output biases (-margin, -margin, 0) of the initial network (still OPT2's dose)")
+    ap.add_argument("--gate8", type=float, default=0.0, help="the resolution gate (SPEC2 section 10; 0: none)")
+    ap.add_argument("--gate8win", type=int, default=0, help="the gate's window (faces on each side)")
+    ap.add_argument("--gate8lo", type=float, default=0.0, help="the gate's dead zone")
     ap.add_argument("--overwrite", action="store_true", help="replace the run in --out")
     args = ap.parse_args()
     n_dev = len(jax.devices())
@@ -208,9 +213,14 @@ def main():
                      (args.iters < 0 or args.seed < 0, "--iters and --seed must be >= 0"),
                      (not (math.isfinite(args.lr) and args.lr >= 0.0), "--lr must be finite and >= 0"),
                      (not (math.isfinite(args.init_margin) and args.init_margin >= 0.0), "--init-margin must be >= 0"),
-                     (args.init_from is not None and args.init_margin != 0.0, "--init-margin is for a fresh network")):
+                     (args.init_from is not None and args.init_margin != 0.0, "--init-margin is for a fresh network"),
+                     (args.gate8 > 0.0 and args.features < 9, "--gate8 needs x8, its argument (--features 9, 10 or 12)")):
         if bad:
             ap.error(msg)
+    try:
+        opts_net = dataclasses.replace(OPTS_NET, gate8=args.gate8, gate8win=args.gate8win, gate8lo=args.gate8lo)
+    except ValueError as e:
+        ap.error(str(e))
     if os.path.exists(os.path.join(args.out, "config.json")) and not args.overwrite:
         ap.error(f"--out {args.out} holds a run (config.json): replace it with --overwrite or choose another")
     layers0 = None
@@ -235,7 +245,7 @@ def main():
     buckets = [b for b in BUCKETS if b.name in args.buckets.split(",")]
     bsize = {b.name: TR.bucket_size(b, args.batch, n_dev) for b in buckets}
     cfg = dict(vars(args), n_dev=n_dev, buckets=[dataclasses.asdict(b) for b in buckets],
-               opts_net=dataclasses.asdict(OPTS_NET), opts_base=dataclasses.asdict(OPTS_OPT),
+               opts_net=dataclasses.asdict(opts_net), opts_base=dataclasses.asdict(OPTS_OPT),
                sizes=[args.features] + list(HIDDEN) + [T2.N_OUT], slow_problems=dict(p=SLOW, cfl=list(TR.SLOW_CFL)),
                data_round=DATA_ROUND, code=code_fingerprint())
     with open(os.path.join(args.out, "config.json"), "w") as f:
@@ -255,8 +265,8 @@ def main():
                                                           slow=SLOW), n_dev)
         vals[b.name], dropped_v = baseline(b, TR.make_pool(b, n_val, 1000 * args.seed + 10 * i + 2, DATA_ROUND,
                                                            slow=SLOW), n_dev)
-        steps[b.name] = make_train_step(b, n_dev, OPTS_NET)
-        fwds[b.name] = make_forward(b, OPTS_NET, n_dev)
+        steps[b.name] = make_train_step(b, n_dev, opts_net)
+        fwds[b.name] = make_forward(b, opts_net, n_dev)
         emit(dict(event="pool", bucket=b.name, n=len(pools[b.name]["cfl"]), dropped=dropped,
                   n_val=len(vals[b.name]["cfl"]), dropped_val=dropped_v, time=round(time.time() - t0, 1)))
         if len(pools[b.name]["cfl"]) < bsize[b.name] or not len(vals[b.name]["cfl"]):
@@ -282,7 +292,7 @@ def main():
 
     def set_score(role):
         probs, base = sel[role]
-        e = selection_errors(probs, OPTS_NET, T2.as_params(TR.to_numpy(params)))   # one device (twin2.run)
+        e = selection_errors(probs, opts_net, T2.as_params(TR.to_numpy(params)))   # one device (twin2.run)
         return float(np.exp(np.mean(np.log(e / base)))), e / base
 
     def validate(it):

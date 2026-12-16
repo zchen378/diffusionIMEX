@@ -218,12 +218,12 @@ without `jacobi` the largest relative residual is 8.4e-10 and the error equals t
 ## 6. Driver (`main_ldo1d <test> <N> ldo2 [key=value ...]`) and diagnostics
 
 Keys: `slope=minmod|flux`, `dose=host|mec|const|opt|net` (default `host` with `minmod`, `opt` with `flux`), `m=`,
-`mu=`, `s2=`, `mfac=`, `optc=`, `box=0|1`, `weights=<file>`, `fct=0|1`, `fctrelax=`, `fctratio=`, `relfloor=`, the
-pressure keys `ce= jacobi= warm= picard= pos= prelax= peps= ptheta= pm0= pnewton=`, `startup=<n>`, `dump=<file>`,
-`dumpstate=<file>`, `trace=<file>`, and the common keys (`cfl=`, `T=`, `closure=`, `gtol=`, ...). The keys of method
-`ldo` (`a= cev= evmax= p2cap= mguard= map2= map3= map4= gate8= gate8lo= gate8win= floornu= floorw= floordu= s2f= sdose=
-s2opt= gateopt= optwin=`) are refused with `ldo2`, and `slope= m= mu= mfac= optc= box= relfloor= dumpstate=` with the
-other methods.
+`mu=`, `s2=`, `mfac=`, `optc=`, `box=0|1`, `weights=<file>`, the gate `gate8= gate8win= gate8lo=` (section 10; also
+keys of method `ldo`), `fct=0|1`, `fctrelax=`, `fctratio=`, `relfloor=`, the pressure keys `ce= jacobi= warm= picard=
+pos= prelax= peps= ptheta= pm0= pnewton=`, `startup=<n>`, `dump=<file>`, `dumpstate=<file>`, `trace=<file>`, and the
+common keys (`cfl=`, `T=`, `closure=`, `gtol=`, ...). The other keys of method `ldo` (`a= cev= evmax= p2cap= mguard=
+map2= map3= map4= floornu= floorw= floordu= s2f= sdose= s2opt= gateopt= optwin=`) are refused with `ldo2`, and
+`slope= m= mu= mfac= optc= box= relfloor= dumpstate=` with the other methods.
 
 Output file: the header of 20 doubles of `main_ldo1d` (SPEC.md section 8) with, for `ldo2`, `diag[0]` = fraction of
 limited faces (`alpha < 1`), `diag[3]` = mean `m_h`, `diag[4]` = pressure-floor clips, `diag[5]` = `fct_viol`,
@@ -253,7 +253,13 @@ of `3 + 4N` doubles `steps t dt rho[N] q[N] E[N] p[N]` (the last record has `dt 
    independent numpy evaluation, 1e-12) and lie in the box; the periodic runs conserve to 1e-12.
 5. The features of one step of length 1e-12 against an independent numpy implementation of SPEC.md section 2 on the
    initial state (1e-8: they are those of the last stage), and `nu` against `smax dt/dx` (as a velocity, 1e-9).
-6. The refused configurations of sections 3-6 exit with status 2.
+6. The refused configurations of sections 3-6 and 10 exit with status 2.
+7. The resolution gate (section 10): random networks with 9, 10 and 12 inputs under a gate closed at every face
+   (`gate8=2 gate8lo=1.5`; `x8 <= 1`) bit-identical to `dose=opt` on Sod, RP0, smooth, DoubleRare123 and blast, with
+   and without the window; under open gates (the gate of the face; the window `W = 8`; the window with the dead zone
+   0.15; `gate8=0.3 gate8win=3 gate8lo=0.1`) on Sod, Toro 3, the colliding streams and smooth advection, the dumped
+   `(m_h, mu_l, s2)` equal the mapping of section 3 applied to the outputs scaled by the gate from the dumped `x8`
+   (an independent numpy window mean; 1e-12), lie in the box, and the periodic runs conserve to 1e-12.
 
 `bands/tests/test_bands_second_order_flux.cpp`: the header against its tables (the node values and their
 construction rule, the 507 lookups of `second_order_flux_lookup_checks.json`) and `max |G| <= 1` at 7500 points of
@@ -261,8 +267,8 @@ the interpolated box. `learned/golden2_test.py`: the C++ against the twin (secti
 
 ## 8. JAX twin (`learned/twin2.py`) and golden test (`learned/golden2_test.py`)
 
-The twin implements `ldo2` with `slope=flux`, `ce=1` and `picard=3`: the doses of section 3, `box`, `fct`,
-`fctrelax`, `fctratio`, `relfloor`, `startup`, `acoustic_dt` and the pressure keys `pos`, `prelax`, `peps`,
+The twin implements `ldo2` with `slope=flux`, `ce=1` and `picard=3`: the doses of section 3, `box`, the gate of
+section 10, `fct`, `fctrelax`, `fctratio`, `relfloor`, `startup`, `acoustic_dt` and the pressure keys `pos`, `prelax`, `peps`,
 `ptheta`, `pm0`, `pnewton` (`opts_from_keys` maps the driver keys to `Opts2` and refuses the others). It takes from
 `learned/twin.py` the state, the test setups of `main_ldo1d` (`init_test`), the face features (SPEC.md section 2),
 the network (`mlp`) and the pressure update of the first-order operator (SPEC.md sections 4 and 11), called with the
@@ -348,8 +354,44 @@ section 11). Measured with the C++ (base keys, `dose=opt`): DoubleRare123 (`dblr
 also floors 887 final pressures. The twin on the same problem with `(uL, uR) = (-2.0, 2.2), (-2.2, 2.5), (-2.4, 2.7),
 (-2.6, 2.9), (-2.8, 3.1)` (the last: exact star pressure 4.3e-6): 1510, 1925, 2379, 3186 and 3599 floored final
 pressures. A random 12-input network (16, 16 hidden units, seed 13, gain 0.5) floors none on these six Riemann
-problems (on the last, over the faces and steps: mean `m_h` 0.45, mean `mu_l` 0.23, mean `s2` 1.62). Random 8-input networks (16, 16 hidden units, gain 0.5; seeds 13,
-17, 19) floor 0 to 9 on `uL = -1, uR = 1.2` and 34 to 884 on `(-1.3, 1.5), (-1.6, 1.8), (-2.0, 2.2), (-2.8, 3.1)`;
-seed 11 floors 4140 on the last. Such flows are in the training data (`expand` in train.py) and in the
-selection sets (`expand_vac76`); their gradients are approximate or, with many floored cells, not informative
-(section 8), which the per-problem gradient clipping of train.py bounds.
+problems (on the last, over the faces and steps: mean `m_h` 0.45, mean `mu_l` 0.23, mean `s2` 1.62). Random 8-input
+networks (16, 16 hidden units, gain 0.5; seeds 13, 17, 19) floor 0 to 9 on `uL = -1, uR = 1.2` and 34 to 884 on
+`(-1.3, 1.5), (-1.6, 1.8), (-2.0, 2.2), (-2.8, 3.1)`; seed 11 floors 4140 on the last. Such flows are in the training
+data (`expand` in train.py) and in the selection sets (`expand_vac76`); their gradients are approximate or, with many
+floored cells, not informative (section 8), which the per-problem gradient clipping of train.py bounds.
+
+## 10. Resolution gate of the network dose (`gate8=`, `gate8win=`, `gate8lo=`)
+
+Why. Two training runs of `learned/train2.py` without a gate (60 iterations from OPT2's dose, output biases
+`(0, 0, 0)` and `(-0.05, -0.05, 0)`) made the error of the periodic problems worse than OPT2's while the Riemann
+problems stayed near OPT2's: the mean error ratio to OPT2 on the validation problems of the bucket `per200` was 2.58
+after 10 iterations and 17.8 after 20 (157.5 with the biases -0.05), and on the selection problem `wave_M0.05` (one
+wavelength of a density wave advected at Mach number 0.05) 12.8 and 101 (1096). OPT2 is accurate on resolved smooth flow (the suite's smooth advection, N = 100,
+cfl 0.95: L1(rho) 5.4e-4 against 3.2e-2 for `host2`), so small changes of the dose there change the ratio a lot. The
+gate of the first-order operator (SPEC.md sections 15 and 19) holds the dose at its control where the density is
+resolved; here the control is OPT2.
+
+Definition (dose `net` with a network with `x8`: 9, 10 or 12 inputs; `Params::gate8 > 0`). Per face of a stage, `x8`
+is the resolution feature of SPEC.md section 2 (`ldo1d::face_resolution` of the density of the explicit stage state
+floored at `RHO_MIN`; the network's input `x8` of the face). The gate's argument `x8g` is `x8` of the face
+(`gate8win=0`) or, with `gate8win = W > 0`, the mean of `x8` over the faces within `W` faces (`ldo2::gate_window_mean`,
+as `ldo1d` in SPEC.md section 19: periodic, face indices modulo `N`, face `N` is face 0; otherwise the faces `0..N` of
+the domain; the sum pairs the faces `f-k` and `f+k`). The scale is
+
+    g8 = min(1, x8g / gate8)                                          gate8lo = 0
+    g8 = min(1, max(0, (x8g - gate8lo) / (gate8 - gate8lo)))          0 < gate8lo < gate8 (the dead zone)
+
+and the network's outputs enter the mapping of section 3 as `z_k <- g8 z_k` where `g8 > 0` and `z_k <- 0` where
+`g8 = 0` (the closed gate). With a closed gate the dose is `(m_lo, 0, 1 + optc nu^2)`, that of `dose=opt` with `mu = 0`
+and `mfac <= 1` (section 3) bit for bit: `m_lo + 0 = m_lo`, `nu 0 = +0`, `(1 + optc nu^2) + 0 = 1 + optc nu^2`. `x8`
+of a single mode with `m` cells per wavelength (SPEC.md section 2): 0.401 at `m = 25`, 0.201 at 50, 0.0015 at 100.
+
+Refused (status 2): `gate8` negative or not finite; `gate8 > 0` without `dose=net` and a network with `x8`;
+`gate8win` negative or not an integer; `gate8win > 0` without `gate8 > 0`; `gate8lo` negative or not finite;
+`gate8lo > 0` unless `gate8 > 0` and `gate8lo < gate8`. Diagnostics: `Stats::sum_g8` (the scale summed over the faces;
+1 per face without the gate) and `Stats::gate_closed` (faces with `g8 = 0`); with `gate8 > 0` the driver prints
+`gate: mean g8=..., closed ...` (fractions of all faces of all stages and steps).
+
+Twin: `Opts2.gate8`, `gate8win`, `gate8lo`; `twin2.gate_scale` (the window mean of `twin.gate_window_mean`). The gate
+carries no derivative (`x8` under `stop_gradient`, as in twin.py): the gradient flows through `g8 z`, not through
+`g8`.

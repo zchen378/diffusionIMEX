@@ -145,6 +145,8 @@
 //       box=0|1         clamp the dose of the face into the coupled-safe box of bands/bands_second_order_flux.hpp
 //                       (default 1; dose=net needs box=1)
 //       weights=<file>  dose=net: a network with 8, 9, 10 or 12 inputs and 3 outputs (SPEC2 section 3)
+//       gate8=, gate8win=, gate8lo=   dose=net with x8 (9, 10 or 12 inputs): the resolution gate of SPEC2 section 10,
+//                       as with method ldo (the outputs z scaled by the gate; closed: the dose of dose=opt); default 0
 //       fct=0|1         stage-wise FCT on density against the first-order Rusanov flux (flux form; default 1)
 //       fctrelax=, fctratio=, relfloor=   FCT bounds at smooth extrema: kappa (default 0.25 with fct=1), sigma
 //                       (default 0.5) and the relative floor theta (default 0.5 with kappa > 0) (SPEC2 section 4)
@@ -201,8 +203,8 @@ int main(int argc, char** argv)
     static const std::set<std::string> keys_ldo2 = {"slope", "m", "mu", "mfac", "optc", "box", "relfloor",
                                                     "dumpstate"};
     static const std::set<std::string> keys_ldo1 = {
-        "a", "cev", "evmax", "p2cap", "mguard", "map2", "map3", "map4", "gate8", "gate8lo", "gate8win", "floornu",
-        "floorw", "floordu", "s2f", "sdose", "s2opt", "gateopt", "optwin"};
+        "a", "cev", "evmax", "p2cap", "mguard", "map2", "map3", "map4", "floornu", "floorw", "floordu", "s2f", "sdose",
+        "s2opt", "gateopt", "optwin"};
     for (const auto& kvp : kv) {
         if (keys_ldo2.count(kvp.first) && method != "ldo2") {
             std::fprintf(stderr, "%s= is a key of method ldo2\n", kvp.first.c_str()); return 2; }
@@ -409,6 +411,14 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "ldo2: pnewton must be an integer >= 1\n"); return 2; }
         P.startup = (int)startup;
         P.base.pos_newton = (int)pnewton;
+        if (!(num("gate8", 0.0, P.gate8) && num("gate8lo", 0.0, P.gate8lo))) return 2;   // SPEC2 section 10
+        if (kv.count("gate8win")) {
+            double w = 0.0;
+            if (!num("gate8win", 0.0, w)) return 2;
+            if (!(w >= 0.0 && w <= 1e6 && w == std::floor(w))) {
+                std::fprintf(stderr, "ldo2: gate8win must be an integer >= 0\n"); return 2; }
+            P.gate8win = (int)w;
+        }
         ldo1d::Net net;
         if (P.dose == ldo2::Dose::net) {
             if (!kv.count("weights")) { std::fprintf(stderr, "dose=net needs weights=<file>\n"); return 2; }
@@ -463,6 +473,8 @@ int main(int argc, char** argv)
                     cx.st.sum_m / nfc, cx.st.sum_mu / nfc, cx.st.sum_s2 / nfc, cx.st.sum_alpha / nfc,
                     cx.st.limited / nfc, cx.st.min_alpha, cx.st.fct_viol, cx.st.clamped / nfc, cx.st.invalid,
                     cx.st.max_nu, cx.st.rho_clamp, cx.st.relax_cells);
+        if (P.gate8 > 0.0)
+            std::printf("gate: mean g8=%.4f, closed %.4f\n", cx.st.sum_g8 / nfc, cx.st.gate_closed / nfc);
         if (cx.c1.st.solves)
             std::printf("pressure solves: %ld, capped %ld, worst relative residual %.1e, p-floor clips %ld\n",
                         cx.c1.st.solves, cx.c1.st.capped, cx.c1.st.max_relres, cx.c1.st.clip_p);

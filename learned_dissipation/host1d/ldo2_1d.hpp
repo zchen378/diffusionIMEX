@@ -23,6 +23,10 @@
 // nu^3/3 at the nodes and more between them), net (a network of the face features x0..x{n-1} of the stage state, ldo1d::face_features, with three
 // outputs z:
 //   m_h = clamp(m_lo + z0, m_lo, m_hi), mu_l = clamp(nu z1, 0, mu_hi), s2 = clamp(1 + opt_c nu^2 + z2, 1, 2)).
+// Gate of the net dose (Params::gate8, gate8win, gate8lo; SPEC2 section 10): the outputs z scaled by
+//   g8 = min(1, x8g / gate8) or, with the dead zone, clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1), where x8g is
+//   the resolution feature x8 of the face or its mean over the faces within gate8win faces (as ldo1d, learned/SPEC.md
+//   sections 15 and 19); with a closed gate (g8 = 0) z = 0 and the dose is OPT2's (m_lo, 0, 1 + opt_c nu^2).
 // FCT (Params::fct; SPEC2 section 4): per stage, Zalesak's limiter on density between this flux and the first-order
 // Rusanov flux of the cell values, bounds from the stage state and its low-order forward-Euler update over dt/2 (the
 // SSP2(3,3,2) density update is a convex combination of such substeps), relaxed at smooth extrema as ldo1d (learned/
@@ -79,11 +83,17 @@ struct Params {
     double fct_relax_floor = 0.0;  // theta: a relaxed lower bound stays >= theta times the unrelaxed one
     int startup = 5;           // first steps with the acoustic CFL (upstream run2)
     const ldo1d::Net* net = nullptr;   // Dose::net: 8, 9, 10 or 12 inputs, 3 outputs (not owned)
+    double gate8 = 0.0;        // Dose::net with x8 (9, 10 or 12 inputs; SPEC2 section 10): the outputs are scaled by
+                               // min(1, x8g / gate8); 0: no gate
+    int gate8win = 0;          // with gate8 > 0: x8g is the mean of x8 over the faces within gate8win faces (0: x8)
+    double gate8lo = 0.0;      // with gate8 > 0: the dead zone, scale clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1)
 };
 
 struct Stats {
     long faces = 0, limited = 0, clamped = 0, invalid = 0;
     double sum_m = 0.0, sum_mu = 0.0, sum_s2 = 0.0, sum_alpha = 0.0;
+    double sum_g8 = 0.0;       // the gate's scale summed over the faces (1 at every face without the gate)
+    long gate_closed = 0;      // faces with a closed gate (g8 = 0)
     double fct_viol = 0.0, min_alpha = 1.0, max_nu = 0.0;
     long rho_clamp = 0;        // stage densities raised to RHO_MIN
     long relax_cells = 0;      // cells whose FCT bound was relaxed (summed over stages)
@@ -123,6 +133,17 @@ inline void check_config(const Params& P) {
             throw std::invalid_argument("ldo2: dose=net needs a network with 8, 9, 10 or 12 inputs and 3 outputs");
         if (!P.box) throw std::invalid_argument("ldo2: the network dose is always inside the box (box=1)");
     }
+    if (!(P.gate8 >= 0.0 && std::isfinite(P.gate8))) throw std::invalid_argument("ldo2: gate8 must be finite and >= 0");
+    if (P.gate8 > 0.0 && !(P.dose == Dose::net && P.net && P.net->n_in >= ldo1d::kFeatures9))
+        throw std::invalid_argument("ldo2: gate8 scales the outputs of dose=net with x8, its argument (9, 10 or 12 "
+                                    "inputs)");
+    if (P.gate8win < 0) throw std::invalid_argument("ldo2: gate8win must be >= 0");
+    if (P.gate8win > 0 && !(P.gate8 > 0.0))
+        throw std::invalid_argument("ldo2: gate8win is the window of the gate (gate8 > 0)");
+    if (!(P.gate8lo >= 0.0 && std::isfinite(P.gate8lo)))
+        throw std::invalid_argument("ldo2: gate8lo must be finite and >= 0");
+    if (P.gate8lo > 0.0 && !(P.gate8 > 0.0 && P.gate8lo < P.gate8))
+        throw std::invalid_argument("ldo2: gate8lo is the dead zone of the gate: 0 <= gate8lo < gate8 (gate8 > 0)");
     if (P.base.host.closure == Closure::mk && P.slope == Slope::flux)
         throw std::invalid_argument("ldo2: the flux form needs the DK closure");
     if (!(P.fct_relax >= 0.0 && std::isfinite(P.fct_relax)))
@@ -139,8 +160,9 @@ inline void check_config(const Params& P) {
     if (P.startup < 0) throw std::invalid_argument("ldo2: startup must be >= 0");
 }
 
-// (m_h, mu_l, s2) of a flux-form face from the dose (SPEC2 section 3). x: the face features (Dose::net).
-inline void face_dose(const Params& P, double nu, const double* x, double& m_h, double& mu_l, double& s2,
+// (m_h, mu_l, s2) of a flux-form face from the dose (SPEC2 section 3). x: the face features (Dose::net); g8: the
+// gate's scale of the face (SPEC2 section 10; 1 without the gate).
+inline void face_dose(const Params& P, double nu, const double* x, double g8, double& m_h, double& mu_l, double& s2,
                       bool& clamped, bool& invalid)
 {
     clamped = invalid = false;
@@ -152,6 +174,8 @@ inline void face_dose(const Params& P, double nu, const double* x, double& m_h, 
     else {   // Dose::net
         double z[kOutputs];
         P.net->eval(x, z);
+        // the outputs scaled by the gate; a closed gate (g8 = 0) uses none of them (z = +0: OPT2's dose bit for bit)
+        if (g8 < 1.0) for (double& v : z) v = (g8 > 0.0) ? g8 * v : 0.0;
         if (!bx.valid) { m_h = 1.0; mu_l = 0.0; s2 = ldo::bands2f::S2_LO; invalid = true; return; }
         m_h = std::min(std::max(bx.m_lo + z[0], bx.m_lo), bx.m_hi);
         mu_l = std::min(std::max(nu * z[1], 0.0), bx.mu_hi);
@@ -167,6 +191,33 @@ inline void face_dose(const Params& P, double nu, const double* x, double& m_h, 
     clamped = (m_h != m0 || mu_l != mu0 || s2 != s0);
 }
 
+// The argument of the gate with gate8win = W > 0 (SPEC2 section 10; ldo1d, learned/SPEC.md section 19): per face, the
+// mean of x8f over the faces within W faces of it (periodic: face indices modulo N, face N is face 0; otherwise the
+// faces 0..N of the domain). The sum pairs the faces f-k and f+k in the order of ldo1d (mirror symmetric bit for bit).
+inline Vec gate_window_mean(const Vec& x8f, int N, BC bc, int W)
+{
+    Vec x8w(N + 1);
+    const bool per = (bc == BC::periodic);
+    for (int f = 0; f <= N; ++f) {
+        double sum = x8f[f];
+        int cnt = 1;
+        for (int k = 1; k <= W; ++k) {
+            double xl = 0.0, xr = 0.0;
+            if (per) {
+                xl = x8f[(((f - k) % N) + N) % N];
+                xr = x8f[(f + k) % N];
+                cnt += 2;
+            } else {
+                if (f - k >= 0) { xl = x8f[f - k]; ++cnt; }
+                if (f + k <= N) { xr = x8f[f + k]; ++cnt; }
+            }
+            sum += xl + xr;
+        }
+        x8w[f] = sum / cnt;
+    }
+    return x8w;
+}
+
 // Advective divergence of a stage. (rho, q, E): the explicit stage state; adt = a_ss dt; dt_full: the step;
 // dts: the forward-Euler substep of the density for the FCT bounds (dt/2).
 inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Params& P, double adt, double dt_full,
@@ -179,7 +230,7 @@ inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Para
     const double lam = dt_full / H.dx;
     Dr.assign(N, 0.0); Dq.assign(N, 0.0); DE.assign(N, 0.0);
     Vec Fr(N + 1), Fm(N + 1), FE(N + 1);
-    Vec dm(N + 1, 1.0), dmu(N + 1, 0.0), ds2(N + 1, 0.0), dnu(N + 1, 0.0), alpha(N + 1, 1.0);
+    Vec dm(N + 1, 1.0), dmu(N + 1, 0.0), ds2(N + 1, 0.0), dnu(N + 1, 0.0), alpha(N + 1, 1.0), dg8(N + 1, 1.0);
     const int nf = n_features(P);
     const bool want_dump = cx.want_dump && last;
     std::vector<double> feats(want_dump ? (size_t)(N + 1) * nf : 0);
@@ -251,6 +302,18 @@ inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Para
             }
         }
         Ext rc{rcv, N, H.bc}, uc{ucv, N, H.bc}, pc{pcv, N, H.bc};
+        // SPEC2 section 10: the gate's scale per face, from x8 of the stage state (the feature x8 of the face, or its
+        // window mean)
+        const bool gated = P.dose == Dose::net && P.gate8 > 0.0;
+        if (gated) {
+            Vec x8f(N + 1);
+            for (int f = 0; f <= N; ++f) x8f[f] = ldo1d::face_resolution(rc, f);
+            const Vec x8g = (P.gate8win > 0) ? gate_window_mean(x8f, N, H.bc, P.gate8win) : x8f;
+            const double den = P.gate8 - P.gate8lo;
+            for (int f = 0; f <= N; ++f)
+                dg8[f] = (P.gate8lo > 0.0) ? std::min(1.0, std::max(0.0, (x8g[f] - P.gate8lo) / den))
+                                           : std::min(1.0, x8g[f] / P.gate8);
+        }
         Vec Ar, Am, AE;
         if (P.fct) { Ar.assign(N + 1, 0.0); Am.assign(N + 1, 0.0); AE.assign(N + 1, 0.0); }
         for (int f = 0; f <= N; ++f) {
@@ -269,7 +332,7 @@ inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Para
             if (nf > 0) ldo1d::face_features(rc, uc, pc, f, lam, nu, x, nf);
             double m_h, mu_l, s2;
             bool clamped, invalid;
-            face_dose(P, nu, x, m_h, mu_l, s2, clamped, invalid);
+            face_dose(P, nu, x, dg8[f], m_h, mu_l, s2, clamped, invalid);
             if (clamped) cx.st.clamped++;
             if (invalid) cx.st.invalid++;
             const double cb = 0.25 - s2 / 12.0, cd = 0.5 * smax * m_h * (-0.25), cm = 0.5 * mu_l / lam;
@@ -353,6 +416,8 @@ inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Para
     for (int f = 0; f <= N; ++f) {
         cx.st.faces++;
         cx.st.sum_m += dm[f]; cx.st.sum_mu += dmu[f]; cx.st.sum_s2 += ds2[f]; cx.st.sum_alpha += alpha[f];
+        cx.st.sum_g8 += dg8[f];
+        if (dg8[f] == 0.0) cx.st.gate_closed++;
         if (alpha[f] < 1.0) cx.st.limited++;
         cx.st.min_alpha = std::min(cx.st.min_alpha, alpha[f]);
         cx.st.max_nu = std::max(cx.st.max_nu, dnu[f]);

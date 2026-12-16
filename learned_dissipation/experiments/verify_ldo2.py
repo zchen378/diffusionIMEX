@@ -24,6 +24,13 @@
    the explicit state of the last stage, which differs from the initial state by O(1e-12)), and the dumped nu with
    smax dt/dx (as a velocity: |nu - nu_spec| dx/dt <= 1e-9 max(1, max |u|)).
 6. The refused configurations exit with status 2.
+7. The resolution gate (SPEC2 section 10): random networks (12, 10 and 9 inputs) under a gate closed at every face
+   (gate8=2 gate8lo=1.5, x8 <= 1) are bit-identical to dose=opt on Sod, RP0, smooth, DoubleRare123 and blast, with and
+   without the window; under open gates (the gate of the face, the window, the window with the dead zone; Sod, Toro
+   3, colliding streams, smooth) the dumped (m_h, mu_l, s2) equal the mapping of SPEC2 section 3 applied to the
+   network's outputs scaled by the gate computed from the dumped x8 with an independent numpy window mean (1e-12),
+   lie in the box, the periodic runs conserve to 1e-12, and the driver's gate line reports the mean scale of the
+   faces.
 
     --parts 2,4     run only some of the parts (default: all)
 """
@@ -114,8 +121,10 @@ def conserved(d, tol=1e-12):
     return bool(np.all(rel < tol)), float(rel.max())
 
 
-def net_mapping(x, nu, layers, optc=1.0):
+def net_mapping(x, nu, layers, optc=1.0, g8=None):
     z = netio.forward(x, layers)
+    if g8 is not None:   # SPEC2 section 10: the outputs scaled by the gate (none of them where it is closed)
+        z = np.where(g8[:, None] > 0.0, g8[:, None] * z, 0.0)
     out = np.empty((len(nu), 3))
     for i, v in enumerate(nu):
         b = lookup(float(v))
@@ -127,6 +136,36 @@ def net_mapping(x, nu, layers, optc=1.0):
         out[i, 1] = min(max(v * z[i, 1], 0.0), mu_hi)
         out[i, 2] = min(max(1.0 + optc * v * v + z[i, 2], 1.0), 2.0)
     return out
+
+
+def window_mean(x8, periodic, W):
+    """The gate's argument with gate8win = W (SPEC2 section 10), written independently of the C++: per face f of
+    0..N, the mean of x8 over the faces f-W..f+W (periodic: indices modulo N, the face itself included once;
+    otherwise only the faces 0..N)."""
+    N = len(x8) - 1
+    out = np.empty(N + 1)
+    for f in range(N + 1):
+        if periodic:
+            vals = [x8[f]] + [x8[(f + k) % N] for k in range(-W, W + 1) if k != 0]
+        else:
+            vals = [x8[g] for g in range(max(0, f - W), min(N, f + W) + 1)]
+        out[f] = np.sum(vals) / len(vals)
+    return out
+
+
+def gate_scale(x8, periodic, gate8, W=0, lo=0.0):
+    x8g = window_mean(x8, periodic, W) if W > 0 else x8
+    if lo > 0.0:
+        return np.clip((x8g - lo) / (gate8 - lo), 0.0, 1.0)
+    return np.minimum(1.0, x8g / gate8)
+
+
+def gate_line(stdout):
+    """(mean g8, closed fraction) from the driver's 'gate:' line, or None."""
+    for line in stdout.splitlines():
+        if line.startswith("gate:"):
+            return float(line.split("g8=")[1].split(",")[0]), float(line.split("closed ")[1])
+    return None
 
 
 def in_box(rec):
@@ -155,7 +194,7 @@ BASE_CASES = [(t, 200, []) for t in ("sod", "lax", "toro3", "toro4", "toro5", "t
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--parts", default="1,2,3,4,5,6")
+    ap.add_argument("--parts", default="1,2,3,4,5,6,7")
     parts = {int(p) for p in ap.parse_args().parts.split(",")}
     build()
     os.makedirs(S.RUNS, exist_ok=True)
@@ -291,6 +330,15 @@ def main():
                ("host2", ["relfloor=0.5"]), ("ldo2", ["slope=flux", "dose=net", f"weights={wbad}"]),
                ("ldo", [f"dumpstate={os.path.join(S.RUNS, 'v2_x.bin')}"]),
                ("host2", [f"dumpstate={os.path.join(S.RUNS, 'v2_x.bin')}"])]
+    netk = ["slope=flux", "dose=net", f"weights={wzero}"]
+    w8 = nets[2][2]   # 8 inputs: no x8
+    refused += [("ldo2", ["slope=flux", "dose=net", f"weights={w8}", "gate8=0.4"]),     # SPEC2 section 10
+                ("ldo2", ["slope=flux", "dose=opt", "gate8=0.4"]), ("ldo2", ["slope=minmod", "gate8=0.4"]),
+                ("ldo2", netk + ["gate8=-0.1"]), ("ldo2", netk + ["gate8=nan"]), ("ldo2", netk + ["gate8=inf"]),
+                ("ldo2", netk + ["gate8win=8"]), ("ldo2", netk + ["gate8=0.4", "gate8win=-1"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8win=1.5"]), ("ldo2", netk + ["gate8lo=0.1"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8lo=0.4"]), ("ldo2", netk + ["gate8=0.4", "gate8lo=-0.1"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8lo=nan"]), ("ldo2", netk + ["gate8=0.4x"])]
     if os.path.exists(w2):
         refused.append(("ldo2", ["slope=flux", "dose=net", f"weights={w2}"]))   # 2 outputs (round 8)
     for method, opts in (refused if 6 in parts else []):
@@ -298,6 +346,60 @@ def main():
                            capture_output=True, text=True)
         msg = (p.stderr.strip().splitlines() or [""])[-1][:110]
         check(p.returncode == 2, f"{method} {' '.join(o.split('/')[-1] for o in opts):38s} -> {p.returncode}: {msg}")
+
+    print("7. the resolution gate (SPEC2 section 10)")
+    gnets = []
+    for seed, sizes in ((11, (12, 16, 16, 3)), (12, (10, 16, 3)), (13, (9, 32, 32, 3))):
+        lay = netio.init_random(sizes, seed=seed)
+        w = os.path.join(S.BUILD, f"v2_net_gate{sizes[0]}_{seed}.txt")
+        netio.save(w, lay)
+        gnets.append((seed, sizes[0], w, lay))
+    closed = ["gate8=2", "gate8lo=1.5"]
+    for test, N, o in ((("sod", 200, []), ("rpcontact", 200, []), ("smooth", 100, []), ("dblrare", 200, []),
+                        ("blast", 100, [])) if 7 in parts else []):
+        a, ta, _ = run(test, N, "ldo2", o + BASE, "opt")
+        for seed, n_in, w, lay in gnets:
+            for win in ("0", "8"):
+                opts = o + [x for x in BASE if x != "dose=opt"] + ["dose=net", f"weights={w}"] + closed \
+                    + [f"gate8win={win}"]
+                b, tb, _ = run(test, N, "ldo2", opts, "gate0")
+                if a is None or b is None:
+                    check(False, f"{test} closed gate: run failed ({(ta if a is None else tb).strip()[:120]})")
+                    continue
+                gl = gate_line(tb)
+                check(np.array_equal(a["raw"][20:], b["raw"][20:]) and a["steps"] == b["steps"]
+                      and gl is not None and gl[1] == 1.0,
+                      f"{test:11s} N={N:3d} {n_in:2d} inputs W={win}: closed gate == opt (steps {a['steps']}, "
+                      f"gate line {gl})")
+    gates = (("face", 0.4, 0, 0.0), ("window", 0.4, 8, 0.0), ("window+dead zone", 0.4, 8, 0.15),
+             ("window 3 + dead zone", 0.3, 3, 0.1))
+    for seed, n_in, w, lay in (gnets if 7 in parts else []):
+        for test, N, o in (("sod", 200, []), ("toro3", 200, []), ("colliding", 200, []), ("smooth", 100, [])):
+            for gname, g, W, lo in gates:
+                opts = o + [x for x in BASE if x != "dose=opt"] + ["dose=net", f"weights={w}", f"gate8={g}",
+                                                                    f"gate8win={W}", f"gate8lo={lo}"]
+                d, txt, rec = run(test, N, "ldo2", opts, "gate", dump=True)
+                lab = f"seed {seed} ({n_in:2d} inputs) {test:10s} {gname:20s}"
+                if d is None:
+                    check(False, f"{lab}: run failed ({txt.strip()[:160]})")
+                    continue
+                x = rec[:, KDUMP:KDUMP + n_in]
+                g8 = gate_scale(x[:, 8], test in PERIODIC, g, W, lo)
+                ref = net_mapping(x, rec[:, 1], lay, g8=g8)
+                err = float(np.max(np.abs(rec[:, 2:5] - ref) / np.maximum(1.0, np.abs(ref))))
+                nb = in_box(rec)
+                fin = bool(np.all(np.isfinite(d["rho"])))
+                gl = gate_line(txt)
+                ok = fin and err < 1e-12 and nb == 0 and d["fct_viol"] < 1e-12 and gl is not None \
+                    and 0.0 <= gl[0] <= 1.0
+                msg = (f"{lab} mapping error {err:.1e} outside the box {nb} fct_viol={d['fct_viol']:.1e} "
+                       f"gate mean {gl[0] if gl else float('nan'):.3f} closed {gl[1] if gl else float('nan'):.3f} "
+                       f"(last stage: closed {np.mean(g8 == 0.0):.3f})")
+                if test in PERIODIC:
+                    c, worst = conserved(d)
+                    ok = ok and c
+                    msg += f" conservation {worst:.1e}"
+                check(ok, msg)
 
     print(f"\n{'ALL PASS' if not fails else f'{len(fails)} FAILED'}")
     for f in fails:
