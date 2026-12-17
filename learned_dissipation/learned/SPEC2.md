@@ -397,14 +397,14 @@ floored cells, not informative (section 8), which the per-problem gradient clipp
 
 ## 10. Resolution gate of the network dose (`gate8=`, `gate8win=`, `gate8lo=`)
 
-Why. Two training runs of `learned/train2.py` without a gate (60 iterations from OPT2's dose, output biases
-`(0, 0, 0)` and `(-0.05, -0.05, 0)`) made the error of the periodic problems worse than OPT2's while the Riemann
-problems stayed near OPT2's: the mean error ratio to OPT2 on the validation problems of the bucket `per200` was 2.58
-after 10 iterations and 17.8 after 20 (157.5 with the biases -0.05), and on the selection problem `wave_M0.05` (one
-wavelength of a density wave advected at Mach number 0.05) 12.8 and 101 (1096). OPT2 is accurate on resolved
-smooth flow (the suite's smooth advection, N = 100, cfl 0.95: L1(rho) 5.4e-4 against 3.2e-2 for `host2`), so small
-changes of the dose there change the ratio a lot. The gate of the first-order operator (SPEC.md sections 15 and 19)
-holds the dose at its control where the density is resolved; here the control is OPT2.
+Why. Two training runs of `learned/train2.py` without a gate (from OPT2's dose, output biases `(0, 0, 0)` and
+`(-0.05, -0.05, 0)`; set for 60 iterations, stopped after 24) made the error of the periodic problems worse than
+OPT2's while the Riemann problems stayed near OPT2's: the mean error ratio to OPT2 on the validation problems of the
+bucket `per200` was 2.58 after 10 iterations and 17.8 after 20 (157.5 with the biases -0.05), and on the selection
+problem `wave_M0.05` (one wavelength of a density wave advected at Mach number 0.05) 12.8 and 101 (1096). OPT2 is
+accurate on resolved smooth flow (the suite's smooth advection, N = 100, cfl 0.95: L1(rho) 5.4e-4 against 3.2e-2 for
+`host2`), so small changes of the dose there change the ratio a lot. The gate of the first-order operator (SPEC.md
+sections 15 and 19) holds the dose at its control where the density is resolved; here the control is OPT2.
 
 Definition (dose `net` with a network with `x8`: 9, 10 or 12 inputs; `Params::gate8 > 0`). Per face of a stage, `x8`
 is the resolution feature of SPEC.md section 2 (`ldo1d::face_resolution` of the density of the explicit stage state

@@ -422,8 +422,9 @@ number `nu`, that keeps the linearised coupled IMEX step stable for `s2` in [1, 
 (bounds relaxed at smooth extrema), the faces next to cells whose pressure is at the positivity threshold take the
 first-order flux (`pfs=2`, below), and the pressure stage is the first-order operator's host fix with positivity
 (`ce=1 warm=1 picard=3 pos=1 prelax=1`). The non-learned control is OPT2, `(m_h, mu, s2) = (m_lo(nu), 0, 1 + nu^2)`:
-the lower corner of the box, where `m_h = nu^3/3` and `s2 = 1 + nu^2` cancel the leading dissipative and dispersive
-errors of linear advection. The learned dose (`dose=net`, 3 outputs) moves the three channels inside the box and
+the lower edge of the box in `m_h` and `mu`, with `s2` inside it. `s2 = 1 + nu^2` cancels the leading dispersive error
+of linear advection; `m_h = nu^3/3` would cancel the leading dissipative one, and `m_lo` is at or above it, so OPT2
+keeps a little of that error. The learned dose (`dose=net`, 3 outputs) moves the three channels inside the box and
 starts from OPT2.
 
 Two changes made the dose a continuous function of the state: the box is interpolated linearly between its nodes
@@ -477,24 +478,33 @@ window loss on the twin, 12 inputs, 200 iterations from OPT2's dose, the gate `g
 * **Suite** (C++, 21 cases, L1(rho), geometric means): 0.873, 0.863 and 0.875 of OPT2's error per seed, 0.130,
   0.129 and 0.130 of `host2`'s (OPT2 0.149, MEC2 0.833). By group, relative to OPT2: contacts 0.70 to 0.71, Riemann
   problems 0.87, the colliding pulses and the blast 0.78 to 0.79, smooth advection 0.98 to 1.03.
-* **Case by case:** each seed is more accurate than OPT2 on the same 14 of the 21 cases (RP0 -34 %, the contacts -29
-  to -31 %, Sod -29 to -30 %) and less accurate on 7: the smooth test at N = 100 and 200 (+0.9 to +27.3 %), where the
-  gate is partly open and OPT2 is very accurate, DoubleRare123 (+3.0 to +5.7 %), Toro 3 (+1.8 to +2.9 %), TwoRare
-  (+0.1 to +0.2 %).
+* **Case by case:** each seed is more accurate than OPT2 on the same 14 of the 21 cases (RP0 -34 to -35 %, the
+  contacts -29 to -31 %, Sod -29 to -30 %) and less accurate on 7: the smooth test at N = 100 and 200 (+0.9 to
+  +27.3 %), where the gate is partly open and OPT2 is very accurate, DoubleRare123 (+3.0 to +5.7 %), Toro 3 (+1.8 to
+  +2.9 %), TwoRare (+0.1 to +0.2 %).
 * **Other N and cfl** (the ten Riemann problems at N = 100, 200, 800 and cfl 0.2, 0.8): 0.880 to 0.881 of OPT2's
-  error, better in 38 to 40 of the 50 runs; the gain grows with N on six of the ten problems (RP0: -16 % at N = 100,
-  -46 % at N = 800). Less accurate than `host2` only on Sod at N = 100 and 200 and at cfl 0.2 and 0.8, than MEC2
-  only on Sod (five of its six runs).
+  error, better in 38 to 40 of the 50 runs; the gain increases from N = 100 to 800 on six of the ten problems (RP0:
+  -16 % at N = 100, -46 % at N = 800). Less accurate than `host2` only on Sod at N = 100 and 200 and at cfl 0.2 and
+  0.8, than MEC2 only on Sod (five of its six runs).
 * **Robustness:** every run within the checks, but the networks floor about ten times more final pressures than
   OPT2 in the suite and put more cells under the fail-safe, mostly in the blast.
 * **Held out from the weights, not from the design:** the suite was used neither for training nor for the choice of
-  the checkpoints, but the fail-safe was designed on one of its cases, and checkpoints of the pilot runs were run on
-  it before the gate of the final runs was fixed.
+  the checkpoints, but the base configuration was settled with suite problems among others, the fail-safe was
+  designed on six expansions, among them DoubleRare123 at N = 400 (a suite case) and at N = 200, 800 and cfl 0.8
+  (three of the 50 runs), and checkpoints of the pilot runs were run on the suite before the gate of the final runs
+  was fixed.
+* **After the evaluation** (`learned/PHASE3.md`, section 5): on the smooth test the gate opens only at the flat
+  minima of `2 + sin^4(pi x)`, zeros of order four that `x8` reads as under-resolved waves. With `(kappa r)^2` added
+  to the denominator of `R4` (`r` the density range over the 32 cells around the face; in a scratch copy of the
+  operator, the networks unchanged, `kappa` chosen on the suite), `kappa = 0.03` closes the gate on the whole smooth
+  test, brings the largest loss to OPT2 over the 71 runs from 27.3 % down to 3.5 % and the floored final pressures
+  in the suite down by 65 to 77 %, and costs part of the gain on the contacts and Sod (suite 0.885 to 0.887 of OPT2's
+  error).
 * **Which networks to use:** `learned/weights/phase3/` (`p3s0_it160.txt`, `p3s1_it160.txt`, `p3s2_it200.txt`), with
   the keys of `experiments/verify_ldo2.BASE` without `dose=opt`, then `dose=net weights=<file>` and the gate keys
-  above (`learned/PHASE3.md`, section 6).
-* **Not done:** the smooth losses at N = 100 and 200, the expansions and the pressure floor, Sod at coarse N; an
-  independent check of PHASE3.md; two dimensions.
+  above (`learned/PHASE3.md`, section 7).
+* **Not done:** training under the floor on the gate, the expansions and the pressure floor, Sod at N = 100 and 200
+  and at cfl 0.2 and 0.8; two dimensions.
 
 ## Layout
 
