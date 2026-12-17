@@ -15,7 +15,7 @@ properties that matter are guaranteed by construction rather than by training:
 This directory is a research prototype that follows the review of the MEC paper
 ("Learning dissipation and dispersion: a modified-equation constraint for all-Mach IMEX finite-volume schemes").
 It starts with the 1D first-order host, where everything can be checked exactly (rounds 1-8), then the 1D
-second-order host (phase 3, in progress: the operator, its twin and their tests are done, training has started),
+second-order host (phase 3: the operator, its twin, their tests and three trained networks, `learned/PHASE3.md`),
 before 2D and the multiphase TV-IMEX solver.
 
 ## The operator (first-order host)
@@ -406,7 +406,7 @@ runs as in round 3, bit for bit.
   is S2OPT at every face; the control beyond leading order (7 to 17 % behind the best constant at 25 cells per
   wavelength); the second-order host and two dimensions.
 
-## The operator on the second-order host (phase 3, in progress)
+## The operator on the second-order host (phase 3)
 
 The host is the upstream second-order IMEX scheme (SSP2(3,3,2), MUSCL-minmod Rusanov advection, implicit pressure;
 `host1d/upstream/1d/imex2.hpp`), run by `main_ldo1d` as `host2` and, with the published MEC correction, `mec2`. The
@@ -470,6 +470,32 @@ factor to 0, the first-order Rusanov flux, on the faces within `W` of it, for ev
 accurate in L1(rho) and the geometric mean of the error ratios is 1.0030. DoubleRare123 was used to design the rule,
 so it is not a held-out test of it. The driver's default stays `pfs=-1` (off).
 
+Training and evaluation (`learned/PHASE3.md`). Three seeds of one recipe (`learned/train2.py`: the round-4 data and
+window loss on the twin, 12 inputs, 200 iterations from OPT2's dose, the gate `gate8=0.75 gate8win=8 gate8lo=0.45`,
+`pfs=2`; the checkpoint chosen on a selection set of 17 problems in the twin):
+
+* **Suite** (C++, 21 cases, L1(rho), geometric means): 0.873, 0.863 and 0.875 of OPT2's error per seed, 0.130,
+  0.129 and 0.130 of `host2`'s (OPT2 0.149, MEC2 0.833). By group, relative to OPT2: contacts 0.70 to 0.71, Riemann
+  problems 0.87, the colliding pulses and the blast 0.78 to 0.79, smooth advection 0.98 to 1.03.
+* **Case by case:** each seed is more accurate than OPT2 on the same 14 of the 21 cases (RP0 -34 %, the contacts -29
+  to -31 %, Sod -29 to -30 %) and less accurate on 7: the smooth test at N = 100 and 200 (+0.9 to +27.3 %), where the
+  gate is partly open and OPT2 is very accurate, DoubleRare123 (+3.0 to +5.7 %), Toro 3 (+1.8 to +2.9 %), TwoRare
+  (+0.1 to +0.2 %).
+* **Other N and cfl** (the ten Riemann problems at N = 100, 200, 800 and cfl 0.2, 0.8): 0.880 to 0.881 of OPT2's
+  error, better in 38 to 40 of the 50 runs; the gain grows with N on six of the ten problems (RP0: -16 % at N = 100,
+  -46 % at N = 800). Less accurate than `host2` only on Sod at N = 100 and 200 and at cfl 0.2 and 0.8, than MEC2
+  only on Sod (five of its six runs).
+* **Robustness:** every run within the checks, but the networks floor about ten times more final pressures than
+  OPT2 in the suite and put more cells under the fail-safe, mostly in the blast.
+* **Held out from the weights, not from the design:** the suite was used neither for training nor for the choice of
+  the checkpoints, but the fail-safe was designed on one of its cases, and checkpoints of the pilot runs were run on
+  it before the gate of the final runs was fixed.
+* **Which networks to use:** `learned/weights/phase3/` (`p3s0_it160.txt`, `p3s1_it160.txt`, `p3s2_it200.txt`), with
+  the keys of `experiments/verify_ldo2.BASE` without `dose=opt`, then `dose=net weights=<file>` and the gate keys
+  above (`learned/PHASE3.md`, section 6).
+* **Not done:** the smooth losses at N = 100 and 200, the expansions and the pressure floor, Sod at coarse N; an
+  independent check of PHASE3.md; two dimensions.
+
 ## Layout
 
     bands/FIRST_ORDER.md, SECOND_ORDER.md     derivations, proofs, verification, review notes
@@ -505,6 +531,8 @@ so it is not a held-out test of it. The driver's default stays `pfs=-1` (off).
     learned/golden2_test.py  C++ vs twin2: teacher-forced steps, dumps, whole runs, twin internals, gradients
     learned/train2.py      training on the second-order host (train.py's data, loss and loop on twin2; OPT2 baseline)
     learned/evaluate2.py   C++ suite evaluation on the second-order host: host2, MEC2, host2+P, OPT2 and trained weights
+    learned/PHASE3.md      phase-3 results: training of three networks on the second-order host, their evaluation in
+                           C++, what is held out, how the recipe (gate, fail-safe) was reached
     learned/ROUND1.md      round-1 results, review and round-2 plan
     learned/ROUND2.md      round-2 results: pressure positivity, the exact joint set, training and evaluation
     learned/ROUND3.md      round-3 results: the live level channel, new training data, the FCT relaxation at smooth
@@ -530,6 +558,8 @@ so it is not a held-out test of it. The driver's default stays `pfs=-1` (off).
     learned/weights/round8/  the round-8 checkpoints (the networks of the round, which are round 7's weights, the
                              three trained under the new operator, one later checkpoint), configs and logs of the
                              six runs
+    learned/weights/phase3/  the phase-3 checkpoints (three seeds), configs and logs, and their C++ evaluation
+                             (eval_p3.json, eval_p3.md)
 
 ## How to run
 
@@ -579,7 +609,8 @@ so it is not a held-out test of it. The driver's default stays `pfs=-1` (off).
     python learned_dissipation/experiments/verify_ldo2.py           # phase 3: checks of ldo2
     python learned_dissipation/learned/golden2_test.py              # phase 3: C++ vs twin2
     XLA_FLAGS=--xla_force_host_platform_device_count=4 python learned_dissipation/learned/train2.py \
-        --out learned_dissipation/build/train/p3a [--seed 0] [--iters 400] --sel-alt --save-ckpts
+        --out learned_dissipation/build/train/p3s0 --iters 200 --val-every 20 --save-ckpts --sel-alt \
+        --gate8 0.75 --gate8win 8 --gate8lo 0.45 [--seed 1|2]   # the phase-3 networks, about 30 min each
     python learned_dissipation/learned/evaluate2.py [<weights> ...] [--label NET[,NET2,...]] \
         [--keys gate8=0.75,gate8win=8,gate8lo=0.45] --extra-N 100,200,800 --extra-cfl 0.2,0.8 \
         --out learned_dissipation/build/eval/p3.json --md learned_dissipation/build/eval/p3.md
