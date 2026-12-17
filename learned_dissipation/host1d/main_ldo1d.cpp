@@ -150,6 +150,8 @@
 //       gate8flat=<kappa>, gate8flatw=<K>   with gate8 > 0: the flatness floor of the gate's x8 (SPEC2 section 10),
 //                       (kappa r)^2 added to the denominator of R4, r the range of the density over the cells f-K ..
 //                       f+K-1; kappa finite >= 0, default 0 (off); K in [1, 64], default 16 (only with gate8flat > 0)
+//       gate8flatmono=0|1   with gate8flat > 0: 1 scales the floor by 1 - ramp(x9), none where the density is
+//                       monotone over the x9 window (SPEC2 section 10); default 0
 //       fct=0|1         stage-wise FCT on density against the first-order Rusanov flux (flux form; default 1)
 //       fctrelax=, fctratio=, relfloor=   FCT bounds at smooth extrema: kappa (default 0.25 with fct=1), sigma
 //                       (default 0.5) and the relative floor theta (default 0.5 with kappa > 0) (SPEC2 section 4)
@@ -200,7 +202,7 @@ int main(int argc, char** argv)
         "gmaxit",
         "grestart", "gtol", "jacobi", "k", "mguard", "out", "p2cap", "pL", "pR", "peps", "picard", "pm0", "pnewton",
         "map2", "map3", "map4", "gate8", "gate8lo", "gate8win", "floornu", "floorw", "floordu", "pos", "prelax",
-        "gate8flat", "gate8flatw",
+        "gate8flat", "gate8flatw", "gate8flatmono",
         "ptheta", "s2f", "rL", "rR", "s2", "startup", "trace", "u0", "uL", "uR", "var", "warm", "weights", "x0",
         "fctrelax", "fctratio", "sdose", "s2opt", "gateopt", "optwin",
         "slope", "m", "mu", "mfac", "optc", "box", "relfloor", "pfs", "pfsk"};
@@ -208,7 +210,8 @@ int main(int argc, char** argv)
         if (!known.count(kvp.first)) { std::fprintf(stderr, "unknown key %s\n", kvp.first.c_str()); return 2; }
     // the keys of one operator are refused with the other (a key that would otherwise be ignored)
     static const std::set<std::string> keys_ldo2 = {"slope", "m", "mu", "mfac", "optc", "box", "relfloor",
-                                                    "dumpstate", "pfs", "pfsk", "gate8flat", "gate8flatw"};
+                                                    "dumpstate", "pfs", "pfsk", "gate8flat", "gate8flatw",
+                                                    "gate8flatmono"};
     static const std::set<std::string> keys_ldo1 = {
         "a", "cev", "evmax", "p2cap", "mguard", "map2", "map3", "map4", "floornu", "floorw", "floordu", "s2f", "sdose",
         "s2opt", "gateopt", "optwin"};
@@ -433,6 +436,12 @@ int main(int argc, char** argv)
             if (!(w >= 1.0 && w <= 1e6 && w == std::floor(w))) {
                 std::fprintf(stderr, "ldo2: gate8flatw must be an integer >= 1\n"); return 2; }
             P.gate8flatw = (int)w;
+        }
+        if (kv.count("gate8flatmono")) {
+            double w = 0.0;
+            if (!num("gate8flatmono", 0.0, w)) return 2;
+            if (!(w == 0.0 || w == 1.0)) { std::fprintf(stderr, "ldo2: gate8flatmono must be 0 or 1\n"); return 2; }
+            P.gate8flatmono = (int)w;
         }
         if (kv.count("pfs")) {   // SPEC2 section 11
             double w = 0.0;

@@ -30,10 +30,12 @@ status 0 iff every check passes.
    GMRES error of the two earlier pressure solves, amplified in the same way (1.9e-10 in s2 on Sod with net r12s1;
    changing the twin's state before the step by at most one ulp per value moved its dumped m_h by up to 1.6e-8, s2 by
    1.8e-9, the features by up to 8.9e-9 (x8) and the FCT factor of a face by 1).
-   Five cases run the network under the resolution gate (SPEC2 section 10): a window with a dead zone, the face's
-   own x8, a window of 4 with a dead zone, and two with the flatness floor (gate8flat; Sod with the range over the
-   default 32 cells, the periodic smooth wave with the range over 8); the dose check (a) then includes the gate (with
-   the floor, the gate's x8 from the C++'s explicit stage state, dumpstate=, since the dump holds the network's x8).
+   Seven cases run the network under the resolution gate (SPEC2 section 10): a window with a dead zone, the face's
+   own x8, a window of 4 with a dead zone, two with the flatness floor (gate8flat; Sod with the range over the
+   default 32 cells, the periodic smooth wave with the range over 8) and two with the floor faded on monotone windows
+   (gate8flatmono=1; Sod, and the colliding streams under the gate of phase 3); the dose check (a) then includes the
+   gate (with the floor, the gate's x8 from the C++'s explicit stage state, dumpstate=, since the dump holds the
+   network's x8).
    Every case runs the positivity fail-safe pfs=2 of the base configuration (SPEC2 section 11) except smooth fct0 and
    dblrare nopfs (pfs=-1); four cases exercise it: DoubleRare123 with pfs=-1, with the window 0 and threshold 3 p_eps,
    with the least dissipative corner of the box (dose=const m=0 s2=2), and a periodic expansion at the boundary with a
@@ -182,6 +184,12 @@ def case_list(nets):
         ["dose=net", "gate8=0.4", "gate8win=8", "gate8lo=0.15", "gate8flat=0.03"], nets["r12s1"])
     add("smooth net r10s4 gate flat", "smooth", 64, ["dose=net", "gate8=0.4", "gate8flat=0.01", "gate8flatw=4"],
         nets["r10s4"])
+    # the floor faded on monotone windows (gate8flatmono=1): Sod (the floor of each face from x9) and the colliding
+    # streams with the gate of phase 3
+    add("sod net r12s1 gate flat mono", "sod", 200,
+        ["dose=net", "gate8=0.4", "gate8win=8", "gate8lo=0.15", "gate8flat=0.03", "gate8flatmono=1"], nets["r12s1"])
+    add("colliding net r12s2 gate flat mono", "colliding", 400,
+        ["dose=net", "gate8=0.75", "gate8win=8", "gate8lo=0.45", "gate8flat=0.03", "gate8flatmono=1"], nets["r12s2"])
     # the positivity fail-safe (SPEC2 section 11): without it, the window 0 with threshold 3 p_eps, the least
     # dissipative corner of the box, a periodic expansion with a network and the window 3 (the times put cells at the
     # threshold into the last stage, the stage of the dump)
@@ -388,8 +396,8 @@ def teacher_forcing(c, d):
     with cpp_arithmetic():
         g8 = None
         if float(key.gate8) > 0.0:   # with the flatness floor the gate's x8 is not the dumped (network's) x8
-            x8 = (T2.gate_resolution(jnp.maximum(rho_e, T2.RHO_MIN), T2.T1._indices(N, bc), N, bc,
-                                     float(key.gate8flat), int(key.gate8flatw))
+            rc_e, ix_e = jnp.maximum(rho_e, T2.RHO_MIN), T2.T1._indices(N, bc)
+            x8 = (T2.gate_resolution(rc_e, ix_e, N, bc, T2.gate_flat_kappa(rc_e, ix_e, key), int(key.gate8flatw))
                   if float(key.gate8flat) > 0.0 else X_d[:, 8])
             g8 = T2.gate_scale(x8, N, bc, key)
         m, mu, s2, _, _ = T2.face_dose(nu_d, X_d, params, key, dv, g8)

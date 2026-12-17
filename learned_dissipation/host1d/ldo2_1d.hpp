@@ -30,6 +30,9 @@
 //   With Params::gate8flat = kappa > 0 the gate's x8 (not the network's input x8) has (kappa r)^2 added to the
 //   denominator of R4, r the range of the density over the cells f-gate8flatw .. f+gate8flatw-1 (the flatness floor:
 //   a flat extremum, where all differences of R4 vanish together, no longer reads as an under-resolved wave).
+//   With Params::gate8flatmono = 1 the floor of face f is kappa (1 - ramp(x9)), ramp the rising edge of the front
+//   mask (learned/SPEC.md section 2): no floor where the density is monotone over the x9 window (a front between two
+//   states and its tails), the full floor where it has an extremum there.
 // FCT (Params::fct; SPEC2 section 4): per stage, Zalesak's limiter on density between this flux and the first-order
 // Rusanov flux of the cell values, bounds from the stage state and its low-order forward-Euler update over dt/2 (the
 // SSP2(3,3,2) density update is a convex combination of such substeps), relaxed at smooth extrema as ldo1d (learned/
@@ -94,6 +97,7 @@ struct Params {
     double gate8lo = 0.0;      // with gate8 > 0: the dead zone, scale clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1)
     double gate8flat = 0.0;    // with gate8 > 0: the flatness floor kappa of the gate's x8 (SPEC2 section 10); 0: off
     int gate8flatw = 16;       // with gate8flat > 0: the range r is over the cells f-gate8flatw .. f+gate8flatw-1
+    int gate8flatmono = 0;     // with gate8flat > 0: 1 scales the floor by 1 - ramp(x9) (none on monotone windows)
     int pfs = -1;              // with fct (SPEC2 section 11): the first-order flux on the faces within pfs faces of a
                                // cell with stage pressure <= pfsk p_eps; -1: off
     double pfsk = 10.0;        // with pfs >= 0: the threshold in units of base.p_eps
@@ -167,6 +171,10 @@ inline void check_config(const Params& P) {
         throw std::invalid_argument("ldo2: gate8flatw must be in [1, " + std::to_string(kGateFlatMax) + "]");
     if (P.gate8flatw != 16 && !(P.gate8flat > 0.0))
         throw std::invalid_argument("ldo2: gate8flatw is the range window of gate8flat (gate8flat > 0)");
+    if (P.gate8flatmono != 0 && P.gate8flatmono != 1)
+        throw std::invalid_argument("ldo2: gate8flatmono must be 0 or 1");
+    if (P.gate8flatmono == 1 && !(P.gate8flat > 0.0))
+        throw std::invalid_argument("ldo2: gate8flatmono scales the flatness floor (gate8flat > 0)");
     if (P.base.host.closure == Closure::mk && P.slope == Slope::flux)
         throw std::invalid_argument("ldo2: the flux form needs the DK closure");
     if (!(P.fct_relax >= 0.0 && std::isfinite(P.fct_relax)))
@@ -237,6 +245,18 @@ inline double gate_resolution(const Ext& rc, int f, double kappa, int K)
     den += fl * fl;
     const double R4 = 0.25 * std::sqrt(num / den);
     return (R4 > ldo1d::kX8Floor) ? std::min(1.0, 1.0 + std::log2(R4) / ldo1d::kX8Octaves) : 0.0;
+}
+
+// The flatness floor of face f with gate8flatmono = 1 (SPEC2 section 10): kappa (1 - ramp(x9)), x9 the monotonicity
+// of the density over the window of ldo1d::face_monotonicity and ramp(x9) = clamp(kX10Slope (x9 - kX10Lo), 0, 1), the
+// rising edge of the front mask of x10, x11 (learned/SPEC.md section 2): the full floor where the density has an
+// extremum within the window (x9 <= 0.8), none where it is monotone there (x9 >= 0.9). Mirror symmetric bit for bit,
+// as x9.
+inline double gate_flat_mono(const Ext& rc, int f, double kappa)
+{
+    const double x9 = ldo1d::face_monotonicity(rc, f);
+    const double ramp = std::min(1.0, std::max(0.0, ldo1d::kX10Slope * (x9 - ldo1d::kX10Lo)));
+    return kappa * (1.0 - ramp);
 }
 
 // The argument of the gate with gate8win = W > 0 (SPEC2 section 10; ldo1d, learned/SPEC.md section 19): per face, the
@@ -355,7 +375,10 @@ inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Para
         const bool gated = P.dose == Dose::net && P.gate8 > 0.0;
         if (gated) {
             Vec x8f(N + 1);
-            if (P.gate8flat > 0.0)
+            if (P.gate8flat > 0.0 && P.gate8flatmono == 1)
+                for (int f = 0; f <= N; ++f)
+                    x8f[f] = gate_resolution(rc, f, gate_flat_mono(rc, f, P.gate8flat), P.gate8flatw);
+            else if (P.gate8flat > 0.0)
                 for (int f = 0; f <= N; ++f) x8f[f] = gate_resolution(rc, f, P.gate8flat, P.gate8flatw);
             else
                 for (int f = 0; f <= N; ++f) x8f[f] = ldo1d::face_resolution(rc, f);

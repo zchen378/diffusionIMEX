@@ -233,12 +233,13 @@ driver's default is unchanged, and the numbers of section 11 are with it.
 
 Keys: `slope=minmod|flux`, `dose=host|mec|const|opt|net` (default `host` with `minmod`, `opt` with `flux`), `m=`,
 `mu=`, `s2=`, `mfac=`, `optc=`, `box=0|1`, `weights=<file>`, the gate `gate8= gate8win= gate8lo=` (section 10; also
-keys of method `ldo`) and its flatness floor `gate8flat= gate8flatw=` (section 10), `fct=0|1`, `fctrelax=`,
-`fctratio=`, `relfloor=`, the fail-safe `pfs= pfsk=` (section 11), the pressure keys `ce= jacobi= warm= picard= pos=
-prelax= peps= ptheta= pm0= pnewton=`, `startup=<n>`, `dump=<file>`, `dumpstate=<file>`, `trace=<file>`, and the common
-keys (`cfl=`, `T=`, `closure=`, `gtol=`, ...). The other keys of method `ldo` (`a= cev= evmax= p2cap= mguard= map2=
-map3= map4= floornu= floorw= floordu= s2f= sdose= s2opt= gateopt= optwin=`) are refused with `ldo2`, and `slope= m=
-mu= mfac= optc= box= relfloor= dumpstate= pfs= pfsk= gate8flat= gate8flatw=` with the other methods.
+keys of method `ldo`) and its flatness floor `gate8flat= gate8flatw= gate8flatmono=` (section 10), `fct=0|1`,
+`fctrelax=`, `fctratio=`, `relfloor=`, the fail-safe `pfs= pfsk=` (section 11), the pressure keys `ce= jacobi=
+warm= picard= pos= prelax= peps= ptheta= pm0= pnewton=`, `startup=<n>`, `dump=<file>`, `dumpstate=<file>`,
+`trace=<file>`, and the common keys (`cfl=`, `T=`, `closure=`, `gtol=`, ...). The other keys of method `ldo` (`a=
+cev= evmax= p2cap= mguard= map2= map3= map4= floornu= floorw= floordu= s2f= sdose= s2opt= gateopt= optwin=`) are
+refused with `ldo2`, and `slope= m= mu= mfac= optc= box= relfloor= dumpstate= pfs= pfsk= gate8flat= gate8flatw=
+gate8flatmono=` with the other methods.
 
 Output file: the header of 20 doubles of `main_ldo1d` (SPEC.md section 8) with, for `ldo2`, `diag[0]` = fraction of
 limited faces (`alpha < 1`), `diag[3]` = mean `m_h`, `diag[4]` = pressure-floor clips, `diag[5]` = `fct_viol`,
@@ -281,7 +282,11 @@ of `3 + 4N` doubles `steps t dt rho[N] q[N] E[N] p[N]` (the last record has `dt 
    N = 200) and the runs bit-identical to `dose=opt`; under open gates with the floor (the window with the dead zone
    and `kappa = 0.03`; the face's gate with `kappa = 0.01`, `K = 4`) on Sod, Toro 3, the colliding streams and smooth
    advection, the dumped dose equals the mapping with the gate from an independent numpy `x8` with the floor of the
-   dumped stage state (`dumpstate=`; 1e-12), in the box, conserving on the periodic runs.
+   dumped stage state (`dumpstate=`; 1e-12), in the box, conserving on the periodic runs. The floor faded on
+   monotone windows: `gate8flatmono=0` bit-identical to no key (Sod, smooth; with `gate8flat=0.03`); under open gates
+   with `gate8flat=0.03 gate8flatmono=1` (the window with the dead zone; the gate of phase 3) on the same four
+   problems, the dumped dose equals the mapping with the floor of each face from an independent numpy `x9` of the
+   dumped stage state (1e-12), in the box, conserving on the periodic runs.
 8. The fail-safe (section 11): bit-identical to `pfs=-1` where no cell reaches the threshold (Sod, Lax, Toro 4,
    smooth, contacts, colliding streams, noise; the driver's `pfs:` line counts no cell); on DoubleRare123, the
    expansion `u = -+3` and a periodic expansion at the boundary, with windows 0, 2 and 5 and thresholds 10 and 1
@@ -349,14 +354,16 @@ thousands of final pressures on such expansions (section 9).
 
 `learned/golden2_test.py` (exit status 0 iff every check passes; the details are in its docstring):
 
-1. Teacher forcing on 31 cases, in the base configuration (with `pfs=2`) unless stated: Sod, Toro 3, RP0
+1. Teacher forcing on 33 cases, in the base configuration (with `pfs=2`) unless stated: Sod, Toro 3, RP0
    (`rpcontact`), the contact at `p = 1e5`, DoubleRare123, the smooth wave at cfl 0.95 and 0.4, the colliding streams
    and the blast; the variants `dose=const`, `mfac=2 optc=0.5 mu=0.02`, `box=0`, `fctrelax=0 relfloor=0`,
    `pos=0 prelax=0`, `fct=0 pfs=-1` and `startup=0`; random networks with 8, 10 and 12 inputs on six of these
-   problems, and on five under the gate of section 10 (Sod: `gate8=0.4 gate8win=8 gate8lo=0.15`; the smooth wave:
+   problems, and on seven under the gate of section 10 (Sod: `gate8=0.4 gate8win=8 gate8lo=0.15`; the smooth wave:
    `gate8=0.4`, the face's own `x8`; the colliding streams: `gate8=0.3 gate8win=4 gate8lo=0.1`; with the flatness
-   floor, Sod as before with `gate8flat=0.03` and the smooth wave with `gate8=0.4 gate8flat=0.01 gate8flatw=4`, where
-   the dose check computes the gate's `x8` from `dumpstate=`); four cases on the fail-safe of section 11:
+   floor, Sod as before with `gate8flat=0.03` and the smooth wave with `gate8=0.4 gate8flat=0.01 gate8flatw=4`; with
+   the floor faded on monotone windows, Sod as before with `gate8flat=0.03 gate8flatmono=1` and the colliding streams
+   with the gate of phase 3 and `gate8flat=0.03 gate8flatmono=1`; with the floor the dose check computes the gate's
+   `x8` from `dumpstate=`); four cases on the fail-safe of section 11:
    DoubleRare123 with `pfs=-1`, with `pfs=0 pfsk=3` and with the least dissipative corner of the box
    (`dose=const m=0 s2=2`), and an expansion at the periodic boundary with a 12-input network and `pfs=3` (the last
    three end where the last stage has cells at the threshold, so that the stage check below covers the fail-safe's
@@ -403,7 +410,8 @@ networks (16, 16 hidden units, gain 0.5; seeds 13, 17, 19) floor 0 to 9 on `uL =
 data (`expand` in train.py) and in the selection sets (`expand_vac76`); their gradients are approximate or, with many
 floored cells, not informative (section 8), which the per-problem gradient clipping of train.py bounds.
 
-## 10. Resolution gate of the network dose (`gate8=`, `gate8win=`, `gate8lo=`, `gate8flat=`, `gate8flatw=`)
+## 10. Resolution gate of the network dose (`gate8=`, `gate8win=`, `gate8lo=`, `gate8flat=`, `gate8flatw=`,
+`gate8flatmono=`)
 
 Why. Two training runs of `learned/train2.py` without a gate (from OPT2's dose, output biases `(0, 0, 0)` and
 `(-0.05, -0.05, 0)`; set for 60 iterations, stopped after 24) made the error of the periodic problems worse than
@@ -475,6 +483,37 @@ integer in `[1, 64]` (`ldo2::kGateFlatMax`); `gate8flatw != 16` without `gate8fl
 under `stop_gradient`, read by the gate in place of the network's `x8` (checked once, op by op, against an independent
 numpy evaluation: bit for bit on 64 profiles); the golden test (section 8) checks it against the C++ through the
 dumped dose, and `experiments/verify_ldo2.py` the C++ against the numpy reference (section 7).
+
+### The floor faded on monotone windows (`gate8flatmono=`)
+
+Why. The floor closes the gate on the tails of smeared fronts as well (above). With the phase-3 networks, trained
+without the floor, `kappa = 0.03` halved their gain on Sod and cut those on RP0 and the contacts by a third
+(PHASE3.md, section 5). A front is monotone over a window around it; the flat extrema the floor was made for are not.
+
+Definition (`Params::gate8flatmono = 1`, with `gate8flat = kappa > 0`; `ldo2::gate_flat_mono`). The floor of face `f`
+is
+
+    kappa_f = kappa (1 - ramp(x9)),   ramp(x9) = clamp(10 (x9 - 0.8), 0, 1)
+
+with `x9` the monotonicity of SPEC.md section 2 (`ldo1d::face_monotonicity` of `rho_c`, the cells `f-9..f+8`) and
+`ramp` the rising edge of the front mask of `x10`, `x11` there (`ldo1d::kX10Slope`, `kX10Lo`): the full floor where
+the density has an extremum within the window (`x9 <= 0.8`), none where it is monotone there (`x9 >= 0.9`; then
+`(kappa_f r)^2 = 0` and the gate's `x8` is the network's). `kappa_f` replaces `kappa` in `R4` above (the product
+`kappa (1 - ramp)` first, then `kappa_f r`). Mirror symmetric bit for bit, as `x9`. Cost: 18 more reads per face and
+stage.
+
+Effect, on the profiles above (`kappa = 0.03`, `K = 16`, `W = 8`): the initial profile of the smooth test (N = 100,
+200, 400) has 0, 0 and 7 faces above 0.45 (largest window mean 0.428, 0.448 and 0.453). The 7 are the faces at the
+three minima and next to them: at N = 400 the flat part around a minimum is wider than the window of `x9`, so the
+faces 10 or more cells from the minimum are monotone over it and get no floor (of the faces within 0.12 of a
+minimum, 80 of 95 have none at N = 400, 32 of 47 at N = 200 and 8 of 23 at N = 100), and the window mean of the
+gate averages them with the floored faces at the minimum. The tanh jumps have 21, 32 and 50 faces above 0.45
+(without the floor 21, 32 and 51). Measured on the suite in PHASE3.md, section 6.
+
+Refused (status 2): `gate8flatmono` not 0 or 1; `gate8flatmono=1` without `gate8flat > 0`. Twin:
+`Opts2.gate8flatmono`; `twin2.gate_flat_kappa` (`twin.monotonicity` and the ramp of `twin.front_mask`), under
+`stop_gradient`; checked against the C++ by the golden test through the dumped dose (section 8) and in the C++
+against the numpy reference of `experiments/verify_ldo2.py` (section 7).
 
 ## 11. Positivity fail-safe (`pfs=`, `pfsk=`)
 

@@ -23,9 +23,9 @@ What differs from train.py:
   level). OPT2 is the lower corner of the box in m_h and mu_l: those two channels can only add dissipation; s2 moves
   both ways in [1, 2]. With clamp_grad='pass' a clamped output still receives the part of the gradient that moves it
   back inside (twin.clamp_pass);
-- with --gate8 > 0 (and --gate8win, --gate8lo; --gate8flat, --gate8flatw: the flatness floor of the gate's x8) the
-  network's outputs are scaled by the resolution gate of SPEC2 section 10: where it is closed the dose is OPT2's and
-  the face contributes no gradient;
+- with --gate8 > 0 (and --gate8win, --gate8lo; --gate8flat, --gate8flatw, --gate8flatmono: the flatness floor of
+  the gate's x8) the network's outputs are scaled by the resolution gate of SPEC2 section 10: where it is closed the
+  dose is OPT2's and the face contributes no gradient;
 - the loss of a problem is the sum of its window errors over that of OPT2 on the same problem (es_base), and the
   checkpoint is chosen by the geometric mean over a selection set (train.SELECTION_SETS, run to the final time with
   twin2.run at --sel-N cells) of L1(rho) / L1(rho) of OPT2;
@@ -205,6 +205,8 @@ def main():
     ap.add_argument("--gate8lo", type=float, default=0.0, help="the gate's dead zone")
     ap.add_argument("--gate8flat", type=float, default=0.0, help="the flatness floor kappa of the gate's x8 (0: off)")
     ap.add_argument("--gate8flatw", type=int, default=16, help="the floor's range: the cells within this many faces")
+    ap.add_argument("--gate8flatmono", type=int, default=0, choices=(0, 1),
+                    help="1: no floor where the density is monotone over the x9 window")
     ap.add_argument("--pfs", type=int, default=2, help="the positivity fail-safe's window (SPEC2 section 11; -1: off)")
     ap.add_argument("--pfsk", type=float, default=10.0, help="its threshold in units of p_eps")
     ap.add_argument("--overwrite", action="store_true", help="replace the run in --out")
@@ -226,8 +228,8 @@ def main():
             ap.error(msg)
     try:
         opts_net = dataclasses.replace(OPTS_NET, gate8=args.gate8, gate8win=args.gate8win, gate8lo=args.gate8lo,
-                                       gate8flat=args.gate8flat, gate8flatw=args.gate8flatw, pfs=args.pfs,
-                                       pfsk=args.pfsk)
+                                       gate8flat=args.gate8flat, gate8flatw=args.gate8flatw,
+                                       gate8flatmono=args.gate8flatmono, pfs=args.pfs, pfsk=args.pfsk)
         opts_opt = dataclasses.replace(OPTS_OPT, pfs=args.pfs, pfsk=args.pfsk)
     except ValueError as e:
         ap.error(str(e))

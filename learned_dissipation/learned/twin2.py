@@ -32,7 +32,8 @@ A network whose last layer is zero with output biases (-0.5, -0.5, 0) is the opt
 Resolution gate (SPEC2 section 10; Opts2.gate8, gate8win, gate8lo; gate_scale): the outputs z are scaled by a gate
 from x8 (or its window mean), z = 0 where it is closed, so that the dose there is the opt dose; no derivative through
 the gate.  run()'s info also has sum_g8 and gate_closed.  With Opts2.gate8flat > 0 the gate reads gate_resolution
-(x8 with the flatness floor) in place of the network's input x8.
+(x8 with the flatness floor) in place of the network's input x8; with Opts2.gate8flatmono = 1 the floor of a face is
+gate_flat_kappa (none where the density is monotone over the x9 window).
 Positivity fail-safe (SPEC2 section 11; Opts2.pfs, pfsk; pfs_faces): with the FCT, alpha = 0 (the first-order flux) on
 the faces within pfs faces of a cell whose stage pressure pres() is at most pfsk p_eps, for every dose.
 
@@ -125,6 +126,7 @@ class Opts2:
     gate8lo: float = 0.0          # with gate8 > 0: the dead zone, clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1)
     gate8flat: float = 0.0        # with gate8 > 0: the flatness floor kappa of the gate's x8 (SPEC2 section 10)
     gate8flatw: int = 16          # with gate8flat > 0: the range is over the cells f-gate8flatw .. f+gate8flatw-1
+    gate8flatmono: int = 0        # with gate8flat > 0: 1 scales the floor by 1 - ramp(x9) (gate_flat_kappa)
     fct: bool = True
     fct_relax: float = 0.25       # kappa
     fct_relax_ratio: float = 0.5  # sigma
@@ -178,6 +180,10 @@ class Opts2:
             raise ValueError(f"gate8flatw must be in [1, {GATE_FLAT_MAX}] (got {self.gate8flatw!r})")
         if self.gate8flatw != 16 and not float(self.gate8flat) > 0.0:
             raise ValueError("gate8flatw is the range window of gate8flat (gate8flat > 0)")
+        if isinstance(self.gate8flatmono, bool) or self.gate8flatmono not in (0, 1):
+            raise ValueError(f"gate8flatmono must be 0 or 1 (got {self.gate8flatmono!r})")
+        if self.gate8flatmono == 1 and not float(self.gate8flat) > 0.0:
+            raise ValueError("gate8flatmono scales the flatness floor (gate8flat > 0)")
         if not (self.fct_relax >= 0.0 and math.isfinite(self.fct_relax)):
             raise ValueError("fct_relax must be finite and >= 0")
         if self.fct_relax > 0.0 and not self.fct:
@@ -274,6 +280,11 @@ def opts_from_keys(keys):
             v = T1._strtod(k, kv.pop(k))
             if not (v >= 1.0 and v <= 1e6 and v == math.floor(v)):
                 raise ValueError(f"gate8flatw must be an integer >= 1 (got {v!r})")
+            f[k] = int(v)
+        elif k == "gate8flatmono":
+            v = T1._strtod(k, kv.pop(k))
+            if v not in (0.0, 1.0):
+                raise ValueError(f"gate8flatmono must be 0 or 1 (got {v!r})")
             f[k] = int(v)
         elif k == "pfs":                                # SPEC2 section 11
             v = T1._strtod(k, kv.pop(k))
@@ -376,6 +387,19 @@ def gate_resolution(rc, ix, N, bc, kappa, K):
     return lax.stop_gradient(x8)
 
 
+def gate_flat_kappa(rc, ix, opts):
+    """The flatness floor of the gate per face (SPEC2 section 10): Opts2.gate8flat, or with gate8flatmono = 1
+    ldo2::gate_flat_mono, kappa (1 - ramp(x9)) with x9 = twin.monotonicity of rc and ramp(x9) = clamp(X10_SLOPE
+    (x9 - X10_LO), 0, 1), the rising edge of twin.front_mask: no floor where the density is monotone over the x9
+    window.  No derivative, as x8."""
+    kappa = float(opts.gate8flat)
+    if int(opts.gate8flatmono) != 1:
+        return kappa
+    x9 = T1.monotonicity(lax.stop_gradient(rc), ix)
+    ramp = jnp.minimum(1.0, jnp.maximum(0.0, T1.X10_SLOPE * (x9 - T1.X10_LO)))
+    return lax.stop_gradient(kappa * (1.0 - ramp))
+
+
 def pfs_faces(flag, N, bc, W):
     """SPEC2 section 11: the faces within W faces of a flagged cell, as ldo2::advective_div (face f: the cells
     f-1-W..f+W; periodic: modulo N, face N is face 0; transmissive: the cells of the domain).  flag: (N,) bool."""
@@ -449,7 +473,7 @@ def advective_div(rho, q, E, lam, lamf, eps, dx, grid, opts, params, dv, want=No
     if opts.dose == "net" and float(opts.gate8) > 0.0:   # SPEC2 section 10
         if x is None or x.shape[1] < 9:
             raise ValueError("gate8 needs a network with x8, its argument (9, 10 or 12 inputs)")
-        x8 = (gate_resolution(rc, ix, N, grid.bc, float(opts.gate8flat), int(opts.gate8flatw))
+        x8 = (gate_resolution(rc, ix, N, grid.bc, gate_flat_kappa(rc, ix, opts), int(opts.gate8flatw))
               if float(opts.gate8flat) > 0.0 else x[:, 8])
         g8 = gate_scale(x8, N, grid.bc, opts)
     m, mu, s2, clamped, invalid = face_dose(nu, x, params, opts, dv, g8)

@@ -36,7 +36,10 @@
    100 at cfl 0.95 and 0.4, N = 200) and the runs are bit-identical to dose=opt; under open gates with the floor
    (the window with the dead zone and kappa = 0.03; the face's gate with kappa = 0.01 over 8 cells; Sod, Toro 3,
    colliding streams, smooth) the dumped dose equals the mapping with the gate computed from the dumped stage state
-   (dumpstate=) by an independent numpy x8 with the floor (1e-12), in the box, conserving on the periodic runs.
+   (dumpstate=) by an independent numpy x8 with the floor (1e-12), in the box, conserving on the periodic runs. The
+   floor faded on monotone windows (gate8flatmono=1): gate8flatmono=0 is bit-identical to no key; under open gates
+   (the window with the dead zone, and the gate of phase 3; kappa = 0.03) the dumped dose equals the mapping with the
+   floor of each face from an independent numpy x9 of the dumped stage state (1e-12), in the box, conserving.
 8. The positivity fail-safe (SPEC2 section 11): where no cell reaches the threshold (Sod, Lax, Toro 4, smooth,
    contacts, colliding streams, noise) BASE is bit-identical to BASE with pfs=-1 and the driver's pfs line reports no
    cell; on DoubleRare123 (T = 0.03), a stronger symmetric expansion (u = -+3, T = 0.04) and a periodic expansion
@@ -186,6 +189,7 @@ def flat_x8(rho, periodic, kappa, K):
     R4 > 2^-10, else 0."""
     N = rho.size
     v = np.maximum(rho, 1e-12)
+    kap = np.broadcast_to(np.asarray(kappa, dtype=float), (N + 1,))   # one floor per face, or one for all
 
     def c(j):
         return v[j % N] if periodic else v[min(max(j, 0), N - 1)]
@@ -199,9 +203,25 @@ def flat_x8(rho, periodic, kappa, K):
         Q = 0.5 * ((e3 + e0) - (e2 + e1))
         t = 1e-6 * (0.5 * (v1 + v2))
         w = [c(j) for j in range(f - K, f + K)]
-        fl = kappa * (max(w) - min(w))
+        fl = kap[f] * (max(w) - min(w))
         R4 = 0.25 * np.sqrt((T * T + Q * Q) / ((DC * DC + Sm * Sm + t * t) + fl * fl))
         out[f] = min(1.0, 1.0 + np.log2(R4) / 10.0) if R4 > 2.0 ** -10 else 0.0
+    return out
+
+
+def mono_kappa(rho, periodic, kappa):
+    """The floor per face with gate8flatmono=1 (SPEC2 section 10), written independently of the C++ from SPEC.md
+    section 2: kappa (1 - clamp(10 (x9 - 0.8), 0, 1)), x9 = |v(f+8) - v(f-9)| / (TV + 1e-6 (v(f-1) + v(f)) / 2) over
+    the cells f-9..f+8 of v = max(rho, RHO_MIN) (periodic: modulo N; otherwise clamped to the domain), TV the sum of
+    the moduli of their 17 differences, at most 1."""
+    N = rho.size
+    v = np.maximum(rho, 1e-12)
+    out = np.empty(N + 1)
+    for f in range(N + 1):
+        w = np.array([v[j % N] if periodic else v[min(max(j, 0), N - 1)] for j in range(f - 9, f + 9)])
+        tv = float(np.sum(np.abs(np.diff(w))))
+        x9 = min(1.0, abs(w[-1] - w[0]) / (tv + 1e-6 * 0.5 * (w[8] + w[9])))
+        out[f] = kappa * (1.0 - min(1.0, max(0.0, 10.0 * (x9 - 0.8))))
     return out
 
 
@@ -422,6 +442,12 @@ def main():
                 ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatw=2.5"]),
                 ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatw=-1"]),
                 ("ldo", ["gate8flat=0.03"]), ("host2", ["gate8flatw=8"])]   # the flatness floor (SPEC2 section 10)
+    refused += [("ldo2", netk + ["gate8=0.4", "gate8flatmono=1"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatmono=2"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatmono=0.5"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatmono=-1"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatmono=1x"]),
+                ("ldo", ["gate8flatmono=1"]), ("host2", ["gate8flatmono=0"])]   # the floor faded on monotone windows
     refused += [("ldo2", ["slope=flux", "fct=0", "pfs=2"]), ("ldo2", ["slope=minmod", "pfs=2"]),   # SPEC2 section 11
                 ("ldo2", ["slope=flux", "pfs=17"]), ("ldo2", ["slope=flux", "pfs=-2"]),
                 ("ldo2", ["slope=flux", "pfs=1.5"]), ("ldo2", ["slope=flux", "pfs=2x"]),
@@ -499,6 +525,11 @@ def main():
         check(a is not None and b is not None and np.array_equal(a["raw"][20:], b["raw"][20:])
               and a["steps"] == b["steps"], f"{test:11s} N={N:3d} gate8flat=0 == no key (steps "
               f"{a['steps'] if a else None})")
+        a, ta, _ = run(test, N, "ldo2", opts + ["gate8flat=0.03"], "flat_nomono")
+        b, tb, _ = run(test, N, "ldo2", opts + ["gate8flat=0.03", "gate8flatmono=0"], "flat_mono0")
+        check(a is not None and b is not None and np.array_equal(a["raw"][20:], b["raw"][20:])
+              and a["steps"] == b["steps"], f"{test:11s} N={N:3d} gate8flatmono=0 == no key (steps "
+              f"{a['steps'] if a else None})")
     for test, N, o in ((("smooth", 100, []), ("smooth", 100, ["cfl=0.4"]), ("smooth", 200, [])) if 7 in parts else []):
         a, ta, _ = run(test, N, "ldo2", o + BASE, "opt")
         for seed, n_in, w, lay in gnets:
@@ -513,20 +544,24 @@ def main():
                   and gl is not None and gl[1] == 1.0,
                   f"{test:11s} N={N:3d} {' '.join(o):7s} {n_in:2d} inputs: the floor closes the phase-3 gate, == opt "
                   f"(steps {a['steps']}, gate line {gl})")
-    fgates = (("window+dead zone, kappa 0.03", 0.4, 8, 0.15, 0.03, 16), ("face, kappa 0.01 K 4", 0.4, 0, 0.0, 0.01, 4))
+    fgates = (("window+dead zone, kappa 0.03", 0.4, 8, 0.15, 0.03, 16, 0),
+              ("face, kappa 0.01 K 4", 0.4, 0, 0.0, 0.01, 4, 0),
+              ("window+dead zone, mono", 0.4, 8, 0.15, 0.03, 16, 1), ("phase 3, mono", 0.75, 8, 0.45, 0.03, 16, 1))
     for seed, n_in, w, lay in (gnets if 7 in parts else []):
         for test, N, o in (("sod", 200, []), ("toro3", 200, []), ("colliding", 200, []), ("smooth", 100, [])):
-            for gname, g, W, lo, kap, K in fgates:
+            for gname, g, W, lo, kap, K, mono in fgates:
                 opts = o + [x for x in BASE if x != "dose=opt"] + ["dose=net", f"weights={w}", f"gate8={g}",
                                                                     f"gate8win={W}", f"gate8lo={lo}",
-                                                                    f"gate8flat={kap}", f"gate8flatw={K}"]
+                                                                    f"gate8flat={kap}", f"gate8flatw={K}"] \
+                    + (["gate8flatmono=1"] if mono else [])
                 d, txt, rec = run(test, N, "ldo2", opts, "gateflat", dump=True, dstate=True)
                 lab = f"seed {seed} ({n_in:2d} inputs) {test:10s} {gname:28s}"
                 if d is None:
                     check(False, f"{lab}: run failed ({txt.strip()[:160]})")
                     continue
                 x = rec[:, KDUMP:KDUMP + n_in]
-                x8f = flat_x8(d["dstate"][0], test in PERIODIC, kap, K)
+                kf = mono_kappa(d["dstate"][0], test in PERIODIC, kap) if mono else kap
+                x8f = flat_x8(d["dstate"][0], test in PERIODIC, kf, K)
                 g8 = gate_scale(x8f, test in PERIODIC, g, W, lo)
                 ref = net_mapping(x, rec[:, 1], lay, g8=g8)
                 err = float(np.max(np.abs(rec[:, 2:5] - ref) / np.maximum(1.0, np.abs(ref))))
