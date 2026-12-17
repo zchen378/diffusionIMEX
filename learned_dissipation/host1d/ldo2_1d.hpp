@@ -27,6 +27,9 @@
 //   g8 = min(1, x8g / gate8) or, with the dead zone, clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1), where x8g is
 //   the resolution feature x8 of the face or its mean over the faces within gate8win faces (as ldo1d, learned/SPEC.md
 //   sections 15 and 19); with a closed gate (g8 = 0) z = 0 and the dose is OPT2's (m_lo, 0, 1 + opt_c nu^2).
+//   With Params::gate8flat = kappa > 0 the gate's x8 (not the network's input x8) has (kappa r)^2 added to the
+//   denominator of R4, r the range of the density over the cells f-gate8flatw .. f+gate8flatw-1 (the flatness floor:
+//   a flat extremum, where all differences of R4 vanish together, no longer reads as an under-resolved wave).
 // FCT (Params::fct; SPEC2 section 4): per stage, Zalesak's limiter on density between this flux and the first-order
 // Rusanov flux of the cell values, bounds from the stage state and its low-order forward-Euler update over dt/2 (the
 // SSP2(3,3,2) density update is a convex combination of such substeps), relaxed at smooth extrema as ldo1d (learned/
@@ -89,12 +92,15 @@ struct Params {
                                // min(1, x8g / gate8); 0: no gate
     int gate8win = 0;          // with gate8 > 0: x8g is the mean of x8 over the faces within gate8win faces (0: x8)
     double gate8lo = 0.0;      // with gate8 > 0: the dead zone, scale clamp((x8g - gate8lo) / (gate8 - gate8lo), 0, 1)
+    double gate8flat = 0.0;    // with gate8 > 0: the flatness floor kappa of the gate's x8 (SPEC2 section 10); 0: off
+    int gate8flatw = 16;       // with gate8flat > 0: the range r is over the cells f-gate8flatw .. f+gate8flatw-1
     int pfs = -1;              // with fct (SPEC2 section 11): the first-order flux on the faces within pfs faces of a
                                // cell with stage pressure <= pfsk p_eps; -1: off
     double pfsk = 10.0;        // with pfs >= 0: the threshold in units of base.p_eps
 };
 
 constexpr int kPfsMax = 16;   // the largest window of the positivity fail-safe
+constexpr int kGateFlatMax = 64;   // the largest half-width gate8flatw of the flatness floor's range
 
 struct Stats {
     long faces = 0, limited = 0, clamped = 0, invalid = 0;
@@ -153,6 +159,14 @@ inline void check_config(const Params& P) {
         throw std::invalid_argument("ldo2: gate8lo must be finite and >= 0");
     if (P.gate8lo > 0.0 && !(P.gate8 > 0.0 && P.gate8lo < P.gate8))
         throw std::invalid_argument("ldo2: gate8lo is the dead zone of the gate: 0 <= gate8lo < gate8 (gate8 > 0)");
+    if (!(P.gate8flat >= 0.0 && std::isfinite(P.gate8flat)))
+        throw std::invalid_argument("ldo2: gate8flat must be finite and >= 0");
+    if (P.gate8flat > 0.0 && !(P.gate8 > 0.0))
+        throw std::invalid_argument("ldo2: gate8flat is the flatness floor of the gate (gate8 > 0)");
+    if (P.gate8flatw < 1 || P.gate8flatw > kGateFlatMax)
+        throw std::invalid_argument("ldo2: gate8flatw must be in [1, " + std::to_string(kGateFlatMax) + "]");
+    if (P.gate8flatw != 16 && !(P.gate8flat > 0.0))
+        throw std::invalid_argument("ldo2: gate8flatw is the range window of gate8flat (gate8flat > 0)");
     if (P.base.host.closure == Closure::mk && P.slope == Slope::flux)
         throw std::invalid_argument("ldo2: the flux form needs the DK closure");
     if (!(P.fct_relax >= 0.0 && std::isfinite(P.fct_relax)))
@@ -203,6 +217,26 @@ inline void face_dose(const Params& P, double nu, const double* x, double g8, do
     mu_l = std::min(std::max(mu_l, 0.0), bx.mu_hi);
     s2 = std::min(std::max(s2, ldo::bands2f::S2_LO), ldo::bands2f::S2_HI);
     clamped = (m_h != m0 || mu_l != mu0 || s2 != s0);
+}
+
+// The gate's x8 of face f with the flatness floor (SPEC2 section 10; gate8flat = kappa > 0, gate8flatw = K): the parts
+// of R4 (ldo1d::resolution_parts) with (kappa r)^2 added to the denominator, r = max - min of rho_c over the cells
+// f-K .. f+K-1 (through Ext), then the floor and the logarithm of ldo1d::face_resolution. Mirror symmetric bit for bit
+// (the window is symmetric about the face; min and max are exact).
+inline double gate_resolution(const Ext& rc, int f, double kappa, int K)
+{
+    double num = 0.0, den = 0.0;
+    ldo1d::resolution_parts(rc, f, num, den);
+    double lo = rc(f - K), hi = lo;
+    for (int c = f - K + 1; c <= f + K - 1; ++c) {
+        const double v = rc(c);
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+    const double fl = kappa * (hi - lo);
+    den += fl * fl;
+    const double R4 = 0.25 * std::sqrt(num / den);
+    return (R4 > ldo1d::kX8Floor) ? std::min(1.0, 1.0 + std::log2(R4) / ldo1d::kX8Octaves) : 0.0;
 }
 
 // The argument of the gate with gate8win = W > 0 (SPEC2 section 10; ldo1d, learned/SPEC.md section 19): per face, the
@@ -321,7 +355,10 @@ inline void advective_div(const Vec& rho, const Vec& q, const Vec& E, const Para
         const bool gated = P.dose == Dose::net && P.gate8 > 0.0;
         if (gated) {
             Vec x8f(N + 1);
-            for (int f = 0; f <= N; ++f) x8f[f] = ldo1d::face_resolution(rc, f);
+            if (P.gate8flat > 0.0)
+                for (int f = 0; f <= N; ++f) x8f[f] = gate_resolution(rc, f, P.gate8flat, P.gate8flatw);
+            else
+                for (int f = 0; f <= N; ++f) x8f[f] = ldo1d::face_resolution(rc, f);
             const Vec x8g = (P.gate8win > 0) ? gate_window_mean(x8f, N, H.bc, P.gate8win) : x8f;
             const double den = P.gate8 - P.gate8lo;
             for (int f = 0; f <= N; ++f)

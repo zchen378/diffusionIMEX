@@ -499,7 +499,8 @@ window loss on the twin, 12 inputs, 200 iterations from OPT2's dose, the gate `g
   operator, the networks unchanged, `kappa` chosen on the suite), `kappa = 0.03` closes the gate on the whole smooth
   test, brings the largest loss to OPT2 over the 71 runs from 27.3 % down to 3.5 % and the floored final pressures
   in the suite down by 65 to 77 %, and costs part of the gain on the contacts and Sod (suite 0.885 to 0.887 of OPT2's
-  error).
+  error). The floor is now a key of the operator (`gate8flat=`, `gate8flatw=`; SPEC2 section 10, twin and tests),
+  bit-identical to the scratch copy on the 18 runs compared (nine problems, two settings).
 * **Which networks to use:** `learned/weights/phase3/` (`p3s0_it160.txt`, `p3s1_it160.txt`, `p3s2_it200.txt`), with
   the keys of `experiments/verify_ldo2.BASE` without `dose=opt`, then `dose=net weights=<file>` and the gate keys
   above (`learned/PHASE3.md`, section 7).

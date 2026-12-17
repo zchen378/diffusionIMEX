@@ -31,7 +31,12 @@
    3, colliding streams, smooth) the dumped (m_h, mu_l, s2) equal the mapping of SPEC2 section 3 applied to the
    network's outputs scaled by the gate computed from the dumped x8 with an independent numpy window mean (1e-12),
    lie in the box, the periodic runs conserve to 1e-12, and the driver's gate line reports the mean scale of the
-   faces.
+   faces. The flatness floor (gate8flat): gate8flat=0 is bit-identical to no key; with the gate of phase 3
+   (gate8=0.75 gate8win=8 gate8lo=0.45) and gate8flat=0.03 the gate is closed at every face of the smooth test (N =
+   100 at cfl 0.95 and 0.4, N = 200) and the runs are bit-identical to dose=opt; under open gates with the floor
+   (the window with the dead zone and kappa = 0.03; the face's gate with kappa = 0.01 over 8 cells; Sod, Toro 3,
+   colliding streams, smooth) the dumped dose equals the mapping with the gate computed from the dumped stage state
+   (dumpstate=) by an independent numpy x8 with the floor (1e-12), in the box, conserving on the periodic runs.
 8. The positivity fail-safe (SPEC2 section 11): where no cell reaches the threshold (Sod, Lax, Toro 4, smooth,
    contacts, colliding streams, noise) BASE is bit-identical to BASE with pfs=-1 and the driver's pfs line reports no
    cell; on DoubleRare123 (T = 0.03), a stronger symmetric expansion (u = -+3, T = 0.04) and a periodic expansion
@@ -171,6 +176,33 @@ def gate_scale(x8, periodic, gate8, W=0, lo=0.0):
     if lo > 0.0:
         return np.clip((x8g - lo) / (gate8 - lo), 0.0, 1.0)
     return np.minimum(1.0, x8g / gate8)
+
+
+def flat_x8(rho, periodic, kappa, K):
+    """The gate's x8 with the flatness floor (SPEC2 section 10), written independently of the C++ from SPEC.md
+    section 2 (x8) with its grouping of the operations: per face f of 0..N, from the cells f-3..f+2 of
+    v = max(rho, RHO_MIN), R4 = (1/4) sqrt((T^2 + Q^2) / (D_C^2 + S^2 + t^2 + (kappa r)^2)), r = max - min of v over
+    the cells f-K..f+K-1 (periodic: modulo N; otherwise clamped to the domain), x8 = min(1, 1 + log2(R4) / 10) for
+    R4 > 2^-10, else 0."""
+    N = rho.size
+    v = np.maximum(rho, 1e-12)
+
+    def c(j):
+        return v[j % N] if periodic else v[min(max(j, 0), N - 1)]
+    out = np.empty(N + 1)
+    for f in range(N + 1):
+        vm, v0, v1, v2, v3, v4 = (c(f + o) for o in range(-3, 3))
+        DL, DC, DR = v1 - v0, v2 - v1, v3 - v2
+        T = (DR + DL) - 2.0 * DC
+        Sm = 0.5 * (DR - DL)
+        e0, e1, e2, e3 = (vm + v1) - 2.0 * v0, (v0 + v2) - 2.0 * v1, (v1 + v3) - 2.0 * v2, (v2 + v4) - 2.0 * v3
+        Q = 0.5 * ((e3 + e0) - (e2 + e1))
+        t = 1e-6 * (0.5 * (v1 + v2))
+        w = [c(j) for j in range(f - K, f + K)]
+        fl = kappa * (max(w) - min(w))
+        R4 = 0.25 * np.sqrt((T * T + Q * Q) / ((DC * DC + Sm * Sm + t * t) + fl * fl))
+        out[f] = min(1.0, 1.0 + np.log2(R4) / 10.0) if R4 > 2.0 ** -10 else 0.0
+    return out
 
 
 def gate_line(stdout):
@@ -381,6 +413,15 @@ def main():
                 ("ldo2", netk + ["gate8=0.4", "gate8win=1.5"]), ("ldo2", netk + ["gate8lo=0.1"]),
                 ("ldo2", netk + ["gate8=0.4", "gate8lo=0.4"]), ("ldo2", netk + ["gate8=0.4", "gate8lo=-0.1"]),
                 ("ldo2", netk + ["gate8=0.4", "gate8lo=nan"]), ("ldo2", netk + ["gate8=0.4x"])]
+    refused += [("ldo2", netk + ["gate8flat=0.03"]), ("ldo2", ["slope=flux", "dose=opt", "gate8flat=0.03"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=-0.1"]), ("ldo2", netk + ["gate8=0.4", "gate8flat=nan"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=inf"]), ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03x"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flatw=8"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatw=0"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatw=65"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatw=2.5"]),
+                ("ldo2", netk + ["gate8=0.4", "gate8flat=0.03", "gate8flatw=-1"]),
+                ("ldo", ["gate8flat=0.03"]), ("host2", ["gate8flatw=8"])]   # the flatness floor (SPEC2 section 10)
     refused += [("ldo2", ["slope=flux", "fct=0", "pfs=2"]), ("ldo2", ["slope=minmod", "pfs=2"]),   # SPEC2 section 11
                 ("ldo2", ["slope=flux", "pfs=17"]), ("ldo2", ["slope=flux", "pfs=-2"]),
                 ("ldo2", ["slope=flux", "pfs=1.5"]), ("ldo2", ["slope=flux", "pfs=2x"]),
@@ -443,6 +484,59 @@ def main():
                 msg = (f"{lab} mapping error {err:.1e} outside the box {nb} fct_viol={d['fct_viol']:.1e} "
                        f"gate mean {gl[0] if gl else float('nan'):.3f} closed {gl[1] if gl else float('nan'):.3f} "
                        f"(last stage: closed {np.mean(g8 == 0.0):.3f})")
+                if test in PERIODIC:
+                    c, worst = conserved(d)
+                    ok = ok and c
+                    msg += f" conservation {worst:.1e}"
+                check(ok, msg)
+    # the flatness floor of the gate (SPEC2 section 10)
+    p3gate = ["gate8=0.75", "gate8win=8", "gate8lo=0.45"]
+    for test, N, o in ((("sod", 200, []), ("smooth", 100, [])) if 7 in parts else []):
+        seed, n_in, w, lay = gnets[0]
+        opts = o + [x for x in BASE if x != "dose=opt"] + ["dose=net", f"weights={w}"] + p3gate
+        a, ta, _ = run(test, N, "ldo2", opts, "flat_nokey")
+        b, tb, _ = run(test, N, "ldo2", opts + ["gate8flat=0"], "flat_zero")
+        check(a is not None and b is not None and np.array_equal(a["raw"][20:], b["raw"][20:])
+              and a["steps"] == b["steps"], f"{test:11s} N={N:3d} gate8flat=0 == no key (steps "
+              f"{a['steps'] if a else None})")
+    for test, N, o in ((("smooth", 100, []), ("smooth", 100, ["cfl=0.4"]), ("smooth", 200, [])) if 7 in parts else []):
+        a, ta, _ = run(test, N, "ldo2", o + BASE, "opt")
+        for seed, n_in, w, lay in gnets:
+            opts = o + [x for x in BASE if x != "dose=opt"] + ["dose=net", f"weights={w}"] + p3gate \
+                + ["gate8flat=0.03"]
+            b, tb, _ = run(test, N, "ldo2", opts, "flat_closed")
+            if a is None or b is None:
+                check(False, f"{test} floor: run failed ({(ta if a is None else tb).strip()[:120]})")
+                continue
+            gl = gate_line(tb)
+            check(np.array_equal(a["raw"][20:], b["raw"][20:]) and a["steps"] == b["steps"]
+                  and gl is not None and gl[1] == 1.0,
+                  f"{test:11s} N={N:3d} {' '.join(o):7s} {n_in:2d} inputs: the floor closes the phase-3 gate, == opt "
+                  f"(steps {a['steps']}, gate line {gl})")
+    fgates = (("window+dead zone, kappa 0.03", 0.4, 8, 0.15, 0.03, 16), ("face, kappa 0.01 K 4", 0.4, 0, 0.0, 0.01, 4))
+    for seed, n_in, w, lay in (gnets if 7 in parts else []):
+        for test, N, o in (("sod", 200, []), ("toro3", 200, []), ("colliding", 200, []), ("smooth", 100, [])):
+            for gname, g, W, lo, kap, K in fgates:
+                opts = o + [x for x in BASE if x != "dose=opt"] + ["dose=net", f"weights={w}", f"gate8={g}",
+                                                                    f"gate8win={W}", f"gate8lo={lo}",
+                                                                    f"gate8flat={kap}", f"gate8flatw={K}"]
+                d, txt, rec = run(test, N, "ldo2", opts, "gateflat", dump=True, dstate=True)
+                lab = f"seed {seed} ({n_in:2d} inputs) {test:10s} {gname:28s}"
+                if d is None:
+                    check(False, f"{lab}: run failed ({txt.strip()[:160]})")
+                    continue
+                x = rec[:, KDUMP:KDUMP + n_in]
+                x8f = flat_x8(d["dstate"][0], test in PERIODIC, kap, K)
+                g8 = gate_scale(x8f, test in PERIODIC, g, W, lo)
+                ref = net_mapping(x, rec[:, 1], lay, g8=g8)
+                err = float(np.max(np.abs(rec[:, 2:5] - ref) / np.maximum(1.0, np.abs(ref))))
+                nb = in_box(rec)
+                fin = bool(np.all(np.isfinite(d["rho"])))
+                gl = gate_line(txt)
+                ok = fin and err < 1e-12 and nb == 0 and d["fct_viol"] < 1e-12 and gl is not None
+                msg = (f"{lab} mapping error {err:.1e} outside the box {nb} fct_viol={d['fct_viol']:.1e} "
+                       f"gate mean {gl[0] if gl else float('nan'):.3f} (last stage: closed {np.mean(g8 == 0.0):.3f}, "
+                       f"x8 floored below the network's on {np.mean(x8f < x[:, 8]):.2f} of the faces)")
                 if test in PERIODIC:
                     c, worst = conserved(d)
                     ok = ok and c

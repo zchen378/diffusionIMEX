@@ -233,12 +233,12 @@ driver's default is unchanged, and the numbers of section 11 are with it.
 
 Keys: `slope=minmod|flux`, `dose=host|mec|const|opt|net` (default `host` with `minmod`, `opt` with `flux`), `m=`,
 `mu=`, `s2=`, `mfac=`, `optc=`, `box=0|1`, `weights=<file>`, the gate `gate8= gate8win= gate8lo=` (section 10; also
-keys of method `ldo`), `fct=0|1`, `fctrelax=`, `fctratio=`, `relfloor=`, the fail-safe `pfs= pfsk=` (section 11),
-the pressure keys `ce= jacobi= warm= picard=
-pos= prelax= peps= ptheta= pm0= pnewton=`, `startup=<n>`, `dump=<file>`, `dumpstate=<file>`, `trace=<file>`, and the
-common keys (`cfl=`, `T=`, `closure=`, `gtol=`, ...). The other keys of method `ldo` (`a= cev= evmax= p2cap= mguard=
-map2= map3= map4= floornu= floorw= floordu= s2f= sdose= s2opt= gateopt= optwin=`) are refused with `ldo2`, and
-`slope= m= mu= mfac= optc= box= relfloor= dumpstate= pfs= pfsk=` with the other methods.
+keys of method `ldo`) and its flatness floor `gate8flat= gate8flatw=` (section 10), `fct=0|1`, `fctrelax=`,
+`fctratio=`, `relfloor=`, the fail-safe `pfs= pfsk=` (section 11), the pressure keys `ce= jacobi= warm= picard= pos=
+prelax= peps= ptheta= pm0= pnewton=`, `startup=<n>`, `dump=<file>`, `dumpstate=<file>`, `trace=<file>`, and the common
+keys (`cfl=`, `T=`, `closure=`, `gtol=`, ...). The other keys of method `ldo` (`a= cev= evmax= p2cap= mguard= map2=
+map3= map4= floornu= floorw= floordu= s2f= sdose= s2opt= gateopt= optwin=`) are refused with `ldo2`, and `slope= m=
+mu= mfac= optc= box= relfloor= dumpstate= pfs= pfsk= gate8flat= gate8flatw=` with the other methods.
 
 Output file: the header of 20 doubles of `main_ldo1d` (SPEC.md section 8) with, for `ldo2`, `diag[0]` = fraction of
 limited faces (`alpha < 1`), `diag[3]` = mean `m_h`, `diag[4]` = pressure-floor clips, `diag[5]` = `fct_viol`,
@@ -275,7 +275,13 @@ of `3 + 4N` doubles `steps t dt rho[N] q[N] E[N] p[N]` (the last record has `dt 
    and without the window; under open gates (the gate of the face; the window `W = 8`; the window with the dead zone
    0.15; `gate8=0.3 gate8win=3 gate8lo=0.1`) on Sod, Toro 3, the colliding streams and smooth advection, the dumped
    `(m_h, mu_l, s2)` equal the mapping of section 3 applied to the outputs scaled by the gate from the dumped `x8`
-   (an independent numpy window mean; 1e-12), lie in the box, and the periodic runs conserve to 1e-12.
+   (an independent numpy window mean; 1e-12), lie in the box, and the periodic runs conserve to 1e-12. The flatness
+   floor: `gate8flat=0` bit-identical to no key (Sod, smooth); with the gate of phase 3 (`gate8=0.75 gate8win=8
+   gate8lo=0.45`) and `gate8flat=0.03` the gate closed at every face of the smooth test (N = 100 at cfl 0.95 and 0.4,
+   N = 200) and the runs bit-identical to `dose=opt`; under open gates with the floor (the window with the dead zone
+   and `kappa = 0.03`; the face's gate with `kappa = 0.01`, `K = 4`) on Sod, Toro 3, the colliding streams and smooth
+   advection, the dumped dose equals the mapping with the gate from an independent numpy `x8` with the floor of the
+   dumped stage state (`dumpstate=`; 1e-12), in the box, conserving on the periodic runs.
 8. The fail-safe (section 11): bit-identical to `pfs=-1` where no cell reaches the threshold (Sod, Lax, Toro 4,
    smooth, contacts, colliding streams, noise; the driver's `pfs:` line counts no cell); on DoubleRare123, the
    expansion `u = -+3` and a periodic expansion at the boundary, with windows 0, 2 and 5 and thresholds 10 and 1
@@ -343,17 +349,19 @@ thousands of final pressures on such expansions (section 9).
 
 `learned/golden2_test.py` (exit status 0 iff every check passes; the details are in its docstring):
 
-1. Teacher forcing on 29 cases, in the base configuration (with `pfs=2`) unless stated: Sod, Toro 3, RP0
+1. Teacher forcing on 31 cases, in the base configuration (with `pfs=2`) unless stated: Sod, Toro 3, RP0
    (`rpcontact`), the contact at `p = 1e5`, DoubleRare123, the smooth wave at cfl 0.95 and 0.4, the colliding streams
    and the blast; the variants `dose=const`, `mfac=2 optc=0.5 mu=0.02`, `box=0`, `fctrelax=0 relfloor=0`,
    `pos=0 prelax=0`, `fct=0 pfs=-1` and `startup=0`; random networks with 8, 10 and 12 inputs on six of these
-   problems, and on three under the gate of section 10 (Sod: `gate8=0.4 gate8win=8 gate8lo=0.15`; the smooth wave:
-   `gate8=0.4`, the face's own `x8`; the colliding streams: `gate8=0.3 gate8win=4 gate8lo=0.1`); four cases on the
-   fail-safe of section 11: DoubleRare123 with `pfs=-1`, with `pfs=0 pfsk=3` and with the least dissipative corner of
-   the box (`dose=const m=0 s2=2`), and an expansion at the periodic boundary with a 12-input network and `pfs=3` (the
-   last three end where the last stage has cells at the threshold, so that the stage check below covers the
-   fail-safe's factor 0). From the C++ state before every step: the twin's `dt` against the C++'s (bit for bit in
-   every step of every case) and one twin step against the C++'s next state, per field relative to its largest value,
+   problems, and on five under the gate of section 10 (Sod: `gate8=0.4 gate8win=8 gate8lo=0.15`; the smooth wave:
+   `gate8=0.4`, the face's own `x8`; the colliding streams: `gate8=0.3 gate8win=4 gate8lo=0.1`; with the flatness
+   floor, Sod as before with `gate8flat=0.03` and the smooth wave with `gate8=0.4 gate8flat=0.01 gate8flatw=4`, where
+   the dose check computes the gate's `x8` from `dumpstate=`); four cases on the fail-safe of section 11:
+   DoubleRare123 with `pfs=-1`, with `pfs=0 pfsk=3` and with the least dissipative corner of the box
+   (`dose=const m=0 s2=2`), and an expansion at the periodic boundary with a 12-input network and `pfs=3` (the last
+   three end where the last stage has cells at the threshold, so that the stage check below covers the fail-safe's
+   factor 0). From the C++ state before every step: the twin's `dt` against the C++'s (bit for bit in every step of
+   every case) and one twin step against the C++'s next state, per field relative to its largest value,
    `<= max(1e-11, 1e3 gtol)` (largest: 3.0e-14 at `gtol = 1e-14` except the colliding streams, 8.9e-13, and 3.4e-12
    with the gate; 2.8e-7 on RP0 and 9.2e-9 on the contact at `p = 1e5`, where GMRES attains only 3e-10 and 2e-11). The
    last stage of the last step, op by op: the dose of every face from the dumped `nu` and features, and every dumped
@@ -395,7 +403,7 @@ networks (16, 16 hidden units, gain 0.5; seeds 13, 17, 19) floor 0 to 9 on `uL =
 data (`expand` in train.py) and in the selection sets (`expand_vac76`); their gradients are approximate or, with many
 floored cells, not informative (section 8), which the per-problem gradient clipping of train.py bounds.
 
-## 10. Resolution gate of the network dose (`gate8=`, `gate8win=`, `gate8lo=`)
+## 10. Resolution gate of the network dose (`gate8=`, `gate8win=`, `gate8lo=`, `gate8flat=`, `gate8flatw=`)
 
 Why. Two training runs of `learned/train2.py` without a gate (from OPT2's dose, output biases `(0, 0, 0)` and
 `(-0.05, -0.05, 0)`; set for 60 iterations, stopped after 24) made the error of the periodic problems worse than
@@ -430,6 +438,43 @@ Refused (status 2): `gate8` negative or not finite; `gate8 > 0` without `dose=ne
 Twin: `Opts2.gate8`, `gate8win`, `gate8lo`; `twin2.gate_scale` (the window mean of `twin.gate_window_mean`). The gate
 carries no derivative (`x8` under `stop_gradient`, as in twin.py): the gradient flows through `g8 z`, not through
 `g8`.
+
+### Flatness floor (`gate8flat=`, `gate8flatw=`)
+
+Why. On the suite's smooth test (`rho = 2 + sin^4(pi x)`) the gate of the phase-3 networks opens around the two
+minima of the profile and nowhere else (PHASE3.md, section 5). The minima are zeros of order four of `rho - min rho`:
+within a few cells of them the first to fourth differences of the density that `x8` compares are all of order
+`dx^4`, so `R4` is of order one at every resolution and `x8` reads the flat minimum as an under-resolved wave.
+
+Definition (`Params::gate8flat = kappa > 0`, with `gate8 > 0`; `ldo2::gate_resolution`). The gate's `x8` of face `f`
+is that of SPEC.md section 2 with the denominator of `R4` raised by the range of the density around the face:
+
+    R4 = (1/4) sqrt((T^2 + Q^2) / (D_C^2 + S^2 + t^2 + (kappa r)^2)),   r = max - min of rho_c over the cells f-K..f+K-1
+
+with `T, Q, D_C, S, t` as there (`ldo1d::resolution_parts`; the sum `D_C^2 + S^2 + t^2` first), `rho_c` the density
+of the explicit stage state floored at `RHO_MIN`, the cells through `Ext` (periodic: modulo `N`; otherwise clamped
+to the domain) and `K = gate8flatw` (default 16: 32 cells); then `x8 = min(1, 1 + log2(R4) / 10)` for `R4 > 2^-10`,
+else 0. The window mean and the scale above are unchanged, and the network's input `x8` is not floored. Since
+`R4 <= |(T, Q)| / (4 kappa r)`, a face reads as under-resolved only where the third and fourth differences of the
+density there are not small against `kappa r`. The window `f-K..f+K-1` is symmetric about the face and min and max
+are exact, so the floored `x8` is mirror symmetric bit for bit, as `x8`. Cost: `2K` reads per face and stage.
+
+Effect, on profiles (the numpy reference of `experiments/verify_ldo2.py`, `kappa = 0.03`, `K = 16`, window mean
+over `W = 8`): a single mode with 8, 12.5, 25 and 50 cells per wavelength keeps its window mean nearly unchanged
+(0.723, 0.598, 0.401 and 0.201 without the floor; 0.722, 0.596, 0.383 to 0.387 and 0.147 to 0.160 with it, over the
+faces); the initial profile of the smooth test (N = 100, 200, 400) has 31, 35 and 35 faces above 0.45 (`gate8lo` of
+phase 3) without the floor and none with it (largest window mean 0.61 to 0.64, and 0.24 to 0.33); a density jump
+`1 + 0.5 (1 + tanh(j / w))` (N = 200) has 21, 32 and 51 faces above 0.45 for `w = 1, 2, 4` without the floor and
+9, 9 and 0 with it: the floor also closes the gate on the tails of smeared fronts (where the differences fall
+geometrically, so that `R4` is of order one), and on fronts smeared over several cells altogether. Measured on the
+suite in PHASE3.md, section 5.
+
+Refused (status 2): `gate8flat` negative or not finite; `gate8flat > 0` without `gate8 > 0`; `gate8flatw` not an
+integer in `[1, 64]` (`ldo2::kGateFlatMax`); `gate8flatw != 16` without `gate8flat > 0`. Twin: `Opts2.gate8flat`,
+`gate8flatw`; `twin2.gate_resolution` (the range by `lax.reduce_window` over the cells `-K..N+K-1` through `Ext`),
+under `stop_gradient`, read by the gate in place of the network's `x8` (checked once, op by op, against an independent
+numpy evaluation: bit for bit on 64 profiles); the golden test (section 8) checks it against the C++ through the
+dumped dose, and `experiments/verify_ldo2.py` the C++ against the numpy reference (section 7).
 
 ## 11. Positivity fail-safe (`pfs=`, `pfsk=`)
 
